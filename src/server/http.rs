@@ -1123,7 +1123,10 @@ async fn register_session_handler(
 ) -> Response {
     let provided_secret = has_non_empty_secret(params.session_secret.as_deref());
 
-    match broker.register(params, None, None).await {
+    match broker
+        .register_with_awareness_mode(params, None, None, None, false)
+        .await
+    {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err(err) => {
             let status = register_error_status(&err, provided_secret);

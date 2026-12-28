@@ -9,10 +9,11 @@ use crate::core::model::{
     AckMessageInput, AckState, ClientVendor, DeliveryStatus, DomainError, ExistingSession,
     MessageBody, MessageHistoryQuery, MessageId, MessageRecord, PeerSummary, RedeliveryPolicy,
     RegisterInput, SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs,
-    Workspace, next_ack_deadline_on_ack, normalize_optional_text, resolve_registration,
-    resolve_session_attributes, validate_ack_note, validate_ack_transition,
+    Workspace, elapsed_ms_since, next_ack_deadline_on_ack, normalize_optional_text,
+    resolve_registration, resolve_session_attributes, validate_ack_note, validate_ack_transition,
     validate_conversation_id, validate_send_ack_lease, validate_session_metadata,
 };
+use crate::core::query::{ResolvedOutboundState, ResolvedOutboundSummary};
 
 mod query;
 #[cfg(test)]
@@ -100,6 +101,20 @@ pub struct AckOutcome {
 pub struct ClaimDueAlertsOutcome {
     pub state: BrokerState,
     pub claimed: Vec<MessageRecord>,
+}
+
+/// Result of idempotently stamping `unread_surfaced_at` on pending outbound messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkUnreadSurfacedOutcome {
+    pub state: BrokerState,
+    pub marked_count: usize,
+}
+
+/// Result of atomically claiming one-time resolutions for previously surfaced outbound messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimResolvedOutboundOutcome {
+    pub state: BrokerState,
+    pub resolved: Vec<ResolvedOutboundSummary>,
 }
 
 impl BrokerState {
@@ -341,6 +356,8 @@ impl BrokerState {
             unread_alert_at: input.unread_alert_at,
             unread_alert_sent_at: None,
             ack_expiry_alert_sent_at: None,
+            unread_surfaced_at: None,
+            unread_resolved_notified_at: None,
         };
 
         let messages = self
@@ -861,6 +878,11 @@ impl BrokerState {
                 "synthetic broker alert must never collide on idempotency_key"
             );
             next_state = stored.state;
+            if matches!(kind, AlertSweepKind::UnreadTimeout) {
+                next_state = next_state
+                    .mark_outbound_unread_surfaced(&original.from_session, &[original.id], now)
+                    .state;
+            }
             enqueued.push(stored.message);
         }
 
@@ -872,6 +894,141 @@ impl BrokerState {
                 suppressed,
             },
         })
+    }
+
+    /// Idempotently stamps `unread_surfaced_at = Some(now)` on still-`pending` outbound
+    /// messages owned by `from_session` whose `id` is in `message_ids` and whose
+    /// `unread_surfaced_at` is currently `None`.
+    #[must_use]
+    pub fn mark_outbound_unread_surfaced(
+        &self,
+        from_session: &SessionId,
+        message_ids: &[MessageId],
+        now: TimestampMs,
+    ) -> MarkUnreadSurfacedOutcome {
+        let targets: BTreeSet<MessageId> = message_ids.iter().copied().collect();
+        if targets.is_empty() {
+            return MarkUnreadSurfacedOutcome {
+                state: self.clone(),
+                marked_count: 0,
+            };
+        }
+
+        let mut marked_count = 0usize;
+        let messages: BTreeMap<MessageId, MessageRecord> = self
+            .messages
+            .iter()
+            .map(|(id, msg)| {
+                let updated = if targets.contains(id)
+                    && msg.from_session == *from_session
+                    && msg.status.is_pending()
+                    && msg.unread_surfaced_at.is_none()
+                {
+                    marked_count = marked_count.saturating_add(1);
+                    MessageRecord {
+                        unread_surfaced_at: Some(now),
+                        ..msg.clone()
+                    }
+                } else {
+                    msg.clone()
+                };
+                (*id, updated)
+            })
+            .collect();
+
+        if marked_count == 0 {
+            return MarkUnreadSurfacedOutcome {
+                state: self.clone(),
+                marked_count: 0,
+            };
+        }
+
+        MarkUnreadSurfacedOutcome {
+            state: Self {
+                sessions: self.sessions.clone(),
+                session_secrets: self.session_secrets.clone(),
+                messages,
+                protected_sessions: self.protected_sessions.clone(),
+                next_message_id: self.next_message_id,
+            },
+            marked_count,
+        }
+    }
+
+    /// Atomically selects all previously surfaced outbound messages sent by `from_session`
+    /// (`unread_surfaced_at.is_some()` and `unread_resolved_notified_at.is_none()`) that have
+    /// reached `delivered` or `revoked`, ordered by `id ASC`, stamps
+    /// `unread_resolved_notified_at = Some(now)` on those messages, and returns their summaries.
+    #[must_use]
+    pub fn claim_resolved_outbound_unreads(
+        &self,
+        from_session: &SessionId,
+        now: TimestampMs,
+    ) -> ClaimResolvedOutboundOutcome {
+        let mut resolved = Vec::new();
+        let mut claimed_ids = BTreeSet::new();
+
+        for msg in self.messages.values() {
+            if msg.from_session != *from_session
+                || msg.unread_surfaced_at.is_none()
+                || msg.unread_resolved_notified_at.is_some()
+            {
+                continue;
+            }
+            let summary = match msg.status {
+                DeliveryStatus::Pending => continue,
+                DeliveryStatus::Delivered { at } => ResolvedOutboundSummary {
+                    message_id: msg.id,
+                    to_session: msg.to_session.clone(),
+                    thread_id: msg.thread_id.clone(),
+                    state: ResolvedOutboundState::Delivered,
+                    waited_seconds: Some(elapsed_ms_since(at, msg.created_at) / 1_000),
+                },
+                DeliveryStatus::Revoked { .. } => ResolvedOutboundSummary {
+                    message_id: msg.id,
+                    to_session: msg.to_session.clone(),
+                    thread_id: msg.thread_id.clone(),
+                    state: ResolvedOutboundState::Revoked,
+                    waited_seconds: None,
+                },
+            };
+            claimed_ids.insert(msg.id);
+            resolved.push(summary);
+        }
+
+        if claimed_ids.is_empty() {
+            return ClaimResolvedOutboundOutcome {
+                state: self.clone(),
+                resolved,
+            };
+        }
+
+        let messages: BTreeMap<MessageId, MessageRecord> = self
+            .messages
+            .iter()
+            .map(|(id, msg)| {
+                let updated = if claimed_ids.contains(id) {
+                    MessageRecord {
+                        unread_resolved_notified_at: Some(now),
+                        ..msg.clone()
+                    }
+                } else {
+                    msg.clone()
+                };
+                (*id, updated)
+            })
+            .collect();
+
+        ClaimResolvedOutboundOutcome {
+            state: Self {
+                sessions: self.sessions.clone(),
+                session_secrets: self.session_secrets.clone(),
+                messages,
+                protected_sessions: self.protected_sessions.clone(),
+                next_message_id: self.next_message_id,
+            },
+            resolved,
+        }
     }
 
     /// Retrieves a single message strictly scoped to `from_session` or `to_session`.

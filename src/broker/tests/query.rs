@@ -933,6 +933,7 @@ async fn piggybacked_caller_awareness_across_all_commands_respects_config_live_l
         pending_outbound_total: 4,
         pending_outbound_aged_total: Some(3),
         pending_inbound_count: 1,
+        resolved_outbound: Vec::new(),
     };
     assert_eq!(q_env.caller_awareness.as_ref(), Some(&expected_awareness));
 
@@ -1667,4 +1668,934 @@ async fn overflow_aged_pending_outbound_does_not_leak_fresh_send_into_footer_tot
     let aged_outbound = aged_footer.outbound.as_ref().unwrap();
     assert_eq!(aged_outbound.total_count, 6);
     assert_eq!(aged_outbound.overflow_count, 1);
+}
+
+#[tokio::test]
+async fn closed_loop_unread_resolution_end_to_end_across_footers_alerts_and_restart() {
+    use crate::config::{MessagesConfig, SqliteSynchronous};
+    use crate::core::{
+        RenderTarget, ResolvedOutboundState, ResolvedOutboundSummary, format_tool_result_card,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("closed_loop_resolution.sqlite3");
+    let clock = ManualClock::from_millis(8_000_000).unwrap();
+
+    let display = DisplayFormat {
+        outbound_unread_footer: true,
+        outbound_unread_min_age_seconds: 30,
+        outbound_unread_max_items: 2,
+        inbound_unread_footer: true,
+        ..shipped_display_format()
+    };
+
+    let open_broker = |display_cfg: DisplayFormat| -> BrokerService {
+        let store = SqliteStore::open(&db_path, 5_000, SqliteSynchronous::Full).unwrap();
+        BrokerService::with_options(
+            Box::new(store),
+            BrokerOptions::new(
+                SessionsConfig {
+                    ttl_seconds: 600,
+                    max_wait_seconds: 0,
+                    identities: BTreeMap::new(),
+                },
+                display_cfg,
+            )
+            .with_messages_config(MessagesConfig {
+                default_unread_alert_after_seconds: 300,
+                ..MessagesConfig::default()
+            })
+            .with_clock(Arc::new(clock.clone()))
+            .with_timing_dir(None),
+        )
+    };
+
+    let broker = open_broker(display.clone());
+    let (alice_id, _) = register_peer(
+        &broker,
+        "alice",
+        "codex",
+        "/repo/app",
+        RegisterMode::Listen,
+        None,
+    )
+    .await;
+    let (bob_id, _) = register_peer(
+        &broker,
+        "bob",
+        "codex",
+        "/repo/app",
+        RegisterMode::Listen,
+        None,
+    )
+    .await;
+    let (claude_id, _) = register_peer(
+        &broker,
+        "claude-peer",
+        "claude-code",
+        "/repo/app",
+        RegisterMode::OnDemand,
+        None,
+    )
+    .await;
+    let (send_only_id, _) = register_peer(
+        &broker,
+        "sender-only",
+        "codex",
+        "/repo/app",
+        RegisterMode::SendOnly,
+        None,
+    )
+    .await;
+
+    // 1. Fast in-broker waiter handoff delivers silently -> NEVER emits `✅ Read`.
+    let bob_wait_broker = broker.clone();
+    let bob_wait_id = bob_id.clone();
+    let bob_wait_task = tokio::spawn(async move {
+        bob_wait_broker
+            .wait_for_message(
+                WaitForMessageParams {
+                    timeout_seconds: Some(-1),
+                    ..WaitForMessageParams::default()
+                },
+                Some(&super::bound(&bob_wait_id)),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !broker.active_listeners().contains(&bob_id) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("bob must park in WakeupHub");
+
+    let fast_send = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("bob".to_owned()),
+                thread_id: Some("fast".to_owned()),
+                body: "instant handoff".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&super::bound(&alice_id)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fast_send.data.message.as_ref().unwrap().status.state(),
+        DeliveryState::Delivered
+    );
+    assert_eq!(fast_send.caller_awareness, None);
+    let _ = bob_wait_task.await.unwrap();
+
+    // 2. Young idle send (< 30s min_age) read before 30s -> NEVER emits `✅ Read`.
+    let young_send = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("bob".to_owned()),
+                thread_id: Some("young".to_owned()),
+                body: "read before min_age".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&super::bound(&alice_id)),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !young_send
+            .data
+            .rendered
+            .as_deref()
+            .unwrap()
+            .contains("Unread outbound")
+    );
+    clock.advance_secs(10);
+    broker
+        .wait_for_message(
+            WaitForMessageParams {
+                timeout_seconds: Some(0),
+                ..WaitForMessageParams::default()
+            },
+            Some(&super::bound(&bob_id)),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let after_silent = broker
+        .query(Query::default(), Some(&alice_id))
+        .await
+        .unwrap();
+    assert_eq!(after_silent.caller_awareness, None);
+
+    // 3. Seed 3 outbound messages from alice (m1, m2, m3) with max_items = 2.
+    //    Age all three to >= 30s, verify unauthenticated query stays strictly read-only,
+    //    then trigger one authenticated command so ONLY m1 and m2 are surfaced (m3 is hidden
+    //    behind `+1 more`).
+    let m1 = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("bob".to_owned()),
+                thread_id: Some("github-config".to_owned()),
+                body: "first aged".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&super::bound(&alice_id)),
+        )
+        .await
+        .unwrap()
+        .data
+        .message
+        .unwrap()
+        .id;
+    clock.advance_secs(2);
+    let m2 = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("bob".to_owned()),
+                thread_id: Some("to-revoke".to_owned()),
+                body: "second aged".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&super::bound(&alice_id)),
+        )
+        .await
+        .unwrap()
+        .data
+        .message
+        .unwrap()
+        .id;
+    clock.advance_secs(2);
+    let m3_overflow = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("claude-peer".to_owned()),
+                thread_id: Some("overflow".to_owned()),
+                body: "hidden behind +1 more".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&super::bound(&alice_id)),
+        )
+        .await
+        .unwrap()
+        .data
+        .message
+        .unwrap()
+        .id;
+    clock.advance_secs(30);
+
+    // Unauthenticated read-only query (status/unread path) never marks surfaced.
+    let unauth_q = broker.query(Query::default(), None).await.unwrap();
+    assert_eq!(unauth_q.caller_awareness, None);
+    assert_eq!(
+        broker
+            .get_message(None, None, m1.as_i64(), Some(&super::bound(&alice_id)))
+            .await
+            .unwrap()
+            .message
+            .unread_surfaced_at,
+        None
+    );
+
+    // Authenticated send renders `⏳ Unread outbound (3): #m1 · #m2 · +1 more`, marking ONLY m1 & m2.
+    let surface_trigger = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("claude-peer".to_owned()),
+                body: "trigger footer".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&super::bound(&alice_id)),
+        )
+        .await
+        .unwrap();
+    let surface_rendered = surface_trigger.data.rendered.as_deref().unwrap();
+    assert!(
+        surface_rendered.contains(&format!("#{} → bob: github-config", m1))
+            && surface_rendered.contains(&format!("#{} → bob: to-revoke", m2))
+            && surface_rendered.contains("+1 more"),
+        "expected m1, m2 and +1 more in footer: {surface_rendered:?}"
+    );
+    assert!(
+        broker
+            .get_message(None, None, m1.as_i64(), Some(&super::bound(&alice_id)))
+            .await
+            .unwrap()
+            .message
+            .unread_surfaced_at
+            .is_some()
+    );
+    assert!(
+        broker
+            .get_message(None, None, m2.as_i64(), Some(&super::bound(&alice_id)))
+            .await
+            .unwrap()
+            .message
+            .unread_surfaced_at
+            .is_some()
+    );
+    assert_eq!(
+        broker
+            .get_message(
+                None,
+                None,
+                m3_overflow.as_i64(),
+                Some(&super::bound(&alice_id)),
+            )
+            .await
+            .unwrap()
+            .message
+            .unread_surfaced_at,
+        None,
+        "+1 more overflow message must NOT be marked surfaced"
+    );
+
+    // Drain m3_overflow at claude-peer -> never surfaced, so alice gets ZERO `✅ Read` for m3.
+    broker
+        .wait_for_message(
+            WaitForMessageParams {
+                timeout_seconds: Some(0),
+                ..WaitForMessageParams::default()
+            },
+            Some(&super::bound(&claude_id)),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let after_overflow_read = broker
+        .query(Query::default(), Some(&alice_id))
+        .await
+        .unwrap();
+    assert!(
+        after_overflow_read
+            .caller_awareness
+            .as_ref()
+            .unwrap()
+            .resolved_outbound
+            .is_empty(),
+        "overflow message that was never rendered must not resolve"
+    );
+
+    // 4. Revoke surfaced m2 -> emits `↩️ Revoked: #m2 → bob: to-revoke` exactly once.
+    let revoked_m2 = broker
+        .revoke_message(
+            RevokeMessageParams {
+                message_id: m2.as_i64(),
+                from_session: None,
+                session_secret: None,
+            },
+            Some(&super::bound(&alice_id)),
+        )
+        .await
+        .unwrap();
+    let revoke_awareness = revoked_m2.caller_awareness.as_ref().unwrap();
+    assert_eq!(
+        revoke_awareness.resolved_outbound,
+        vec![ResolvedOutboundSummary {
+            message_id: m2,
+            to_session: bob_id.clone(),
+            thread_id: Some("to-revoke".to_owned()),
+            state: ResolvedOutboundState::Revoked,
+            waited_seconds: None,
+        }]
+    );
+    assert!(
+        revoked_m2
+            .data
+            .rendered
+            .as_deref()
+            .unwrap()
+            .contains(&format!("↩️ Revoked: #{} → bob: to-revoke", m2))
+    );
+
+    // 5. Advance 68s (m1 total wait = 102s = 1m 42s), bob reads m1, then RESTART broker
+    //    against the same SQLite file!
+    clock.advance_secs(68);
+    broker
+        .wait_for_message(
+            WaitForMessageParams {
+                timeout_seconds: Some(0),
+                ..WaitForMessageParams::default()
+            },
+            Some(&super::bound(&bob_id)),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    drop(broker);
+
+    let restarted = open_broker(display.clone());
+    // Unauthenticated query after restart does NOT consume alice's pending resolution.
+    let _ = restarted.query(Query::default(), None).await.unwrap();
+
+    // Alice's first command after restart emits `✅ Read: #m1 → bob: github-config (after 1m 42s)`
+    // even though pending_outbound is now empty and pending_inbound_count == 0.
+    let after_restart_send = restarted
+        .send_message(
+            SendMessageParams {
+                to_session: Some("bob".to_owned()),
+                body: "next turn after restart".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&super::bound(&alice_id)),
+        )
+        .await
+        .unwrap();
+    let restart_awareness = after_restart_send.caller_awareness.as_ref().unwrap();
+    assert_eq!(
+        restart_awareness.resolved_outbound,
+        vec![ResolvedOutboundSummary {
+            message_id: m1,
+            to_session: bob_id.clone(),
+            thread_id: Some("github-config".to_owned()),
+            state: ResolvedOutboundState::Delivered,
+            waited_seconds: Some(102),
+        }]
+    );
+    let restart_rendered = after_restart_send.data.rendered.as_deref().unwrap();
+    assert!(
+        restart_rendered.contains(&format!(
+            "✅ Read: #{} → bob: github-config (after 1m 42s)",
+            m1
+        )),
+        "expected exact ✅ Read line after restart, got: {restart_rendered:?}"
+    );
+
+    // Subsequent command emits ZERO duplicate resolution lines.
+    let followup = restarted
+        .query(Query::default(), Some(&alice_id))
+        .await
+        .unwrap();
+    assert!(
+        followup
+            .caller_awareness
+            .as_ref()
+            .unwrap()
+            .resolved_outbound
+            .is_empty(),
+        "subsequent command must emit zero duplicate resolutions"
+    );
+
+    // Drain alice's new message so bob's queue is clean, then drop restarted broker.
+    restarted
+        .wait_for_message(
+            WaitForMessageParams {
+                timeout_seconds: Some(0),
+                ..WaitForMessageParams::default()
+            },
+            Some(&super::bound(&bob_id)),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    drop(restarted);
+
+    // 6. `⏳ ❯` unread-timeout alert surfacing works even when BOTH `outbound_unread_footer: false`
+    //    and `inbound_unread_footer: false`, while suppressed alerts (send-only) never emit `✅ Read`.
+    let footers_off_display = DisplayFormat {
+        outbound_unread_footer: false,
+        inbound_unread_footer: false,
+        ..display.clone()
+    };
+    let alert_broker = open_broker(footers_off_display.clone());
+    let m_alerted = alert_broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("bob".to_owned()),
+                thread_id: Some("timeout-alert".to_owned()),
+                body: "fires timeout alert".to_owned(),
+                notify_if_unread_after_seconds: Some(60),
+                ..SendMessageParams::default()
+            },
+            Some(&super::bound(&alice_id)),
+        )
+        .await
+        .unwrap()
+        .data
+        .message
+        .unwrap()
+        .id;
+    let _m_suppressed = alert_broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("bob".to_owned()),
+                body: "send-only suppressed".to_owned(),
+                notify_if_unread_after_seconds: Some(60),
+                ..SendMessageParams::default()
+            },
+            Some(&super::bound(&send_only_id)),
+        )
+        .await
+        .unwrap();
+
+    clock.advance_secs(60);
+    let enqueued = alert_broker
+        .process_due_unread_alerts(clock.current())
+        .await
+        .unwrap();
+    assert_eq!(enqueued, 1);
+
+    // Advance another 45s (total 105s = 1m 45s) and let bob drain both messages.
+    clock.advance_secs(45);
+    alert_broker
+        .wait_for_message(
+            WaitForMessageParams {
+                timeout_seconds: Some(0),
+                ..WaitForMessageParams::default()
+            },
+            Some(&super::bound(&bob_id)),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    // Even with BOTH footers disabled, alice's next command emits `✅ Read: #m_alerted` once!
+    let alert_resolved = alert_broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("bob".to_owned()),
+                body: "checking resolution".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&super::bound(&alice_id)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        alert_resolved
+            .caller_awareness
+            .as_ref()
+            .unwrap()
+            .resolved_outbound,
+        vec![ResolvedOutboundSummary {
+            message_id: m_alerted,
+            to_session: bob_id.clone(),
+            thread_id: Some("timeout-alert".to_owned()),
+            state: ResolvedOutboundState::Delivered,
+            waited_seconds: Some(105),
+        }]
+    );
+    assert!(
+        alert_resolved
+            .data
+            .rendered
+            .as_deref()
+            .unwrap()
+            .contains(&format!(
+                "✅ Read: #{} → bob: timeout-alert (after 1m 45s)",
+                m_alerted
+            ))
+    );
+    // Second call with footers off collapses cleanly to `caller_awareness: None`.
+    assert_eq!(
+        alert_broker
+            .query(Query::default(), Some(&alice_id))
+            .await
+            .unwrap()
+            .caller_awareness,
+        None
+    );
+    // Suppressed send-only sender gets ZERO `✅ Read` resolutions.
+    assert_eq!(
+        alert_broker
+            .query(Query::default(), Some(&send_only_id))
+            .await
+            .unwrap()
+            .caller_awareness,
+        None
+    );
+    drop(alert_broker);
+
+    // 7. Programmatic harness (`claude-code`, `echo_rendered: false`) surfaces via footer
+    //    eligibility and receives `resolved_outbound` rendered by `format_tool_result_card`.
+    let prog_broker = open_broker(display.clone());
+    let m_prog = prog_broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("bob".to_owned()),
+                thread_id: Some("prog-track".to_owned()),
+                body: "from programmatic harness".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&super::bound(&claude_id)),
+        )
+        .await
+        .unwrap()
+        .data
+        .message
+        .unwrap()
+        .id;
+    clock.advance_secs(30);
+    let prog_surfaced = prog_broker
+        .query(Query::default(), Some(&claude_id))
+        .await
+        .unwrap();
+    assert!(prog_surfaced.caller_awareness.is_some());
+
+    clock.advance_secs(15);
+    prog_broker
+        .wait_for_message(
+            WaitForMessageParams {
+                timeout_seconds: Some(0),
+                ..WaitForMessageParams::default()
+            },
+            Some(&super::bound(&bob_id)),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let prog_next = prog_broker
+        .query(Query::default(), Some(&claude_id))
+        .await
+        .unwrap();
+    let prog_next_json = serde_json::to_value(&prog_next).unwrap();
+    let card = format_tool_result_card(
+        "query",
+        &prog_next_json,
+        &display,
+        RenderTarget::Plain,
+        clock.current().as_i64(),
+    )
+    .unwrap();
+    assert!(
+        card.contains(&format!(
+            "✅ Read: #{} → bob: prog-track (after 45s)",
+            m_prog
+        )),
+        "programmatic tool_card must render ✅ Read footer: {card:?}"
+    );
+}
+
+#[tokio::test]
+async fn unrendered_wait_timeout_recovery_and_cancelled_send_preserve_resolved_outbound() {
+    use crate::core::{ResolvedOutboundState, ResolvedOutboundSummary};
+
+    let clock = ManualClock::from_millis(9_000_000).unwrap();
+    let display = DisplayFormat {
+        outbound_unread_footer: true,
+        outbound_unread_min_age_seconds: 30,
+        outbound_unread_max_items: 5,
+        inbound_unread_footer: true,
+        ..shipped_display_format()
+    };
+    let broker = sqlite_broker(
+        &clock,
+        60,
+        display.clone(),
+        PolicyConfig::default(),
+        BTreeMap::new(),
+    );
+
+    let (alice_id, alice_secret) = register_peer(
+        &broker,
+        "alice",
+        "codex",
+        "/repo/app",
+        RegisterMode::Listen,
+        None,
+    )
+    .await;
+    let (bob_id, _) = register_peer(
+        &broker,
+        "bob",
+        "codex",
+        "/repo/app",
+        RegisterMode::OnDemand,
+        None,
+    )
+    .await;
+
+    // 1. Blocking Finding 1 (`WaitOutcome::TimedOut`):
+    //    Surface m1, let bob read m1, and also have an aged unsurfaced m2 pending.
+    let m1 = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("bob".to_owned()),
+                thread_id: Some("timeout-check".to_owned()),
+                body: "surfaced before timeout".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&super::bound(&alice_id)),
+        )
+        .await
+        .unwrap()
+        .data
+        .message
+        .unwrap()
+        .id;
+    clock.advance_secs(30);
+    // Render footer once so m1 is marked surfaced.
+    let _ = broker
+        .query(Query::default(), Some(&alice_id))
+        .await
+        .unwrap();
+    assert!(
+        broker
+            .get_message(None, None, m1.as_i64(), Some(&super::bound(&alice_id)))
+            .await
+            .unwrap()
+            .message
+            .unread_surfaced_at
+            .is_some()
+    );
+
+    // Bob drains m1 (total wait = 40s), then alice sends m2 and ages it to 30s without rendering it.
+    clock.advance_secs(10);
+    broker
+        .wait_for_message(
+            WaitForMessageParams {
+                timeout_seconds: Some(0),
+                ..WaitForMessageParams::default()
+            },
+            Some(&super::bound(&bob_id)),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let m2 = {
+        let mut store = broker.store.lock().await;
+        store
+            .send_message(crate::core::SendMessageInput {
+                from_session: alice_id.clone(),
+                to_session: bob_id.clone(),
+                thread_id: Some("unsurfaced-aged".to_owned()),
+                idempotency_key: None,
+                body: "aged without footer".to_owned(),
+                metadata: BTreeMap::new(),
+                require_ack: false,
+                ack_timeout_seconds: None,
+                unread_alert_at: None,
+                now: clock.current(),
+            })
+            .unwrap()
+            .message
+            .id
+    };
+    clock.advance_secs(30);
+
+    // Routine non-blocking `wait(timeout_seconds: 0)` times out on empty inbox:
+    // keeps read-only `pending_outbound` JSON visibility for m2 while neither consuming
+    // `resolved_outbound` for m1 nor stamping `unread_surfaced_at` on m2.
+    let (_, timed_out_env) = broker
+        .wait_for_message(
+            WaitForMessageParams {
+                timeout_seconds: Some(0),
+                ..WaitForMessageParams::default()
+            },
+            Some(&super::bound(&alice_id)),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(timed_out_env.data.timed_out);
+    let timed_out_awareness = timed_out_env
+        .caller_awareness
+        .as_ref()
+        .expect("timed_out wait keeps read-only pending_outbound JSON");
+    assert_eq!(timed_out_awareness.pending_outbound_total, 1);
+    assert!(
+        timed_out_awareness.resolved_outbound.is_empty(),
+        "TimedOut wait must not claim resolved_outbound"
+    );
+    assert_eq!(
+        broker
+            .get_message(None, None, m1.as_i64(), Some(&super::bound(&alice_id)))
+            .await
+            .unwrap()
+            .message
+            .unread_resolved_notified_at,
+        None,
+        "TimedOut wait must leave m1 unclaimed"
+    );
+    assert_eq!(
+        broker
+            .get_message(None, None, m2.as_i64(), Some(&super::bound(&alice_id)))
+            .await
+            .unwrap()
+            .message
+            .unread_surfaced_at,
+        None,
+        "TimedOut wait must not stamp m2 as surfaced"
+    );
+
+    // 2. Blocking Finding 3 (Cancelled `send(wait_reply_seconds)` and pre-cancelled filtered `send`):
+    //    Cancelling while waiting for a reply must attach `caller_awareness: None` and leave
+    //    both m1 (resolved) and m2 (unsurfaced aged) completely untouched.
+    let send_cancel = CancellationToken::new();
+    let cancel_trigger = send_cancel.clone();
+    let cancel_task = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        cancel_trigger.cancel();
+    });
+    let cancelled_send = broker
+        .send_message_with_cancel(
+            SendMessageParams {
+                to_session: Some("bob".to_owned()),
+                body: "cancelled sync ask".to_owned(),
+                wait_reply_seconds: Some(30),
+                ..SendMessageParams::default()
+            },
+            Some(&super::bound(&alice_id)),
+            send_cancel,
+        )
+        .await
+        .unwrap();
+    cancel_task.await.unwrap();
+    assert_eq!(
+        cancelled_send.caller_awareness, None,
+        "cancelled send(wait_reply_seconds) must skip caller_awareness"
+    );
+    assert_eq!(
+        broker
+            .get_message(None, None, m1.as_i64(), Some(&super::bound(&alice_id)))
+            .await
+            .unwrap()
+            .message
+            .unread_resolved_notified_at,
+        None
+    );
+    assert_eq!(
+        broker
+            .get_message(None, None, m2.as_i64(), Some(&super::bound(&alice_id)))
+            .await
+            .unwrap()
+            .message
+            .unread_surfaced_at,
+        None
+    );
+
+    let pre_cancelled = CancellationToken::new();
+    pre_cancelled.cancel();
+    let cancelled_filtered = broker
+        .send_message_with_cancel(
+            SendMessageParams {
+                to_filter: Some(SessionFilter {
+                    session_id: Some("bob".to_owned()),
+                    ..SessionFilter::default()
+                }),
+                max_recipients: Some(5),
+                body: "cancelled broadcast".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&super::bound(&alice_id)),
+            pre_cancelled,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        cancelled_filtered.caller_awareness, None,
+        "cancelled filtered send must skip caller_awareness"
+    );
+    assert_eq!(
+        broker
+            .get_message(None, None, m1.as_i64(), Some(&super::bound(&alice_id)))
+            .await
+            .unwrap()
+            .message
+            .unread_resolved_notified_at,
+        None
+    );
+
+    // 3. Blocking Finding 2 (`WaitAuthPlan::AuthenticateOrRecover`):
+    //    Expire and prune `alice`'s session row (keeping `bob` active so alice's outbound
+    //    messages to `bob` remain in SQLite), then recover `alice` via unbound `wait`
+    //    carrying `session_secret`, `vendor`, `workspace` and `timeout_seconds: 0`.
+    clock.advance_secs(70);
+    // Keep bob fresh so pruning only deletes expired `alice`.
+    let _ = broker
+        .wait_for_message(
+            WaitForMessageParams {
+                timeout_seconds: Some(0),
+                ..WaitForMessageParams::default()
+            },
+            Some(&super::bound(&bob_id)),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let pruned = {
+        let mut store = broker.store.lock().await;
+        store.prune_expired(clock.current(), 60).unwrap()
+    };
+    assert_eq!(
+        pruned, 1,
+        "expected only expired alice session to be pruned"
+    );
+
+    let (_, recovered_timeout) = broker
+        .wait_for_message(
+            WaitForMessageParams {
+                session_id: Some("alice".to_owned()),
+                session_secret: Some(alice_secret.clone()),
+                vendor: Some("codex".to_owned()),
+                workspace: Some("/repo/app".to_owned()),
+                timeout_seconds: Some(0),
+                ..WaitForMessageParams::default()
+            },
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(recovered_timeout.data.timed_out);
+    assert!(
+        recovered_timeout
+            .caller_awareness
+            .as_ref()
+            .is_none_or(|a| a.resolved_outbound.is_empty()),
+        "WaitAuthPlan::AuthenticateOrRecover + TimedOut must not consume resolved_outbound"
+    );
+
+    // 4. Now alice's very next rendered command (`send`) claims and renders `✅ Read: #m1`
+    //    exactly once!
+    let final_send = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("bob".to_owned()),
+                body: "next rendered turn".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&super::bound(&alice_id)),
+        )
+        .await
+        .unwrap();
+    let final_awareness = final_send
+        .caller_awareness
+        .as_ref()
+        .expect("next rendered command must deliver preserved resolution");
+    assert_eq!(
+        final_awareness.resolved_outbound,
+        vec![ResolvedOutboundSummary {
+            message_id: m1,
+            to_session: bob_id.clone(),
+            thread_id: Some("timeout-check".to_owned()),
+            state: ResolvedOutboundState::Delivered,
+            waited_seconds: Some(40),
+        }]
+    );
+    assert!(
+        final_send
+            .data
+            .rendered
+            .as_deref()
+            .unwrap()
+            .contains(&format!(
+                "✅ Read: #{} → bob: timeout-check (after 40s)",
+                m1
+            ))
+    );
 }

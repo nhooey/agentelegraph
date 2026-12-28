@@ -97,6 +97,7 @@ pub struct RawPendingOutbound {
     pub recipient_status: RecipientStatus,
     pub unread_alert_at: Option<TimestampMs>,
     pub unread_alert_sent_at: Option<TimestampMs>,
+    pub unread_surfaced_at: Option<TimestampMs>,
 }
 
 /// Bounded pending outbound rows and pending counts returned by `caller_awareness`.

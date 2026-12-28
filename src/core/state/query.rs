@@ -105,6 +105,7 @@ impl BrokerState {
                     recipient_status,
                     unread_alert_at: msg.unread_alert_at,
                     unread_alert_sent_at: msg.unread_alert_sent_at,
+                    unread_surfaced_at: msg.unread_surfaced_at,
                 }
             })
             .collect();

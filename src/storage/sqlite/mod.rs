@@ -27,7 +27,8 @@ use crate::config::SqliteSynchronous;
 use crate::core::{
     AckMessageInput, AlertSweepKind, AlertSweepOutcome, MessageHistoryQuery, MessageId,
     MessageRecord, PeerSummary, Query, QueryResponse, RedeliveryPolicy, RegisterInput,
-    SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs,
+    ResolvedOutboundSummary, SendMessageInput, SessionId, SessionRecord, SessionSecret,
+    TimestampMs,
 };
 use crate::storage::{
     AlertSweepContext, BrokerStore, CallerAwarenessRequest, RawCallerAwareness, StorageError,
@@ -172,6 +173,23 @@ impl BrokerStore for SqliteStore {
         request: &CallerAwarenessRequest<'_>,
     ) -> Result<RawCallerAwareness, StorageError> {
         self.caller_awareness_sql(request)
+    }
+
+    fn mark_outbound_unread_surfaced(
+        &mut self,
+        from_session: &SessionId,
+        message_ids: &[MessageId],
+        now: TimestampMs,
+    ) -> Result<usize, StorageError> {
+        self.mark_outbound_unread_surfaced_sql(from_session, message_ids, now)
+    }
+
+    fn claim_resolved_outbound_unreads(
+        &mut self,
+        from_session: &SessionId,
+        now: TimestampMs,
+    ) -> Result<Vec<ResolvedOutboundSummary>, StorageError> {
+        self.claim_resolved_outbound_unreads_sql(from_session, now)
     }
 
     fn ack_message(&mut self, input: AckMessageInput) -> Result<MessageRecord, StorageError> {

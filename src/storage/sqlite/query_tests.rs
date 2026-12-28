@@ -2439,3 +2439,77 @@ fn messages_query_peer_equals_caller_matches_only_self_addressed_messages() {
     let meta_ids: Vec<MessageId> = meta_rows.iter().map(|r| r.id).collect();
     assert_eq!(meta_ids, vec![self_msg, to_bob, from_bob, to_alison]);
 }
+
+#[test]
+fn explain_query_plan_proves_migration_0016_partial_index_used_for_unread_resolutions() {
+    let mut store = open_in_memory_store();
+    register_session(
+        &mut store,
+        "coord",
+        ClientVendor::Known(Harness::Antigravity),
+        "/repos/agentelegraph",
+        RegisterMode::Listen,
+        1_000,
+    );
+    register_session(
+        &mut store,
+        "worker-1",
+        ClientVendor::Known(Harness::Codex),
+        "/repos/agentelegraph",
+        RegisterMode::Listen,
+        1_000,
+    );
+
+    // Seed a realistic mix of unsurfaced, surfaced-pending, surfaced-delivered, surfaced-revoked,
+    // and already-notified rows so ANALYZE reflects real selectivity.
+    for i in 0..80 {
+        let id = send_msg(
+            &mut store,
+            "coord",
+            "worker-1",
+            Some("plan-16"),
+            "task",
+            2_000 + i * 1_000,
+            None,
+        );
+        if i % 10 == 0 {
+            store
+                .mark_outbound_unread_surfaced(&sid("coord"), &[id], ts(100_000))
+                .unwrap();
+        }
+        if i % 20 == 0 {
+            store
+                .revoke_message(&sid("coord"), id, ts(110_000))
+                .unwrap();
+        }
+    }
+    store
+        .drain_unread(&sid("worker-1"), ts(120_000), RedeliveryPolicy::DISABLED)
+        .unwrap();
+    store.conn.execute_batch("ANALYZE;").unwrap();
+
+    let plans = store
+        .explain_pending_unread_resolutions(&sid("coord"))
+        .unwrap();
+    assert_no_messages_table_scan("unread_resolutions_has_pending", &plans.has_pending);
+    assert_no_temp_sort("unread_resolutions_has_pending", &plans.has_pending);
+    assert!(
+        plans
+            .has_pending
+            .iter()
+            .any(|line| line.contains("idx_messages_pending_unread_resolutions")),
+        "expected idx_messages_pending_unread_resolutions in has_pending, got: {:?}",
+        plans.has_pending
+    );
+
+    assert_no_messages_table_scan("unread_resolutions_select", &plans.select_pending);
+    assert_no_temp_sort("unread_resolutions_select", &plans.select_pending);
+    assert!(
+        plans
+            .select_pending
+            .iter()
+            .any(|line| line.contains("idx_messages_pending_unread_resolutions")),
+        "expected idx_messages_pending_unread_resolutions in select_pending, got: {:?}",
+        plans.select_pending
+    );
+}

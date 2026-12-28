@@ -2397,3 +2397,313 @@ async fn proxy_enqueues_antigravity_query_and_ack_cards_from_real_broker_dtos() 
     proxy_task.await.unwrap().unwrap();
     broker.stop().await;
 }
+
+#[tokio::test]
+async fn proxy_restart_rebind_preserves_resolved_outbound_across_register_and_http_pre_registered_paths()
+ {
+    use crate::common::TestServer;
+    use agentelegraph::broker::{BrokerOptions, ManualClock};
+    use agentelegraph::storage::sqlite::SqliteStore;
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("proxy_rebind_resolution.sqlite3");
+    let clock = ManualClock::from_millis(7_000_000).unwrap();
+
+    let start_broker_on = |bind_addr: SocketAddr| {
+        let db_path = db_path.clone();
+        let clock = clock.clone();
+        async move {
+            let config = load_shipped_defaults().unwrap().config;
+            let store = SqliteStore::open(
+                &db_path,
+                config.storage.busy_timeout_ms,
+                config.storage.synchronous,
+            )
+            .unwrap();
+            let options = BrokerOptions::new(config.sessions.clone(), config.display.clone())
+                .with_messages_config(config.messages.clone())
+                .with_clock(Arc::new(clock))
+                .with_timing_dir(None);
+            TestServer::start_on_addr(bind_addr, store, config, None, options, false).await
+        }
+    };
+
+    // --- Path A: Standard MCP-registered proxy session (`rebind_session_on_mcp` -> internal `register`) ---
+    let broker1 = start_broker_on("127.0.0.1:0".parse().unwrap()).await;
+    let addr = broker1.addr;
+
+    let bob_secret = http_register_session(addr, "bob", "codex", "/repo", "on-demand").await;
+
+    let (mut tx, stdin) = tokio::io::duplex(16 * 1024);
+    let (stdout, rx) = tokio::io::duplex(16 * 1024);
+    let mut reader = BufReader::new(rx);
+    let proxy_task = tokio::spawn(run_proxy_io(
+        stdin,
+        stdout,
+        ProxyEndpoint::from_socket_addr(addr, "/mcp"),
+        fast_retry_policy(10),
+        CancellationToken::new(),
+    ));
+
+    init_proxy_session(&mut tx, &mut reader, "codex").await;
+
+    // Register alice via proxy, send m1 to bob, advance 30s and surface m1 via query.
+    write_ndjson(
+        &mut tx,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "register",
+                "arguments": {
+                    "session_id": "alice-mcp",
+                    "vendor": "codex",
+                    "workspace": "/repo",
+                    "mode": "listen"
+                }
+            }
+        }),
+    )
+    .await;
+    let _ = read_ndjson(&mut reader, Duration::from_secs(3)).await;
+
+    write_ndjson(
+        &mut tx,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "send",
+                "arguments": {
+                    "to_session": "bob",
+                    "thread_id": "rebind-reg",
+                    "body": "surface before restart"
+                }
+            }
+        }),
+    )
+    .await;
+    let send_resp = read_ndjson(&mut reader, Duration::from_secs(3)).await;
+    let m1_id = unwrap_tool_call_result(&send_resp["result"]).unwrap()["message"]["id"]
+        .as_i64()
+        .unwrap();
+
+    clock.advance_secs(30);
+    write_ndjson(
+        &mut tx,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "query", "arguments": { "view": "sessions" } }
+        }),
+    )
+    .await;
+    let _ = read_ndjson(&mut reader, Duration::from_secs(3)).await;
+
+    // Bob drains m1 (waited 50s), then we restart the broker on the same port and SQLite DB!
+    clock.advance_secs(20);
+    let client = BrokerClient::from_socket_addr(addr, Duration::from_secs(2)).unwrap();
+    let _ = client
+        .wait_for_message(&agentelegraph::protocol::http::WaitForMessageParams {
+            session_id: Some("bob".to_owned()),
+            session_secret: Some(bob_secret.clone()),
+            timeout_seconds: Some(0),
+            ..agentelegraph::protocol::http::WaitForMessageParams::default()
+        })
+        .await
+        .unwrap();
+
+    // Stop broker1 and clear persisted `mcp_sessions` so `probe_mcp_session` fails and forces
+    // `mcp-proxy` through fresh `initialize` + `rebind_session_on_mcp` (internal `register` with
+    // `X-Agentelegraph-Internal-Rebind: 1`).
+    broker1.stop().await;
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute("DELETE FROM mcp_sessions", []).unwrap();
+    }
+    let broker2 = start_broker_on(addr).await;
+
+    // Alice's next real tool call through `mcp-proxy` triggers reconnect + internal rebind
+    // AND must still receive `resolved_outbound` for m1 (not swallowed by rebind)!
+    write_ndjson(
+        &mut tx,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "query",
+                "arguments": {
+                    "view": "sessions"
+                }
+            }
+        }),
+    )
+    .await;
+    let post_restart_resp = read_ndjson(&mut reader, Duration::from_secs(5)).await;
+    let post_restart_payload = unwrap_tool_call_result(&post_restart_resp["result"]).unwrap();
+    let resolved = post_restart_payload["caller_awareness"]["resolved_outbound"]
+        .as_array()
+        .expect(
+            "mcp-proxy reconnect rebind must preserve resolved_outbound for caller's tool call",
+        );
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0]["message_id"], m1_id);
+    assert_eq!(resolved[0]["state"], "delivered");
+    assert_eq!(resolved[0]["waited_seconds"], 50);
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let rebound_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM mcp_sessions WHERE bound_session_id = 'alice-mcp'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            rebound_count, 1,
+            "expected rebind_session_on_mcp to bind a fresh mcp_sessions row for alice-mcp"
+        );
+    }
+
+    drop(tx);
+    proxy_task.await.unwrap().unwrap();
+
+    // --- Path B: HTTP-pre-registered proxy session (`rebind_session_on_mcp` -> internal `query` + `register`) ---
+    let pre_secret = http_register_session(addr, "alice-pre", "codex", "/repo", "listen").await;
+    let state_dir = tempdir().unwrap();
+    save_credential(
+        state_dir.path(),
+        Harness::Codex,
+        "codex-pre-rebind",
+        CredentialUpdate {
+            session_id: Some("alice-pre"),
+            session_secret: Some(&pre_secret),
+            mode: Some("listen"),
+            workspace: Some("/repo"),
+            ..CredentialUpdate::default()
+        },
+        1_000,
+    )
+    .unwrap();
+    let display = load_shipped_defaults().unwrap().config.display;
+    let proxy_cfg = ProxyRuntimeConfig {
+        display,
+        agy_version: None,
+        state_root: Some(state_dir.path().to_path_buf()),
+        antigravity_state_dir: Some(harness_state_dir(state_dir.path(), Harness::Antigravity)),
+        antigravity_conversation_id: None,
+    };
+
+    let (mut tx2, stdin2) = tokio::io::duplex(16 * 1024);
+    let (stdout2, rx2) = tokio::io::duplex(16 * 1024);
+    let mut reader2 = BufReader::new(rx2);
+    let proxy_task2 = tokio::spawn(run_proxy_io_with_config(
+        stdin2,
+        stdout2,
+        ProxyEndpoint::from_socket_addr(addr, "/mcp"),
+        fast_retry_policy(10),
+        proxy_cfg,
+        CancellationToken::new(),
+    ));
+    init_proxy_session(&mut tx2, &mut reader2, "codex").await;
+
+    // Send m2 from HTTP-pre-registered session (no MCP `register` observed on proxy yet),
+    // age 30s and surface m2 via MCP `query`, then let bob read m2.
+    write_ndjson(
+        &mut tx2,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "send",
+                "arguments": {
+                    "from_session": "alice-pre",
+                    "to_session": "bob",
+                    "thread_id": "rebind-query",
+                    "body": "pre-reg message"
+                }
+            }
+        }),
+    )
+    .await;
+    let m2_resp = read_ndjson(&mut reader2, Duration::from_secs(3)).await;
+    let m2_id = unwrap_tool_call_result(&m2_resp["result"]).unwrap()["message"]["id"]
+        .as_i64()
+        .unwrap();
+
+    clock.advance_secs(30);
+    write_ndjson(
+        &mut tx2,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": { "name": "query", "arguments": { "view": "sessions" } }
+        }),
+    )
+    .await;
+    let _ = read_ndjson(&mut reader2, Duration::from_secs(3)).await;
+
+    clock.advance_secs(15);
+    let _ = client
+        .wait_for_message(&agentelegraph::protocol::http::WaitForMessageParams {
+            session_id: Some("bob".to_owned()),
+            session_secret: Some(bob_secret),
+            timeout_seconds: Some(0),
+            ..agentelegraph::protocol::http::WaitForMessageParams::default()
+        })
+        .await
+        .unwrap();
+
+    // Restart broker2 -> broker3 and clear `mcp_sessions` so proxy runs internal `query` +
+    // `register` with `X-Agentelegraph-Internal-Rebind: 1` without consuming m2's resolution!
+    broker2.stop().await;
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute("DELETE FROM mcp_sessions", []).unwrap();
+    }
+    let broker3 = start_broker_on(addr).await;
+
+    write_ndjson(
+        &mut tx2,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": { "name": "query", "arguments": { "view": "sessions" } }
+        }),
+    )
+    .await;
+    let q_after_restart = read_ndjson(&mut reader2, Duration::from_secs(5)).await;
+    let q_payload = unwrap_tool_call_result(&q_after_restart["result"]).unwrap();
+    let resolved2 = q_payload["caller_awareness"]["resolved_outbound"]
+        .as_array()
+        .expect("HTTP-pre-registered mcp-proxy rebind (query + register) must preserve resolved_outbound");
+    assert_eq!(resolved2.len(), 1);
+    assert_eq!(resolved2[0]["message_id"], m2_id);
+    assert_eq!(resolved2[0]["state"], "delivered");
+    assert_eq!(resolved2[0]["waited_seconds"], 45);
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let rebound_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM mcp_sessions WHERE bound_session_id = 'alice-pre'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            rebound_count, 1,
+            "expected HTTP-pre-registered rebind_session_on_mcp to bind a fresh mcp_sessions row"
+        );
+    }
+
+    drop(tx2);
+    proxy_task2.await.unwrap().unwrap();
+    broker3.stop().await;
+}

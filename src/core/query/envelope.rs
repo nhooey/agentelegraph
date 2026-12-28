@@ -19,8 +19,34 @@ pub struct PendingOutboundSummary {
     pub unread_alert_in_seconds: Option<u64>,
 }
 
-/// Piggybacked synchronous snapshot of a caller's still-pending outbound messages
-/// and waiting inbound queue count.
+/// Terminal resolution state for a previously surfaced unread outbound message.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolvedOutboundState {
+    Delivered,
+    Revoked,
+}
+
+/// Compact one-time summary of a previously surfaced unread outbound message that has
+/// since been delivered to its recipient or revoked by the sender.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ResolvedOutboundSummary {
+    pub message_id: MessageId,
+    pub to_session: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    pub state: ResolvedOutboundState,
+    /// Elapsed wait duration in whole seconds (`(delivered_at - created_at).max(0) / 1000`)
+    /// when `state` is `delivered`; omitted when `state` is `revoked`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waited_seconds: Option<u64>,
+}
+
+/// Piggybacked synchronous snapshot of a caller's still-pending outbound messages,
+/// waiting inbound queue count, and one-time resolutions for previously surfaced
+/// unread outbound messages.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CallerAwareness {
     #[serde(default)]
@@ -34,13 +60,20 @@ pub struct CallerAwareness {
     pub pending_outbound_aged_total: Option<usize>,
     #[serde(default)]
     pub pending_inbound_count: usize,
+    /// One-time resolutions for previously surfaced unread outbound messages that have
+    /// since reached `delivered` or `revoked`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved_outbound: Vec<ResolvedOutboundSummary>,
 }
 
 impl CallerAwareness {
-    /// Returns `true` when both `pending_outbound_total` and `pending_inbound_count` are zero.
+    /// Returns `true` when `pending_outbound_total`, `pending_inbound_count`, and
+    /// `resolved_outbound` are all zero/empty.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.pending_outbound_total == 0 && self.pending_inbound_count == 0
+        self.pending_outbound_total == 0
+            && self.pending_inbound_count == 0
+            && self.resolved_outbound.is_empty()
     }
 }
 

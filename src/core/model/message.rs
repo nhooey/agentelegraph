@@ -43,6 +43,8 @@ pub struct MessageRecord {
     pub unread_alert_at: Option<TimestampMs>,
     pub unread_alert_sent_at: Option<TimestampMs>,
     pub ack_expiry_alert_sent_at: Option<TimestampMs>,
+    pub unread_surfaced_at: Option<TimestampMs>,
+    pub unread_resolved_notified_at: Option<TimestampMs>,
 }
 
 impl MessageRecord {
@@ -159,6 +161,10 @@ struct MessageRecordWireRef<'a> {
     unread_alert_sent_at: Option<TimestampMs>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ack_expiry_alert_sent_at: Option<TimestampMs>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unread_surfaced_at: Option<TimestampMs>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unread_resolved_notified_at: Option<TimestampMs>,
 }
 
 #[derive(Deserialize)]
@@ -198,6 +204,10 @@ struct MessageRecordWire {
     unread_alert_sent_at: Option<TimestampMs>,
     #[serde(default)]
     ack_expiry_alert_sent_at: Option<TimestampMs>,
+    #[serde(default)]
+    unread_surfaced_at: Option<TimestampMs>,
+    #[serde(default)]
+    unread_resolved_notified_at: Option<TimestampMs>,
 }
 
 impl Serialize for MessageRecord {
@@ -226,6 +236,8 @@ impl Serialize for MessageRecord {
             unread_alert_at: self.unread_alert_at,
             unread_alert_sent_at: self.unread_alert_sent_at,
             ack_expiry_alert_sent_at: self.ack_expiry_alert_sent_at,
+            unread_surfaced_at: self.unread_surfaced_at,
+            unread_resolved_notified_at: self.unread_resolved_notified_at,
         }
         .serialize(serializer)
     }
@@ -265,6 +277,8 @@ impl<'de> Deserialize<'de> for MessageRecord {
             unread_alert_at: wire.unread_alert_at,
             unread_alert_sent_at: wire.unread_alert_sent_at,
             ack_expiry_alert_sent_at: wire.ack_expiry_alert_sent_at,
+            unread_surfaced_at: wire.unread_surfaced_at,
+            unread_resolved_notified_at: wire.unread_resolved_notified_at,
         })
     }
 }

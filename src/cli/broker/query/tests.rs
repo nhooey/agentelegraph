@@ -312,6 +312,8 @@ fn build_query_table_projects_sessions_messages_threads_and_summary_ir() {
         unread_alert_at: None,
         unread_alert_sent_at: None,
         ack_expiry_alert_sent_at: None,
+        unread_surfaced_at: None,
+        unread_resolved_notified_at: None,
     };
     let meta_ir = build_query_table(&QueryResponse::Messages(vec![meta_row.clone()]), false);
     assert_eq!(
@@ -425,6 +427,7 @@ fn format_query_envelope_renders_table_awareness_footer_and_pretty_json() {
         pending_outbound_total: 1,
         pending_outbound_aged_total: None,
         pending_inbound_count: 2,
+        resolved_outbound: Vec::new(),
     };
     let envelope = CommandEnvelope::with_awareness(response, Some(awareness));
 

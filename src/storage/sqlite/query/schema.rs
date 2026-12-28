@@ -81,6 +81,8 @@ pub(super) enum Messages {
     UnreadAlertAtMs,
     UnreadAlertSentAtMs,
     AckExpiryAlertSentAtMs,
+    UnreadSurfacedAtMs,
+    UnreadResolvedNotifiedAtMs,
 }
 
 impl Messages {
@@ -108,6 +110,8 @@ impl Messages {
             Self::UnreadAlertAtMs => "unread_alert_at_ms",
             Self::UnreadAlertSentAtMs => "unread_alert_sent_at_ms",
             Self::AckExpiryAlertSentAtMs => "ack_expiry_alert_sent_at_ms",
+            Self::UnreadSurfacedAtMs => "unread_surfaced_at_ms",
+            Self::UnreadResolvedNotifiedAtMs => "unread_resolved_notified_at_ms",
         }
     }
 }
@@ -223,7 +227,7 @@ pub(super) fn text_match_expr(column: Expr, pattern: &str) -> Expr {
     }
 }
 
-/// Appends the canonical 21-column `messages` projection matching [`RawMessageRow::from_row`],
+/// Appends the canonical 23-column `messages` projection matching [`RawMessageRow::from_row`],
 /// redacting `idempotency_key`, `body`, `metadata_json`, and `ack_note` when `!include_body`.
 pub(super) fn project_message_columns(
     stmt: &mut SelectStatement,
@@ -268,6 +272,8 @@ pub(super) fn project_message_columns(
         (alias, Messages::UnreadAlertAtMs),
         (alias, Messages::UnreadAlertSentAtMs),
         (alias, Messages::AckExpiryAlertSentAtMs),
+        (alias, Messages::UnreadSurfacedAtMs),
+        (alias, Messages::UnreadResolvedNotifiedAtMs),
     ]);
 }
 

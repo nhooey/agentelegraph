@@ -34,6 +34,24 @@ impl BrokerService {
         peer: Option<Peer<RoleServer>>,
         mcp_session_id: Option<&str>,
     ) -> Result<CommandEnvelope<RegisterResponse>, BrokerError> {
+        self.register_with_awareness_mode(params, bound_session, peer, mcp_session_id, true)
+            .await
+    }
+
+    /// Registers or refreshes a session with explicit awareness consumption control.
+    ///
+    /// When `consume_awareness` is `false` (used by internal `wait` auto-register/recovery,
+    /// hook HTTP pre-registration, and `mcp-proxy` reconnect rebinding), piggybacked awareness
+    /// stays strictly read-only so unrendered responses never stamp `unread_surfaced_at` or
+    /// claim `resolved_outbound`.
+    pub async fn register_with_awareness_mode(
+        &self,
+        params: RegisterParams,
+        bound_session: Option<&(SessionId, u64)>,
+        peer: Option<Peer<RoleServer>>,
+        mcp_session_id: Option<&str>,
+        consume_awareness: bool,
+    ) -> Result<CommandEnvelope<RegisterResponse>, BrokerError> {
         let raw_id = params
             .session_id
             .filter(|s| !s.trim().is_empty())
@@ -138,12 +156,22 @@ impl BrokerService {
                 None => None,
             };
             let active_listeners = self.active_listeners();
-            let awareness = self.compute_caller_awareness_locked(
-                &**store,
-                &stored.session.session_id,
-                now,
-                &active_listeners,
-            )?;
+            let awareness = if consume_awareness {
+                self.take_caller_awareness_locked(
+                    &mut **store,
+                    &stored.session.session_id,
+                    now,
+                    &active_listeners,
+                    true,
+                )?
+            } else {
+                self.compute_caller_awareness_locked(
+                    &**store,
+                    &stored.session.session_id,
+                    now,
+                    &active_listeners,
+                )?
+            };
             (stored, active_peers, recent_messages, awareness)
         };
 

@@ -120,6 +120,19 @@ impl UpstreamTransport {
         payload: &Value,
         cancel: &CancellationToken,
     ) -> Result<UpstreamPostResult, UpstreamFailure> {
+        self.post_jsonrpc_with_headers(mcp_session_id, payload, &[], cancel)
+            .await
+    }
+
+    /// Variant of [`Self::post_jsonrpc`] attaching additional HTTP request headers (for example
+    /// `X-Agentelegraph-Internal-Rebind: 1` on internal reconnect rebinding requests).
+    pub async fn post_jsonrpc_with_headers(
+        &self,
+        mcp_session_id: Option<&str>,
+        payload: &Value,
+        extra_headers: &[(&str, &str)],
+        cancel: &CancellationToken,
+    ) -> Result<UpstreamPostResult, UpstreamFailure> {
         let mut req = self
             .http
             .post(&self.mcp_url)
@@ -128,6 +141,9 @@ impl UpstreamTransport {
             .json(payload);
         if let Some(sid) = mcp_session_id {
             req = req.header("Mcp-Session-Id", sid);
+        }
+        for &(name, value) in extra_headers {
+            req = req.header(name, value);
         }
 
         let resp = tokio::select! {

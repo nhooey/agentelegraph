@@ -222,6 +222,8 @@ fn message_record_wire_json_preserves_exact_schema_and_rejects_impossible_states
         unread_alert_at: None,
         unread_alert_sent_at: None,
         ack_expiry_alert_sent_at: None,
+        unread_surfaced_at: None,
+        unread_resolved_notified_at: None,
     };
 
     // Pending omits revoked_at, idempotency_key, ack_updated_at_ms, ack_note, unread_alert_at, unread_alert_sent_at (when None) and serializes delivered_at as null.
@@ -236,20 +238,27 @@ fn message_record_wire_json_preserves_exact_schema_and_rejects_impossible_states
     assert!(pending_val.get("ack_note").is_none());
     assert!(pending_val.get("unread_alert_at").is_none());
     assert!(pending_val.get("unread_alert_sent_at").is_none());
+    assert!(pending_val.get("unread_surfaced_at").is_none());
+    assert!(pending_val.get("unread_resolved_notified_at").is_none());
     assert_eq!(
         serde_json::from_value::<MessageRecord>(pending_val).unwrap(),
         pending
     );
 
-    // Populated unread_alert_at and unread_alert_sent_at round-trip cleanly.
+    // Populated unread_alert_at, unread_alert_sent_at, unread_surfaced_at, and
+    // unread_resolved_notified_at round-trip cleanly.
     let with_alert = MessageRecord {
         unread_alert_at: Some(TimestampMs::new(301_000).unwrap()),
         unread_alert_sent_at: Some(TimestampMs::new(302_000).unwrap()),
+        unread_surfaced_at: Some(TimestampMs::new(302_000).unwrap()),
+        unread_resolved_notified_at: Some(TimestampMs::new(310_000).unwrap()),
         ..base(DeliveryStatus::Pending)
     };
     let alert_val = serde_json::to_value(&with_alert).unwrap();
     assert_eq!(alert_val["unread_alert_at"], 301_000);
     assert_eq!(alert_val["unread_alert_sent_at"], 302_000);
+    assert_eq!(alert_val["unread_surfaced_at"], 302_000);
+    assert_eq!(alert_val["unread_resolved_notified_at"], 310_000);
     assert_eq!(
         serde_json::from_value::<MessageRecord>(alert_val).unwrap(),
         with_alert
@@ -989,6 +998,8 @@ mod prop_tests {
             unread_alert_at: None,
             unread_alert_sent_at: None,
             ack_expiry_alert_sent_at: None,
+            unread_surfaced_at: None,
+            unread_resolved_notified_at: None,
         };
         assert!(!pending.is_ack_expired(t(999_999)));
 

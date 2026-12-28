@@ -64,6 +64,7 @@ pub(super) fn build_pending_outbound_rows_select(
         (TableAlias::Messages, Messages::CreatedAtMs),
         (TableAlias::Messages, Messages::UnreadAlertAtMs),
         (TableAlias::Messages, Messages::UnreadAlertSentAtMs),
+        (TableAlias::Messages, Messages::UnreadSurfacedAtMs),
     ])
     .columns([
         (TableAlias::RecipientSessions, Sessions::LastSeenAtMs),
@@ -127,6 +128,7 @@ struct RawAwarenessRow {
     created_at_ms: i64,
     unread_alert_at_ms: Option<i64>,
     unread_alert_sent_at_ms: Option<i64>,
+    unread_surfaced_at_ms: Option<i64>,
     recipient_last_seen_at_ms: Option<i64>,
     recipient_exited_at_ms: Option<i64>,
 }
@@ -140,8 +142,9 @@ impl RawAwarenessRow {
             created_at_ms: row.get(3)?,
             unread_alert_at_ms: row.get(4)?,
             unread_alert_sent_at_ms: row.get(5)?,
-            recipient_last_seen_at_ms: row.get(6)?,
-            recipient_exited_at_ms: row.get(7)?,
+            unread_surfaced_at_ms: row.get(6)?,
+            recipient_last_seen_at_ms: row.get(7)?,
+            recipient_exited_at_ms: row.get(8)?,
         })
     }
 
@@ -154,6 +157,10 @@ impl RawAwarenessRow {
         let unread_alert_at = self.unread_alert_at_ms.map(TimestampMs::new).transpose()?;
         let unread_alert_sent_at = self
             .unread_alert_sent_at_ms
+            .map(TimestampMs::new)
+            .transpose()?;
+        let unread_surfaced_at = self
+            .unread_surfaced_at_ms
             .map(TimestampMs::new)
             .transpose()?;
         let last_seen = self
@@ -176,6 +183,7 @@ impl RawAwarenessRow {
             recipient_status,
             unread_alert_at,
             unread_alert_sent_at,
+            unread_surfaced_at,
         })
     }
 }

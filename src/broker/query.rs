@@ -3,9 +3,10 @@
 use std::collections::BTreeSet;
 
 use crate::core::{
-    CallerAwareness, CommandEnvelope, DomainError, PendingOutboundSummary, Query, QueryResponse,
-    RecipientStatus, SessionId, TimestampMs, append_awareness_footer,
-    compute_unread_alert_in_seconds, glob_match,
+    CallerAwareness, CommandEnvelope, DomainError, MessageId, PendingOutboundSummary, Query,
+    QueryResponse, RecipientStatus, ResolvedOutboundSummary, SessionId, TimestampMs,
+    append_awareness_footer, build_caller_awareness_footer, compute_unread_alert_in_seconds,
+    glob_match,
 };
 use crate::storage::{
     BrokerStore, CallerAwarenessOrder, CallerAwarenessRequest, RawCallerAwareness,
@@ -14,11 +15,13 @@ use crate::storage::{
 
 use super::service::{BrokerError, BrokerService};
 
-/// Pure projection turning storage-level [`RawCallerAwareness`] into [`CallerAwareness`]
-/// with live in-process listener upgrades and configured channel filtering.
+/// Pure projection turning storage-level [`RawCallerAwareness`] and claimed one-time
+/// [`ResolvedOutboundSummary`] items into [`CallerAwareness`] with live in-process
+/// listener upgrades and configured channel filtering.
 fn project_caller_awareness(
     raw: RawCallerAwareness,
     pending_outbound_aged_total: Option<usize>,
+    resolved_outbound: Vec<ResolvedOutboundSummary>,
     now: TimestampMs,
     active_listeners: &BTreeSet<SessionId>,
     include_outbound: bool,
@@ -68,6 +71,7 @@ fn project_caller_awareness(
         pending_outbound_total,
         pending_outbound_aged_total,
         pending_inbound_count,
+        resolved_outbound,
     };
     (!awareness.is_empty()).then_some(awareness)
 }
@@ -105,17 +109,16 @@ impl BrokerService {
         self.display.outbound_unread_footer || self.display.inbound_unread_footer
     }
 
-    /// Computes piggybacked [`CallerAwareness`] against an already-locked [`BrokerStore`],
-    /// short-circuiting cleanly when awareness is disabled.
-    pub(super) fn compute_caller_awareness_locked(
+    /// Computes strictly read-only pending outbound/inbound awareness fields against an
+    /// already-locked [`BrokerStore`].
+    fn read_raw_caller_awareness_locked(
         &self,
         store: &dyn BrokerStore,
         caller: &SessionId,
         now: TimestampMs,
-        active_listeners: &BTreeSet<SessionId>,
-    ) -> Result<Option<CallerAwareness>, BrokerError> {
+    ) -> Result<(RawCallerAwareness, Option<usize>), BrokerError> {
         if !self.awareness_enabled() {
-            return Ok(None);
+            return Ok((RawCallerAwareness::default(), None));
         }
         // Keep structured `caller_awareness.pending_outbound` JSON unfiltered by
         // `display.outbound_unread_min_age_seconds` so agents see unconsumed sends
@@ -155,14 +158,106 @@ impl BrokerService {
         } else {
             None
         };
+        Ok((raw, pending_outbound_aged_total))
+    }
+
+    /// Computes a strictly read-only piggybacked [`CallerAwareness`] against an already-locked
+    /// [`BrokerStore`], short-circuiting cleanly when awareness is disabled.
+    pub(super) fn compute_caller_awareness_locked(
+        &self,
+        store: &dyn BrokerStore,
+        caller: &SessionId,
+        now: TimestampMs,
+        active_listeners: &BTreeSet<SessionId>,
+    ) -> Result<Option<CallerAwareness>, BrokerError> {
+        if !self.awareness_enabled() {
+            return Ok(None);
+        }
+        let (raw, pending_outbound_aged_total) =
+            self.read_raw_caller_awareness_locked(store, caller, now)?;
         Ok(project_caller_awareness(
             raw,
             pending_outbound_aged_total,
+            Vec::new(),
             now,
             active_listeners,
             self.display.outbound_unread_footer,
             self.display.inbound_unread_footer,
         ))
+    }
+
+    /// Computes piggybacked [`CallerAwareness`] for an authenticated broker command against an
+    /// already-locked mutable [`BrokerStore`]:
+    ///
+    /// 1. Reads pending outbound/inbound counts when awareness footers are enabled.
+    /// 2. Atomically claims any one-time `resolved_outbound` entries (even when footers are
+    ///    disabled, so fired `⏳ ❯` unread-timeout alerts still close cleanly).
+    /// 3. When `mark_surfaced` is `true`, idempotently stamps `unread_surfaced_at` **strictly**
+    ///    for pending outbound items actually rendered by [`build_caller_awareness_footer`].
+    pub(super) fn take_caller_awareness_locked(
+        &self,
+        store: &mut dyn BrokerStore,
+        caller: &SessionId,
+        now: TimestampMs,
+        active_listeners: &BTreeSet<SessionId>,
+        mark_surfaced: bool,
+    ) -> Result<Option<CallerAwareness>, BrokerError> {
+        let (raw, pending_outbound_aged_total) =
+            self.read_raw_caller_awareness_locked(&*store, caller, now)?;
+        let unsurfaced_pending_ids: BTreeSet<MessageId> = raw
+            .pending_outbound
+            .iter()
+            .filter(|item| item.unread_surfaced_at.is_none())
+            .map(|item| item.message_id)
+            .collect();
+        let resolved_outbound = store.claim_resolved_outbound_unreads(caller, now)?;
+
+        let awareness = project_caller_awareness(
+            raw,
+            pending_outbound_aged_total,
+            resolved_outbound,
+            now,
+            active_listeners,
+            self.display.outbound_unread_footer,
+            self.display.inbound_unread_footer,
+        );
+
+        if mark_surfaced
+            && !unsurfaced_pending_ids.is_empty()
+            && let Some(ref current) = awareness
+            && let Some(footer) = build_caller_awareness_footer(current, &self.display)
+            && let Some(outbound) = footer.outbound
+        {
+            let newly_surfaced: Vec<MessageId> = outbound
+                .items
+                .iter()
+                .map(|item| item.message_id)
+                .filter(|id| unsurfaced_pending_ids.contains(id))
+                .collect();
+            if !newly_surfaced.is_empty() {
+                store.mark_outbound_unread_surfaced(caller, &newly_surfaced, now)?;
+            }
+        }
+
+        Ok(awareness)
+    }
+
+    /// Acquires the store lock and executes [`Self::take_caller_awareness_locked`].
+    pub(super) async fn take_caller_awareness(
+        &self,
+        caller: &SessionId,
+        now: TimestampMs,
+        mark_surfaced: bool,
+    ) -> Result<Option<CallerAwareness>, BrokerError> {
+        let active_listeners = self.active_listeners();
+        let mut store = self.store.lock().await;
+        self.take_caller_awareness_locked(
+            &mut **store,
+            caller,
+            now,
+            &active_listeners,
+            mark_surfaced,
+        )
     }
 
     /// Computes a strictly read-only, bounded [`CallerAwareness`] snapshot for `caller` at `now`,
@@ -203,6 +298,21 @@ impl BrokerService {
         query: Query,
         caller_session: Option<&SessionId>,
     ) -> Result<CommandEnvelope<QueryResponse>, BrokerError> {
+        self.query_with_awareness_mode(query, caller_session, true)
+            .await
+    }
+
+    /// Variant of [`Self::query`] with explicit awareness consumption control.
+    ///
+    /// When `consume_awareness` is `false` (for example on internal `mcp-proxy` reconnect
+    /// metadata lookups), authenticated awareness stays strictly read-only without claiming
+    /// `resolved_outbound` or stamping `unread_surfaced_at`.
+    pub async fn query_with_awareness_mode(
+        &self,
+        query: Query,
+        caller_session: Option<&SessionId>,
+        consume_awareness: bool,
+    ) -> Result<CommandEnvelope<QueryResponse>, BrokerError> {
         query.validate()?;
         if query.effective_include_body() {
             let Some(caller) = caller_session else {
@@ -218,9 +328,16 @@ impl BrokerService {
             .with_active_listeners(&active_listeners);
 
         let (response, awareness) = {
-            let store = self.store.lock().await;
+            let mut store = self.store.lock().await;
             let response = store.query(&query, &ctx)?;
             let awareness = match caller_session {
+                Some(caller) if consume_awareness => self.take_caller_awareness_locked(
+                    &mut **store,
+                    caller,
+                    now,
+                    &active_listeners,
+                    true,
+                )?,
                 Some(caller) => {
                     self.compute_caller_awareness_locked(&**store, caller, now, &active_listeners)?
                 }

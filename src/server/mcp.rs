@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 use crate::broker::{BrokerError, BrokerService, WaitAuthPlan};
 use crate::channels::advertised_mcp_capabilities;
 use crate::core::SessionId;
+use crate::protocol::http::HEADER_INTERNAL_REBIND;
 use crate::protocol::mcp::{
     AckMessageParams, QueryParams, RegisterParams, RevokeMessageParams, SendMessageParams,
     WaitForMessageParams, tool_definitions,
@@ -347,6 +348,7 @@ impl BrokerMcpHandler {
         }
     }
 
+    #[cfg(test)]
     async fn dispatch_tool(
         &self,
         tool_name: &str,
@@ -355,12 +357,28 @@ impl BrokerMcpHandler {
         peer: Option<Peer<RoleServer>>,
         cancel: CancellationToken,
     ) -> Result<CallToolResult, McpError> {
+        self.dispatch_tool_with_options(tool_name, args, mcp_session_id, peer, cancel, false)
+            .await
+    }
+
+    async fn dispatch_tool_with_options(
+        &self,
+        tool_name: &str,
+        args: serde_json::Value,
+        mcp_session_id: Option<String>,
+        peer: Option<Peer<RoleServer>>,
+        cancel: CancellationToken,
+        internal_rebind: bool,
+    ) -> Result<CallToolResult, McpError> {
         match tool_name {
             "register" => {
-                self.handle_register(args, mcp_session_id, peer, &cancel)
+                self.handle_register(args, mcp_session_id, peer, &cancel, !internal_rebind)
                     .await
             }
-            "query" => self.handle_query(args, mcp_session_id, peer, &cancel).await,
+            "query" => {
+                self.handle_query(args, mcp_session_id, peer, &cancel, !internal_rebind)
+                    .await
+            }
             "send" => self.handle_send(args, mcp_session_id, peer, cancel).await,
             "revoke" => {
                 self.handle_revoke(args, mcp_session_id, peer, &cancel)
@@ -382,6 +400,7 @@ impl BrokerMcpHandler {
         mcp_session_id: Option<String>,
         peer: Option<Peer<RoleServer>>,
         cancel: &CancellationToken,
+        consume_awareness: bool,
     ) -> Result<CallToolResult, McpError> {
         let params: RegisterParams = match serde_json::from_value(args) {
             Ok(p) => p,
@@ -396,7 +415,13 @@ impl BrokerMcpHandler {
             .await;
         match self
             .broker
-            .register_with_mcp_session(params, bound.as_ref(), peer, mcp_session_id.as_deref())
+            .register_with_awareness_mode(
+                params,
+                bound.as_ref(),
+                peer,
+                mcp_session_id.as_deref(),
+                consume_awareness,
+            )
             .await
         {
             Ok(resp) => {
@@ -419,6 +444,7 @@ impl BrokerMcpHandler {
         mcp_session_id: Option<String>,
         peer: Option<Peer<RoleServer>>,
         cancel: &CancellationToken,
+        consume_awareness: bool,
     ) -> Result<CallToolResult, McpError> {
         let params: QueryParams = match serde_json::from_value(args) {
             Ok(p) => p,
@@ -435,7 +461,11 @@ impl BrokerMcpHandler {
             Ok(caller) => caller,
             Err(err) => return Ok(tool_error_result(&format_broker_error(&err))),
         };
-        match self.broker.query(query, caller.as_ref()).await {
+        match self
+            .broker
+            .query_with_awareness_mode(query, caller.as_ref(), consume_awareness)
+            .await
+        {
             Ok(resp) => ok_json_result(&resp),
             Err(err) => Ok(tool_error_result(&format_broker_error(&err))),
         }
@@ -720,6 +750,18 @@ fn extract_request_cancel_token(context: &RequestContext<RoleServer>) -> Option<
         .map(|wrapper| wrapper.0.clone())
 }
 
+fn extract_internal_rebind(context: &RequestContext<RoleServer>) -> bool {
+    context
+        .extensions
+        .get::<axum::http::request::Parts>()
+        .and_then(|parts| parts.headers.get(HEADER_INTERNAL_REBIND))
+        .and_then(|val| val.to_str().ok())
+        .is_some_and(|raw| {
+            let trimmed = raw.trim();
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        })
+}
+
 impl ServerHandler for BrokerMcpHandler {
     fn get_info(&self) -> ServerInfo {
         let experimental = advertised_mcp_capabilities();
@@ -780,6 +822,7 @@ impl ServerHandler for BrokerMcpHandler {
             let args = serde_json::Value::Object(request.arguments.unwrap_or_default());
             let mcp_session_id = extract_mcp_session_id(&context);
             let request_cancel = extract_request_cancel_token(&context);
+            let internal_rebind = extract_internal_rebind(&context);
             let combined_cancel = context.ct.child_token();
             let _forward_guard = request_cancel.map(|req_ct| {
                 let target = combined_cancel.clone();
@@ -789,12 +832,13 @@ impl ServerHandler for BrokerMcpHandler {
                 })))
             });
             handler
-                .dispatch_tool(
+                .dispatch_tool_with_options(
                     request.name.as_ref(),
                     args,
                     mcp_session_id,
                     Some(context.peer),
                     combined_cancel,
+                    internal_rebind,
                 )
                 .await
         }
@@ -1728,6 +1772,43 @@ mod tests {
         assert!(
             aged_rendered.contains("⏳ Unread outbound (1): #2 → charlie: later (idle, 30s ago"),
             "expected only the 30s-old message in rendered footer, got: {aged_rendered:?}"
+        );
+
+        // 3. Closed-loop resolution over MCP: charlie reads both #2 (surfaced in the aged footer)
+        //    and #3 (brand new at 0s, NOT surfaced). Alice's next MCP command emits `✅ Read`
+        //    strictly for #2 (with accurate elapsed duration) and omits #3, and a subsequent
+        //    MCP command emits zero duplicate resolutions.
+        clock.advance_secs(12);
+        let charlie_waited = call_ok(&charlie, "wait", json!({ "timeout_seconds": 0 })).await;
+        assert_eq!(charlie_waited["messages"].as_array().unwrap().len(), 2);
+
+        let alice_resolved = call_ok(
+            &alice,
+            "send",
+            json!({ "to_session": "charlie", "body": "next turn" }),
+        )
+        .await;
+        let resolved = alice_resolved["caller_awareness"]["resolved_outbound"]
+            .as_array()
+            .expect("expected resolved_outbound array");
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0]["message_id"], 2);
+        assert_eq!(resolved[0]["to_session"], "charlie");
+        assert_eq!(resolved[0]["thread_id"], "later");
+        assert_eq!(resolved[0]["state"], "delivered");
+        assert_eq!(resolved[0]["waited_seconds"], 42);
+        let resolved_rendered = alice_resolved["rendered"].as_str().unwrap();
+        assert!(
+            resolved_rendered.contains("✅ Read: #2 → charlie: later (after 42s)"),
+            "expected ✅ Read resolution in MCP rendered output, got: {resolved_rendered:?}"
+        );
+
+        let alice_second = call_ok(&alice, "query", json!({ "view": "sessions" })).await;
+        assert!(
+            alice_second["caller_awareness"]
+                .get("resolved_outbound")
+                .is_none(),
+            "subsequent MCP command must omit resolved_outbound: {alice_second:?}"
         );
     }
 }

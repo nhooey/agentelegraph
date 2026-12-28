@@ -207,6 +207,81 @@ fn format_bridge_payload_supports_rendered_and_zero_echo_messages() {
     assert_eq!(format_bridge_payload(&empty, &display), None);
 }
 
+#[test]
+fn format_bridge_payload_appends_caller_awareness_and_resolved_outbound_for_zero_echo() {
+    let display = default_display_format();
+
+    // 1. Zero-echo wait response with both `resolved_outbound` and aged `pending_outbound`
+    //    appends the full compact awareness footer below the formatted message card.
+    let zero_echo_with_awareness = json!({
+        "messages": [{
+            "id": 77,
+            "from_session": "peer-a",
+            "thread_id": "handoff",
+            "body": "Got it!"
+        }],
+        "rendered": null,
+        "caller_awareness": {
+            "pending_outbound": [{
+                "message_id": 80,
+                "to_session": "peer-b",
+                "thread_id": "deploy",
+                "age_seconds": 45,
+                "recipient_status": "idle"
+            }],
+            "pending_outbound_total": 1,
+            "pending_inbound_count": 0,
+            "resolved_outbound": [{
+                "message_id": 75,
+                "to_session": "peer-a",
+                "thread_id": "handoff",
+                "state": "delivered",
+                "waited_seconds": 95
+            }, {
+                "message_id": 76,
+                "to_session": "peer-c",
+                "state": "revoked"
+            }]
+        }
+    });
+    assert_eq!(
+        format_bridge_payload(&zero_echo_with_awareness, &display).as_deref(),
+        Some(
+            "📩 ❮❮❮ 🤖·peer-a  🧵·\"handoff\"  🔖·77\nGot it!\n\n✅ Read: #75 → peer-a: handoff (after 1m 35s) | ↩️ Revoked: #76 → peer-c | ⏳ Unread outbound (1): #80 → peer-b: deploy (idle, 45s ago)"
+        )
+    );
+
+    // 2. Standalone `resolved_outbound` still renders even when `outbound_unread_footer: false`.
+    let footers_off = DisplayFormat {
+        outbound_unread_footer: false,
+        inbound_unread_footer: false,
+        ..display.clone()
+    };
+    let resolved_only = json!({
+        "messages": [{
+            "id": 81,
+            "from_session": "peer-a",
+            "body": "Done"
+        }],
+        "rendered": null,
+        "caller_awareness": {
+            "pending_outbound": [],
+            "pending_outbound_total": 0,
+            "pending_inbound_count": 0,
+            "resolved_outbound": [{
+                "message_id": 75,
+                "to_session": "peer-a",
+                "state": "delivered",
+                "waited_seconds": 60
+            }]
+        }
+    });
+    assert_eq!(
+        format_bridge_payload(&resolved_only, &footers_off).as_deref(),
+        Some("📩 ❮❮❮ 🤖·peer-a  🔖·81\nDone\n\n✅ Read: #75 → peer-a (after 1m)")
+    );
+}
+
 #[tokio::test]
 async fn missing_agentapi_exits_cleanly_without_retry_storms() {
     let runner = MockAgentApiRunner::missing();

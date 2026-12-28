@@ -1,17 +1,17 @@
 //! Message insert, idempotent deduplication, atomic FIFO drain, acknowledgment, and revocation SQL queries.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::core::{
     AckMessageInput, AckState, AlertDecision, AlertSweepKind, AlertSweepOutcome, DeliveryState,
     DeliveryStatus, DomainError, IdempotencyKey, MessageBody, MessageHistoryQuery, MessageId,
-    MessageQueryRow, MessageRecord, RecipientStatus, RedeliveryPolicy, SendMessageInput, SessionId,
-    SuppressedAlert, TimestampMs, classify_live_session_status, decide_unread_alert,
-    elapsed_ms_since, is_ack_lease_expired, next_ack_deadline_on_ack, normalize_optional_text,
-    validate_ack_note, validate_ack_parts, validate_ack_timeout_seconds, validate_ack_transition,
-    validate_send_ack_lease,
+    MessageQueryRow, MessageRecord, RecipientStatus, RedeliveryPolicy, ResolvedOutboundState,
+    ResolvedOutboundSummary, SendMessageInput, SessionId, SuppressedAlert, TimestampMs,
+    classify_live_session_status, decide_unread_alert, elapsed_ms_since, is_ack_lease_expired,
+    next_ack_deadline_on_ack, normalize_optional_text, validate_ack_note, validate_ack_parts,
+    validate_ack_timeout_seconds, validate_ack_transition, validate_send_ack_lease,
 };
 use crate::storage::{AlertSweepContext, StorageError, StoredMessage};
 
@@ -39,12 +39,12 @@ pub(super) fn decode_delivery_attempts(raw: i64) -> Result<u32, DomainError> {
 }
 
 /// Number of columns projected by [`msg_cols!`] and decoded by [`RawMessageRow::from_row`].
-pub(super) const MESSAGE_COLUMN_COUNT: usize = 21;
+pub(super) const MESSAGE_COLUMN_COUNT: usize = 23;
 
-/// Canonical 21-column `messages` projection shared across every raw SQL `SELECT` in this module.
+/// Canonical 23-column `messages` projection shared across every raw SQL `SELECT` in this module.
 macro_rules! msg_cols {
     () => {
-        "id, from_session, to_session, thread_id, idempotency_key, body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms, ack_state, ack_updated_at_ms, ack_note, require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts, unread_alert_at_ms, unread_alert_sent_at_ms, ack_expiry_alert_sent_at_ms"
+        "id, from_session, to_session, thread_id, idempotency_key, body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms, ack_state, ack_updated_at_ms, ack_note, require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts, unread_alert_at_ms, unread_alert_sent_at_ms, ack_expiry_alert_sent_at_ms, unread_surfaced_at_ms, unread_resolved_notified_at_ms"
     };
 }
 
@@ -72,6 +72,8 @@ pub(super) struct RawMessageRow {
     pub(super) unread_alert_at_ms: Option<i64>,
     pub(super) unread_alert_sent_at_ms: Option<i64>,
     pub(super) ack_expiry_alert_sent_at_ms: Option<i64>,
+    pub(super) unread_surfaced_at_ms: Option<i64>,
+    pub(super) unread_resolved_notified_at_ms: Option<i64>,
 }
 
 struct DecodedMessageFields {
@@ -93,6 +95,8 @@ struct DecodedMessageFields {
     unread_alert_at: Option<TimestampMs>,
     unread_alert_sent_at: Option<TimestampMs>,
     ack_expiry_alert_sent_at: Option<TimestampMs>,
+    unread_surfaced_at: Option<TimestampMs>,
+    unread_resolved_notified_at: Option<TimestampMs>,
 }
 
 impl RawMessageRow {
@@ -119,6 +123,8 @@ impl RawMessageRow {
             unread_alert_at_ms: row.get(18)?,
             unread_alert_sent_at_ms: row.get(19)?,
             ack_expiry_alert_sent_at_ms: row.get(20)?,
+            unread_surfaced_at_ms: row.get(21)?,
+            unread_resolved_notified_at_ms: row.get(22)?,
         })
     }
 
@@ -148,6 +154,14 @@ impl RawMessageRow {
             .ack_expiry_alert_sent_at_ms
             .map(TimestampMs::new)
             .transpose()?;
+        let unread_surfaced_at = self
+            .unread_surfaced_at_ms
+            .map(TimestampMs::new)
+            .transpose()?;
+        let unread_resolved_notified_at = self
+            .unread_resolved_notified_at_ms
+            .map(TimestampMs::new)
+            .transpose()?;
         Ok(DecodedMessageFields {
             id: MessageId::new(self.id)?,
             from_session,
@@ -171,6 +185,8 @@ impl RawMessageRow {
             unread_alert_at,
             unread_alert_sent_at,
             ack_expiry_alert_sent_at,
+            unread_surfaced_at,
+            unread_resolved_notified_at,
         })
     }
 
@@ -202,6 +218,8 @@ impl RawMessageRow {
             unread_alert_at: fields.unread_alert_at,
             unread_alert_sent_at: fields.unread_alert_sent_at,
             ack_expiry_alert_sent_at: fields.ack_expiry_alert_sent_at,
+            unread_surfaced_at: fields.unread_surfaced_at,
+            unread_resolved_notified_at: fields.unread_resolved_notified_at,
         })
     }
 
@@ -255,6 +273,8 @@ impl RawMessageRow {
             unread_alert_at: fields.unread_alert_at,
             unread_alert_sent_at: fields.unread_alert_sent_at,
             ack_expiry_alert_sent_at: fields.ack_expiry_alert_sent_at,
+            unread_surfaced_at: fields.unread_surfaced_at,
+            unread_resolved_notified_at: fields.unread_resolved_notified_at,
         })
     }
 }
@@ -301,6 +321,27 @@ WHERE delivery_state = 'delivered'
 ORDER BY ack_deadline_at_ms ASC, id ASC
 LIMIT ?2"
 );
+
+// Pin `idx_messages_pending_unread_resolutions (from_session, id)` so SQLite deterministically
+// seeks the sparse partial index in `id ASC` order with zero temp B-tree sort across builds
+// and ANALYZE statistics (avoiding ties with `idx_messages_state_from_created`).
+pub(super) const SQL_HAS_PENDING_UNREAD_RESOLUTIONS: &str = "
+SELECT 1
+FROM messages INDEXED BY idx_messages_pending_unread_resolutions
+WHERE from_session = ?1
+  AND unread_surfaced_at_ms IS NOT NULL
+  AND unread_resolved_notified_at_ms IS NULL
+  AND delivery_state IN ('delivered', 'revoked')
+LIMIT 1";
+
+pub(super) const SQL_SELECT_PENDING_UNREAD_RESOLUTIONS: &str = "
+SELECT id, to_session, thread_id, delivery_state, created_at_ms, delivered_at_ms
+FROM messages INDEXED BY idx_messages_pending_unread_resolutions
+WHERE from_session = ?1
+  AND unread_surfaced_at_ms IS NOT NULL
+  AND unread_resolved_notified_at_ms IS NULL
+  AND delivery_state IN ('delivered', 'revoked')
+ORDER BY id ASC";
 
 pub(super) const SQL_LIST_HISTORY_CALLER_RECENT: &str = concat!(
     "SELECT ",
@@ -1042,6 +1083,21 @@ impl SqliteStore {
                 !stored.deduplicated,
                 "synthetic broker alert must never collide on idempotency_key"
             );
+            if matches!(kind, AlertSweepKind::UnreadTimeout) {
+                tx.execute(
+                    "UPDATE messages
+                     SET unread_surfaced_at_ms = ?1
+                     WHERE id = ?2
+                       AND from_session = ?3
+                       AND delivery_state = 'pending'
+                       AND unread_surfaced_at_ms IS NULL",
+                    params![
+                        ctx.now.as_i64(),
+                        original.id.as_i64(),
+                        original.from_session.as_str(),
+                    ],
+                )?;
+            }
             enqueued.push(stored.message);
         }
 
@@ -1051,6 +1107,145 @@ impl SqliteStore {
             enqueued,
             suppressed,
         })
+    }
+
+    pub(super) fn mark_outbound_unread_surfaced_sql(
+        &mut self,
+        from_session: &SessionId,
+        message_ids: &[MessageId],
+        now: TimestampMs,
+    ) -> Result<usize, StorageError> {
+        let targets: BTreeSet<MessageId> = message_ids.iter().copied().collect();
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut marked_count = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE messages
+                 SET unread_surfaced_at_ms = ?1
+                 WHERE id = ?2
+                   AND from_session = ?3
+                   AND delivery_state = 'pending'
+                   AND unread_surfaced_at_ms IS NULL",
+            )?;
+            for id in targets {
+                let updated =
+                    stmt.execute(params![now.as_i64(), id.as_i64(), from_session.as_str(),])?;
+                marked_count = marked_count.saturating_add(updated);
+            }
+        }
+        tx.commit()?;
+        Ok(marked_count)
+    }
+
+    pub(super) fn claim_resolved_outbound_unreads_sql(
+        &mut self,
+        from_session: &SessionId,
+        now: TimestampMs,
+    ) -> Result<Vec<ResolvedOutboundSummary>, StorageError> {
+        // Fast read-only probe against `idx_messages_pending_unread_resolutions` avoids
+        // opening a write transaction on the common hot path with zero pending resolutions.
+        let has_pending: Option<i64> = self
+            .conn
+            .query_row(
+                SQL_HAS_PENDING_UNREAD_RESOLUTIONS,
+                params![from_session.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if has_pending.is_none() {
+            return Ok(Vec::new());
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        struct RawResolvedOutboundRow {
+            id: i64,
+            to_session: String,
+            thread_id: Option<String>,
+            delivery_state: String,
+            created_at_ms: i64,
+            delivered_at_ms: Option<i64>,
+        }
+
+        let rows: Vec<RawResolvedOutboundRow> = {
+            let mut stmt = tx.prepare(SQL_SELECT_PENDING_UNREAD_RESOLUTIONS)?;
+            let mapped = stmt.query_map(params![from_session.as_str()], |row| {
+                Ok(RawResolvedOutboundRow {
+                    id: row.get(0)?,
+                    to_session: row.get(1)?,
+                    thread_id: row.get(2)?,
+                    delivery_state: row.get(3)?,
+                    created_at_ms: row.get(4)?,
+                    delivered_at_ms: row.get(5)?,
+                })
+            })?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let resolved: Vec<ResolvedOutboundSummary> = rows
+            .into_iter()
+            .map(|row| {
+                let message_id = MessageId::new(row.id)?;
+                let to_session = SessionId::parse(&row.to_session)?;
+                let created_at = TimestampMs::new(row.created_at_ms)?;
+                let (state, waited_seconds) = match DeliveryState::parse(&row.delivery_state)? {
+                    DeliveryState::Delivered => {
+                        let delivered_raw = row.delivered_at_ms.ok_or_else(|| {
+                            DomainError::InvalidDeliveryState {
+                                value: "delivered without delivered_at".to_owned(),
+                            }
+                        })?;
+                        let delivered_at = TimestampMs::new(delivered_raw)?;
+                        (
+                            ResolvedOutboundState::Delivered,
+                            Some(elapsed_ms_since(delivered_at, created_at) / 1_000),
+                        )
+                    }
+                    DeliveryState::Revoked => (ResolvedOutboundState::Revoked, None),
+                    DeliveryState::Pending => {
+                        return Err(StorageError::Domain(DomainError::InvalidDeliveryState {
+                            value: "pending".to_owned(),
+                        }));
+                    }
+                };
+                Ok(ResolvedOutboundSummary {
+                    message_id,
+                    to_session,
+                    thread_id: row.thread_id,
+                    state,
+                    waited_seconds,
+                })
+            })
+            .collect::<Result<Vec<_>, StorageError>>()?;
+
+        if !resolved.is_empty() {
+            let mut update = tx.prepare(
+                "UPDATE messages
+                 SET unread_resolved_notified_at_ms = ?1
+                 WHERE id = ?2
+                   AND from_session = ?3
+                   AND unread_surfaced_at_ms IS NOT NULL
+                   AND unread_resolved_notified_at_ms IS NULL
+                   AND delivery_state IN ('delivered', 'revoked')",
+            )?;
+            for item in &resolved {
+                update.execute(params![
+                    now.as_i64(),
+                    item.message_id.as_i64(),
+                    from_session.as_str(),
+                ])?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(resolved)
     }
 }
 
@@ -1222,6 +1417,8 @@ fn insert_message_in_tx(
             unread_alert_at: input.unread_alert_at,
             unread_alert_sent_at: None,
             ack_expiry_alert_sent_at: None,
+            unread_surfaced_at: None,
+            unread_resolved_notified_at: None,
         },
         deduplicated: false,
     })

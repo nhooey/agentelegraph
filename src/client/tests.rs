@@ -1898,3 +1898,199 @@ async fn http_wait_and_send_preserve_structured_body_for_codex_and_envelopes_pre
 
     server.abort();
 }
+
+#[tokio::test]
+async fn http_register_session_keeps_awareness_read_only_without_consuming_resolutions() {
+    use std::sync::Arc;
+
+    use crate::broker::{BrokerOptions, ManualClock};
+    use crate::core::{RegisterMode, ResolvedOutboundState};
+    use crate::storage::sqlite::SqliteStore;
+
+    let clock = ManualClock::from_millis(5_000_000).unwrap();
+    let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+        .unwrap()
+        .config;
+    let broker = BrokerService::with_options(
+        Box::new(SqliteStore::open_in_memory().unwrap()),
+        BrokerOptions::new(config.sessions.clone(), config.display.clone())
+            .with_clock(Arc::new(clock.clone()))
+            .with_timing_dir(None),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_router(broker, &config);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = BrokerClient::from_socket_addr(addr, DEFAULT_CLIENT_TIMEOUT).unwrap();
+
+    let alice = client
+        .register_session(&RegisterParams {
+            session_id: Some("alice".to_owned()),
+            vendor: "codex".to_owned(),
+            workspace: "/repo".to_owned(),
+            mode: Some(RegisterMode::Listen),
+            ..RegisterParams::default()
+        })
+        .await
+        .unwrap()
+        .body
+        .unwrap()
+        .data;
+    let bob = client
+        .register_session(&RegisterParams {
+            session_id: Some("bob".to_owned()),
+            vendor: "codex".to_owned(),
+            workspace: "/repo".to_owned(),
+            mode: Some(RegisterMode::OnDemand),
+            ..RegisterParams::default()
+        })
+        .await
+        .unwrap()
+        .body
+        .unwrap()
+        .data;
+    let _charlie = client
+        .register_session(&RegisterParams {
+            session_id: Some("charlie".to_owned()),
+            vendor: "codex".to_owned(),
+            workspace: "/repo".to_owned(),
+            mode: Some(RegisterMode::OnDemand),
+            ..RegisterParams::default()
+        })
+        .await
+        .unwrap()
+        .body
+        .unwrap()
+        .data;
+
+    // 1. Send m1 -> bob, advance 30s and surface m1 via authenticated query, then send m2 ->
+    //    charlie while m1 is still pending (0s old, so m2 is NOT surfaced and m1 is NOT resolved).
+    let m1 = client
+        .send_message(&SendMessageParams {
+            from_session: Some("alice".to_owned()),
+            session_secret: Some(alice.session_secret.clone()),
+            to_session: Some("bob".to_owned()),
+            thread_id: Some("hook-reg".to_owned()),
+            body: "will surface and resolve".to_owned(),
+            ..SendMessageParams::default()
+        })
+        .await
+        .unwrap()
+        .body
+        .unwrap()
+        .data
+        .message
+        .unwrap();
+    clock.advance_secs(30);
+    let _ = client
+        .query_with_auth(
+            &Query::default(),
+            Some("alice"),
+            Some(&alice.session_secret),
+        )
+        .await
+        .unwrap();
+    let m2 = client
+        .send_message(&SendMessageParams {
+            from_session: Some("alice".to_owned()),
+            session_secret: Some(alice.session_secret.clone()),
+            to_session: Some("charlie".to_owned()),
+            body: "unsurfaced aged".to_owned(),
+            ..SendMessageParams::default()
+        })
+        .await
+        .unwrap()
+        .body
+        .unwrap()
+        .data
+        .message
+        .unwrap();
+
+    // Advance 30s (m1 total wait = 60s, m2 age = 30s and unsurfaced), then bob drains m1.
+    clock.advance_secs(30);
+    let _ = client
+        .wait_for_message(&WaitForMessageParams {
+            session_id: Some("bob".to_owned()),
+            session_secret: Some(bob.session_secret.clone()),
+            timeout_seconds: Some(0),
+            ..WaitForMessageParams::default()
+        })
+        .await
+        .unwrap();
+
+    // 2. Hook HTTP pre-registration (`POST /sessions/register`) refreshes alice with read-only
+    //    awareness: reports pending_outbound_total == 1, omits resolved_outbound, and leaves
+    //    m1 unclaimed and m2 unsurfaced!
+    let pre_reg = client
+        .register_session(&RegisterParams {
+            session_id: Some("alice".to_owned()),
+            vendor: "codex".to_owned(),
+            workspace: "/repo".to_owned(),
+            session_secret: Some(alice.session_secret.clone()),
+            mode: Some(RegisterMode::Listen),
+            ..RegisterParams::default()
+        })
+        .await
+        .unwrap()
+        .body
+        .unwrap();
+    let pre_reg_awareness = pre_reg
+        .caller_awareness
+        .as_ref()
+        .expect("read-only pending_outbound still visible");
+    assert_eq!(pre_reg_awareness.pending_outbound_total, 1);
+    assert!(
+        pre_reg_awareness.resolved_outbound.is_empty(),
+        "POST /sessions/register must not consume resolved_outbound"
+    );
+
+    let m1_status = client
+        .get_message(Some("alice"), Some(&alice.session_secret), m1.id.as_i64())
+        .await
+        .unwrap()
+        .body
+        .unwrap()
+        .message;
+    assert_eq!(m1_status.unread_resolved_notified_at, None);
+    let m2_status = client
+        .get_message(Some("alice"), Some(&alice.session_secret), m2.id.as_i64())
+        .await
+        .unwrap()
+        .body
+        .unwrap()
+        .message;
+    assert_eq!(m2_status.unread_surfaced_at, None);
+
+    // 3. Interactive authenticated `POST /query` claims m1's resolution and surfaces m2.
+    let next_q = client
+        .query_with_auth(
+            &Query::default(),
+            Some("alice"),
+            Some(&alice.session_secret),
+        )
+        .await
+        .unwrap()
+        .body
+        .unwrap();
+    let awareness = next_q.caller_awareness.unwrap();
+    assert_eq!(awareness.resolved_outbound.len(), 1);
+    assert_eq!(awareness.resolved_outbound[0].message_id, m1.id);
+    assert_eq!(
+        awareness.resolved_outbound[0].state,
+        ResolvedOutboundState::Delivered
+    );
+    assert_eq!(awareness.resolved_outbound[0].waited_seconds, Some(60));
+
+    let m2_after = client
+        .get_message(Some("alice"), Some(&alice.session_secret), m2.id.as_i64())
+        .await
+        .unwrap()
+        .body
+        .unwrap()
+        .message;
+    assert!(m2_after.unread_surfaced_at.is_some());
+
+    server.abort();
+}
