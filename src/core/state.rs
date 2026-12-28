@@ -7,17 +7,24 @@ use crate::core::alerts::{
 
 use crate::core::model::{
     AckMessageInput, AckState, ClientVendor, DeliveryStatus, DomainError, ExistingSession,
-    MessageBody, MessageHistoryQuery, MessageId, MessageRecord, PeerSummary, RedeliveryPolicy,
-    RegisterInput, SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs,
-    Workspace, elapsed_ms_since, next_ack_deadline_on_ack, normalize_optional_text,
-    resolve_registration, resolve_session_attributes, validate_ack_note, validate_ack_transition,
+    FederationOutboxEntry, FederationOutboxState, MessageBody, MessageHistoryQuery, MessageId,
+    MessageRecord, OutboxId, PeerSummary, RedeliveryPolicy, RegisterInput, SendMessageInput,
+    SessionId, SessionRecord, SessionSecret, TimestampMs, Workspace, elapsed_ms_since,
+    next_ack_deadline_on_ack, normalize_optional_text, resolve_registration,
+    resolve_session_attributes, validate_ack_note, validate_ack_transition,
     validate_conversation_id, validate_send_ack_lease, validate_session_metadata,
 };
 use crate::core::query::{ResolvedOutboundState, ResolvedOutboundSummary};
 
+mod federation;
 mod query;
 #[cfg(test)]
 mod tests;
+
+pub use federation::{
+    AckRelayEnvelopesOutcome, ClaimOutboxOutcome, EnqueueFederatedSendOutcome,
+    EnqueueOutboxOutcome, MarkOutboxDeliveredOutcome, UpdateOutboxOutcome,
+};
 
 /// Pure in-memory representation of the broker's sessions and durable message queue.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -25,8 +32,10 @@ pub struct BrokerState {
     pub sessions: BTreeMap<SessionId, SessionRecord>,
     pub session_secrets: BTreeMap<SessionId, SessionSecret>,
     pub messages: BTreeMap<MessageId, MessageRecord>,
+    pub federation_outbox: BTreeMap<OutboxId, FederationOutboxEntry>,
     pub protected_sessions: BTreeSet<SessionId>,
     pub next_message_id: i64,
+    pub next_outbox_id: i64,
 }
 
 /// Result of registering or refreshing a session.
@@ -123,8 +132,10 @@ impl BrokerState {
             sessions: BTreeMap::new(),
             session_secrets: BTreeMap::new(),
             messages: BTreeMap::new(),
+            federation_outbox: BTreeMap::new(),
             protected_sessions: BTreeSet::new(),
             next_message_id: 1,
+            next_outbox_id: 1,
         }
     }
 
@@ -210,8 +221,10 @@ impl BrokerState {
                 sessions,
                 session_secrets,
                 messages: self.messages.clone(),
+                federation_outbox: self.federation_outbox.clone(),
                 protected_sessions,
                 next_message_id: self.next_message_id,
+                next_outbox_id: self.next_outbox_id,
             },
             session: record,
             session_secret: resolution.session_secret,
@@ -251,8 +264,10 @@ impl BrokerState {
                 sessions,
                 session_secrets: self.session_secrets.clone(),
                 messages: self.messages.clone(),
+                federation_outbox: self.federation_outbox.clone(),
                 protected_sessions: self.protected_sessions.clone(),
                 next_message_id: self.next_message_id,
+                next_outbox_id: self.next_outbox_id,
             },
             found,
         )
@@ -314,8 +329,10 @@ impl BrokerState {
                         sessions,
                         session_secrets: self.session_secrets.clone(),
                         messages: self.messages.clone(),
+                        federation_outbox: self.federation_outbox.clone(),
                         protected_sessions: self.protected_sessions.clone(),
                         next_message_id: self.next_message_id,
+                        next_outbox_id: self.next_outbox_id,
                     },
                     message: existing.clone(),
                     deduplicated: true,
@@ -358,6 +375,9 @@ impl BrokerState {
             ack_expiry_alert_sent_at: None,
             unread_surfaced_at: None,
             unread_resolved_notified_at: None,
+            origin_node: None,
+            origin_message_id: None,
+            envelope_id: None,
         };
 
         let messages = self
@@ -374,8 +394,10 @@ impl BrokerState {
                 sessions,
                 session_secrets: self.session_secrets.clone(),
                 messages,
+                federation_outbox: self.federation_outbox.clone(),
                 protected_sessions: self.protected_sessions.clone(),
                 next_message_id: id.as_i64().saturating_add(1),
+                next_outbox_id: self.next_outbox_id,
             },
             message,
             deduplicated: false,
@@ -453,8 +475,10 @@ impl BrokerState {
                 sessions,
                 session_secrets: self.session_secrets.clone(),
                 messages,
+                federation_outbox: self.federation_outbox.clone(),
                 protected_sessions: self.protected_sessions.clone(),
                 next_message_id: self.next_message_id,
+                next_outbox_id: self.next_outbox_id,
             },
             delivered,
         }
@@ -515,8 +539,10 @@ impl BrokerState {
                 sessions,
                 session_secrets: self.session_secrets.clone(),
                 messages,
+                federation_outbox: self.federation_outbox.clone(),
                 protected_sessions: self.protected_sessions.clone(),
                 next_message_id: self.next_message_id,
+                next_outbox_id: self.next_outbox_id,
             },
             reply: matched,
         }
@@ -537,6 +563,7 @@ impl BrokerState {
                 session_id: from_session.clone(),
             });
         }
+        let was_queued_for_peer = existing.status.is_queued_for_peer();
         let status = existing
             .status
             .revoke(now)
@@ -562,6 +589,27 @@ impl BrokerState {
             })
             .collect();
 
+        let federation_outbox = if was_queued_for_peer {
+            self.federation_outbox
+                .iter()
+                .map(|(id, entry)| {
+                    let updated =
+                        if entry.local_message_id == Some(message_id) && entry.state.is_pending() {
+                            FederationOutboxEntry {
+                                state: FederationOutboxState::Cancelled,
+                                updated_at: now,
+                                ..entry.clone()
+                            }
+                        } else {
+                            entry.clone()
+                        };
+                    (*id, updated)
+                })
+                .collect()
+        } else {
+            self.federation_outbox.clone()
+        };
+
         let sessions = touch_session_activity(&self.sessions, from_session, now);
 
         Ok(RevokeOutcome {
@@ -569,8 +617,10 @@ impl BrokerState {
                 sessions,
                 session_secrets: self.session_secrets.clone(),
                 messages,
+                federation_outbox,
                 protected_sessions: self.protected_sessions.clone(),
                 next_message_id: self.next_message_id,
+                next_outbox_id: self.next_outbox_id,
             },
             message: revoked,
         })
@@ -610,9 +660,9 @@ impl BrokerState {
                 DeliveryStatus::Delivered { at: input.now },
                 existing.delivery_attempts.saturating_add(1),
             ),
-            other @ (DeliveryStatus::Delivered { .. } | DeliveryStatus::Revoked { .. }) => {
-                (other, existing.delivery_attempts)
-            }
+            other @ (DeliveryStatus::QueuedForPeer
+            | DeliveryStatus::Delivered { .. }
+            | DeliveryStatus::Revoked { .. }) => (other, existing.delivery_attempts),
         };
         let ack_deadline_at_ms = next_ack_deadline_on_ack(
             next_status.state(),
@@ -659,8 +709,10 @@ impl BrokerState {
                 sessions,
                 session_secrets: self.session_secrets.clone(),
                 messages,
+                federation_outbox: self.federation_outbox.clone(),
                 protected_sessions: self.protected_sessions.clone(),
                 next_message_id: self.next_message_id,
+                next_outbox_id: self.next_outbox_id,
             },
             message: updated_message,
         })
@@ -726,8 +778,10 @@ impl BrokerState {
                 sessions: self.sessions.clone(),
                 session_secrets: self.session_secrets.clone(),
                 messages,
+                federation_outbox: self.federation_outbox.clone(),
                 protected_sessions: self.protected_sessions.clone(),
                 next_message_id: self.next_message_id,
+                next_outbox_id: self.next_outbox_id,
             },
             claimed,
         }
@@ -801,8 +855,10 @@ impl BrokerState {
                 sessions: self.sessions.clone(),
                 session_secrets: self.session_secrets.clone(),
                 messages,
+                federation_outbox: self.federation_outbox.clone(),
                 protected_sessions: self.protected_sessions.clone(),
                 next_message_id: self.next_message_id,
+                next_outbox_id: self.next_outbox_id,
             },
             claimed,
         }
@@ -948,8 +1004,10 @@ impl BrokerState {
                 sessions: self.sessions.clone(),
                 session_secrets: self.session_secrets.clone(),
                 messages,
+                federation_outbox: self.federation_outbox.clone(),
                 protected_sessions: self.protected_sessions.clone(),
                 next_message_id: self.next_message_id,
+                next_outbox_id: self.next_outbox_id,
             },
             marked_count,
         }
@@ -976,7 +1034,7 @@ impl BrokerState {
                 continue;
             }
             let summary = match msg.status {
-                DeliveryStatus::Pending => continue,
+                DeliveryStatus::QueuedForPeer | DeliveryStatus::Pending => continue,
                 DeliveryStatus::Delivered { at } => ResolvedOutboundSummary {
                     message_id: msg.id,
                     to_session: msg.to_session.clone(),
@@ -1024,8 +1082,10 @@ impl BrokerState {
                 sessions: self.sessions.clone(),
                 session_secrets: self.session_secrets.clone(),
                 messages,
+                federation_outbox: self.federation_outbox.clone(),
                 protected_sessions: self.protected_sessions.clone(),
                 next_message_id: self.next_message_id,
+                next_outbox_id: self.next_outbox_id,
             },
             resolved,
         }
@@ -1136,13 +1196,15 @@ impl BrokerState {
             sessions,
             session_secrets,
             messages,
+            federation_outbox: self.federation_outbox.clone(),
             protected_sessions: self.protected_sessions.clone(),
             next_message_id: self.next_message_id,
+            next_outbox_id: self.next_outbox_id,
         }
     }
 }
 
-fn touch_session_activity(
+pub(super) fn touch_session_activity(
     sessions: &BTreeMap<SessionId, SessionRecord>,
     session_id: &SessionId,
     now: TimestampMs,
@@ -1380,6 +1442,9 @@ mod prune_tests {
                 ack_expiry_alert_sent_at: None,
                 unread_surfaced_at: None,
                 unread_resolved_notified_at: None,
+                origin_node: None,
+                origin_message_id: None,
+                envelope_id: None,
             },
         );
 

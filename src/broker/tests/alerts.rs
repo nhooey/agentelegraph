@@ -1279,6 +1279,84 @@ impl BrokerStore for FailOnceClaimStore {
         self.inner.send_messages_batch(inputs)
     }
 
+    fn enqueue_federated_send(
+        &mut self,
+        input: crate::core::EnqueueFederatedSendInput,
+    ) -> Result<crate::storage::StoredFederatedSend, StorageError> {
+        self.inner.enqueue_federated_send(input)
+    }
+
+    fn ingest_federated_message(
+        &mut self,
+        input: crate::core::IngestFederatedMessageInput,
+    ) -> Result<StoredMessage, StorageError> {
+        self.inner.ingest_federated_message(input)
+    }
+
+    fn enqueue_relay_envelope(
+        &mut self,
+        input: crate::core::EnqueueRelayEnvelopeInput,
+    ) -> Result<crate::storage::StoredOutboxEntry, StorageError> {
+        self.inner.enqueue_relay_envelope(input)
+    }
+
+    fn claim_due_outbox_entries(
+        &mut self,
+        input: &crate::core::ClaimOutboxEntriesInput,
+    ) -> Result<Vec<crate::core::FederationOutboxEntry>, StorageError> {
+        self.inner.claim_due_outbox_entries(input)
+    }
+
+    fn mark_outbox_delivered(
+        &mut self,
+        input: crate::core::MarkOutboxDeliveredInput,
+    ) -> Result<crate::storage::OutboxDeliveryOutcome, StorageError> {
+        self.inner.mark_outbox_delivered(input)
+    }
+
+    fn mark_outbox_retry(
+        &mut self,
+        input: crate::core::MarkOutboxRetryInput,
+    ) -> Result<crate::core::FederationOutboxEntry, StorageError> {
+        self.inner.mark_outbox_retry(input)
+    }
+
+    fn mark_outbox_failed(
+        &mut self,
+        input: crate::core::MarkOutboxFailedInput,
+    ) -> Result<crate::core::FederationOutboxEntry, StorageError> {
+        self.inner.mark_outbox_failed(input)
+    }
+
+    fn pull_relay_envelopes(
+        &self,
+        input: &crate::core::PullRelayEnvelopesInput,
+    ) -> Result<Vec<crate::core::FederationOutboxEntry>, StorageError> {
+        self.inner.pull_relay_envelopes(input)
+    }
+
+    fn ack_relay_envelopes(
+        &mut self,
+        input: crate::core::AckRelayEnvelopesInput,
+    ) -> Result<usize, StorageError> {
+        self.inner.ack_relay_envelopes(input)
+    }
+
+    fn get_outbox_entry(
+        &self,
+        outbox_id: crate::core::OutboxId,
+    ) -> Result<Option<crate::core::FederationOutboxEntry>, StorageError> {
+        self.inner.get_outbox_entry(outbox_id)
+    }
+
+    fn list_outbox_entries(
+        &self,
+        state: Option<crate::core::FederationOutboxState>,
+        limit: usize,
+    ) -> Result<Vec<crate::core::FederationOutboxEntry>, StorageError> {
+        self.inner.list_outbox_entries(state, limit)
+    }
+
     fn drain_unread(
         &mut self,
         session_id: &SessionId,

@@ -6,13 +6,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::core::{
-    AckMessageInput, AckState, AckStatus, AlertSuppressionReason, AlertSweepKind,
-    BROKER_SYSTEM_SESSION_ID, ClientVendor, DeliveryState, DeliveryStatus, DomainError, Harness,
-    IdempotencyKey, MAX_ACK_NOTE_BYTES, MAX_HISTORY_LIMIT, MessageFilter, MessageHistoryQuery,
-    MessageId, Query, QueryResponse, QuerySort, QueryView, RecipientStatus, RedeliveryPolicy,
-    RegisterInput, RegisterMode, SendMessageInput, SessionId, SessionSecret, SessionSelector,
-    StaticIdentityPolicy, SummaryGroupBy, TimestampMs, is_ack_timeout_alert,
-    is_unread_timeout_alert,
+    AckMessageInput, AckRelayEnvelopesInput, AckState, AckStatus, AlertSuppressionReason,
+    AlertSweepKind, BROKER_SYSTEM_SESSION_ID, ClaimOutboxEntriesInput, ClientVendor, DeliveryState,
+    DeliveryStatus, DomainError, EnqueueFederatedSendInput, EnqueueRelayEnvelopeInput, EnvelopeId,
+    FederationEnvelopeKind, FederationOutboxState, Harness, IdempotencyKey,
+    IngestFederatedMessageInput, MAX_ACK_NOTE_BYTES, MAX_HISTORY_LIMIT, MarkOutboxDeliveredInput,
+    MarkOutboxFailedInput, MarkOutboxRetryInput, MessageFilter, MessageHistoryQuery, MessageId,
+    NodeId, OutboxId, PullRelayEnvelopesInput, Query, QueryResponse, QuerySort, QueryView,
+    RecipientStatus, RedeliveryPolicy, RegisterInput, RegisterMode, SendMessageInput, SessionId,
+    SessionSecret, SessionSelector, StaticIdentityPolicy, SummaryGroupBy, TimestampMs,
+    is_ack_timeout_alert, is_unread_timeout_alert,
 };
 
 use super::sqlite::SqliteStore;
@@ -81,6 +84,7 @@ pub(crate) fn run_broker_store_contract<S: BrokerStore>(make_store: fn() -> S) {
     contract_claim_due_unread_alerts_parity(make_store);
     contract_claim_and_enqueue_due_alerts_parity(make_store);
     contract_closed_loop_unread_resolution_parity(make_store);
+    contract_federation_outbox_and_ingest_parity(make_store);
     contract_prune_expired(make_store);
     contract_prune_expired_preserves_protected_static_and_non_pruned_targets(make_store);
     contract_mcp_sessions_round_trip(make_store);
@@ -4302,6 +4306,610 @@ fn contract_closed_loop_unread_resolution_parity<S: BrokerStore>(make_store: fn(
             .claim_resolved_outbound_unreads(&sid("alice"), ts(252_000))
             .unwrap()
             .is_empty()
+    );
+}
+
+fn contract_federation_outbox_and_ingest_parity<S: BrokerStore>(make_store: fn() -> S) {
+    let mut store = make_store();
+    let node_a = NodeId::parse("laptop-1").unwrap();
+    let node_b = NodeId::parse("laptop-2").unwrap();
+    let relay = NodeId::parse("relay-1").unwrap();
+
+    store
+        .register(register_input(
+            "hank",
+            Harness::Codex,
+            "sec-hank",
+            1_000,
+            60,
+        ))
+        .unwrap();
+    store
+        .register(register_input(
+            "agnes",
+            Harness::ClaudeCode,
+            "sec-agnes",
+            1_000,
+            60,
+        ))
+        .unwrap();
+
+    // 1. enqueue_federated_send persists QueuedForPeer mirror + outbox row without local to_session.
+    let env_1 = EnvelopeId::from_timestamp_and_counter(ts(1_100), 1).unwrap();
+    let first = store
+        .enqueue_federated_send(EnqueueFederatedSendInput {
+            from_session: sid("hank"),
+            to_session: sid("agnes@laptop-2"),
+            thread_id: Some("  sync  ".to_owned()),
+            idempotency_key: Some(IdempotencyKey::parse("fed-idem-1").unwrap()),
+            body: "hello across partition".to_owned(),
+            metadata: BTreeMap::from([("priority".to_owned(), "high".to_owned())]),
+            require_ack: true,
+            ack_timeout_seconds: Some(45),
+            unread_alert_at: Some(ts(10_000)),
+            origin_node: node_a.clone(),
+            target_node: node_b.clone(),
+            next_hop_node: node_b.clone(),
+            envelope_id: env_1.clone(),
+            payload_json: r#"{"kind":"message","body":"hello across partition"}"#.to_owned(),
+            now: ts(1_100),
+        })
+        .unwrap();
+    assert!(!first.deduplicated);
+    assert_eq!(first.message.status, DeliveryStatus::QueuedForPeer);
+    assert_eq!(first.message.thread_id.as_deref(), Some("sync"));
+    assert_eq!(first.message.origin_node, Some(node_a.clone()));
+    assert_eq!(first.message.origin_message_id, None);
+    assert_eq!(first.message.envelope_id, Some(env_1.clone()));
+    assert_eq!(first.message.ack_deadline_at_ms, None);
+    assert_eq!(first.outbox.state, FederationOutboxState::Pending);
+    assert_eq!(first.outbox.local_message_id, Some(first.message.id));
+    assert_eq!(first.outbox.origin_message_id, Some(first.message.id));
+    assert_eq!(first.outbox.attempts, 0);
+
+    // Retry with same idempotency_key (even with a freshly generated envelope_id) deduplicates cleanly.
+    let env_1_retry = EnvelopeId::from_timestamp_and_counter(ts(1_150), 2).unwrap();
+    let dedup = store
+        .enqueue_federated_send(EnqueueFederatedSendInput {
+            from_session: sid("hank"),
+            to_session: sid("agnes@laptop-2"),
+            thread_id: Some("sync".to_owned()),
+            idempotency_key: Some(IdempotencyKey::parse("fed-idem-1").unwrap()),
+            body: "hello across partition".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: true,
+            ack_timeout_seconds: Some(45),
+            unread_alert_at: None,
+            origin_node: node_a.clone(),
+            target_node: node_b.clone(),
+            next_hop_node: node_b.clone(),
+            envelope_id: env_1_retry,
+            payload_json: r#"{"kind":"message","body":"hello across partition"}"#.to_owned(),
+            now: ts(1_150),
+        })
+        .unwrap();
+    assert!(dedup.deduplicated);
+    assert_eq!(dedup.message, first.message);
+    assert_eq!(dedup.outbox, first.outbox);
+
+    // Conflicting idempotency_key payload returns IdempotencyConflict.
+    let env_conflict = EnvelopeId::from_timestamp_and_counter(ts(1_160), 3).unwrap();
+    let conflict = store.enqueue_federated_send(EnqueueFederatedSendInput {
+        from_session: sid("hank"),
+        to_session: sid("agnes@laptop-2"),
+        thread_id: Some("sync".to_owned()),
+        idempotency_key: Some(IdempotencyKey::parse("fed-idem-1").unwrap()),
+        body: "different body".to_owned(),
+        metadata: BTreeMap::new(),
+        require_ack: true,
+        ack_timeout_seconds: Some(45),
+        unread_alert_at: None,
+        origin_node: node_a.clone(),
+        target_node: node_b.clone(),
+        next_hop_node: node_b.clone(),
+        envelope_id: env_conflict,
+        payload_json: r#"{"kind":"message"}"#.to_owned(),
+        now: ts(1_160),
+    });
+    assert!(matches!(
+        conflict,
+        Err(StorageError::Domain(
+            DomainError::IdempotencyConflict { .. }
+        ))
+    ));
+
+    // Duplicate (origin_node, envelope_id) without matching idempotency_key returns DuplicateEnvelope.
+    let dup_env = store.enqueue_federated_send(EnqueueFederatedSendInput {
+        from_session: sid("hank"),
+        to_session: sid("agnes@laptop-2"),
+        thread_id: None,
+        idempotency_key: None,
+        body: "duplicate envelope".to_owned(),
+        metadata: BTreeMap::new(),
+        require_ack: false,
+        ack_timeout_seconds: None,
+        unread_alert_at: None,
+        origin_node: node_a.clone(),
+        target_node: node_b.clone(),
+        next_hop_node: node_b.clone(),
+        envelope_id: env_1,
+        payload_json: r#"{"kind":"message"}"#.to_owned(),
+        now: ts(1_170),
+    });
+    assert!(matches!(
+        dup_env,
+        Err(StorageError::Domain(DomainError::DuplicateEnvelope { .. }))
+    ));
+
+    // QueuedForPeer rejects local ack_message with InvalidAckTransition.
+    let bad_ack = store.ack_message(AckMessageInput {
+        caller_session: sid("agnes@laptop-2"),
+        message_id: first.message.id,
+        status: AckStatus::Accepted,
+        note: None,
+        now: ts(1_180),
+    });
+    assert!(matches!(
+        bad_ack,
+        Err(StorageError::Domain(DomainError::InvalidAckTransition {
+            delivery_state: DeliveryState::QueuedForPeer,
+            ..
+        }))
+    ));
+
+    // 2. Claim -> retry (with relay next-hop fallback) -> lease expiry -> relay custody -> destination confirmed.
+    let claimed = store
+        .claim_due_outbox_entries(&ClaimOutboxEntriesInput {
+            next_hop_node: Some(node_b.clone()),
+            now: ts(1_200),
+            claim_lease_ms: 5_000,
+            limit: 10,
+        })
+        .unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].id, first.outbox.id);
+    assert_eq!(claimed[0].next_attempt_at, ts(6_200));
+
+    // Active claim lease prevents double-claim until lease expires.
+    assert!(
+        store
+            .claim_due_outbox_entries(&ClaimOutboxEntriesInput {
+                next_hop_node: Some(node_b.clone()),
+                now: ts(6_199),
+                claim_lease_ms: 5_000,
+                limit: 10,
+            })
+            .unwrap()
+            .is_empty()
+    );
+
+    // Retry switches next_hop_node to relay, increments attempts, and persists last_error.
+    let retried = store
+        .mark_outbox_retry(MarkOutboxRetryInput {
+            outbox_id: first.outbox.id,
+            next_attempt_at: ts(7_000),
+            last_error: "  connection refused  ".to_owned(),
+            next_hop_node: Some(relay.clone()),
+            now: ts(1_500),
+        })
+        .unwrap();
+    assert_eq!(retried.attempts, 1);
+    assert_eq!(retried.next_hop_node, relay);
+    assert_eq!(retried.next_attempt_at, ts(7_000));
+    assert_eq!(retried.last_error.as_deref(), Some("connection refused"));
+
+    // Not claimable before next_attempt_at, then claimable for relay at t=7_000.
+    assert!(
+        store
+            .claim_due_outbox_entries(&ClaimOutboxEntriesInput {
+                next_hop_node: Some(relay.clone()),
+                now: ts(6_999),
+                claim_lease_ms: 1_000,
+                limit: 10,
+            })
+            .unwrap()
+            .is_empty()
+    );
+    let claimed_relay = store
+        .claim_due_outbox_entries(&ClaimOutboxEntriesInput {
+            next_hop_node: Some(relay.clone()),
+            now: ts(7_000),
+            claim_lease_ms: 1_000,
+            limit: 10,
+        })
+        .unwrap();
+    assert_eq!(claimed_relay.len(), 1);
+
+    // Relay acceptance (destination_confirmed=false) marks outbox Relayed while keeping message QueuedForPeer.
+    let relayed = store
+        .mark_outbox_delivered(MarkOutboxDeliveredInput {
+            outbox_id: first.outbox.id,
+            destination_confirmed: false,
+            now: ts(7_100),
+        })
+        .unwrap();
+    assert_eq!(relayed.entry.state, FederationOutboxState::Relayed);
+    assert_eq!(relayed.entry.last_error, None);
+    assert_eq!(
+        relayed.local_message.as_ref().unwrap().status,
+        DeliveryStatus::QueuedForPeer
+    );
+
+    // Destination confirmation promotes Relayed -> Delivered and local message QueuedForPeer -> Pending.
+    let confirmed = store
+        .mark_outbox_delivered(MarkOutboxDeliveredInput {
+            outbox_id: first.outbox.id,
+            destination_confirmed: true,
+            now: ts(7_500),
+        })
+        .unwrap();
+    assert_eq!(confirmed.entry.state, FederationOutboxState::Delivered);
+    let promoted = confirmed.local_message.unwrap();
+    assert_eq!(promoted.status, DeliveryStatus::Pending);
+    assert_eq!(promoted.ack_deadline_at_ms, None);
+
+    // Terminal outbox rejects subsequent retry/fail/deliver transitions.
+    assert!(matches!(
+        store.mark_outbox_retry(MarkOutboxRetryInput {
+            outbox_id: first.outbox.id,
+            next_attempt_at: ts(8_000),
+            last_error: "late".to_owned(),
+            next_hop_node: None,
+            now: ts(7_600),
+        }),
+        Err(StorageError::Domain(
+            DomainError::InvalidOutboxTransition { .. }
+        ))
+    ));
+    assert!(matches!(
+        store.mark_outbox_failed(MarkOutboxFailedInput {
+            outbox_id: first.outbox.id,
+            last_error: "late".to_owned(),
+            now: ts(7_600),
+        }),
+        Err(StorageError::Domain(
+            DomainError::InvalidOutboxTransition { .. }
+        ))
+    ));
+
+    // 3. Local revoke of QueuedForPeer atomically revokes message and cancels outbox entry.
+    let env_revoke = EnvelopeId::from_timestamp_and_counter(ts(8_000), 4).unwrap();
+    let revocable = store
+        .enqueue_federated_send(EnqueueFederatedSendInput {
+            from_session: sid("hank"),
+            to_session: sid("agnes@laptop-2"),
+            thread_id: None,
+            idempotency_key: None,
+            body: "cancel before send".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_at: None,
+            origin_node: node_a.clone(),
+            target_node: node_b.clone(),
+            next_hop_node: node_b.clone(),
+            envelope_id: env_revoke,
+            payload_json: r#"{"kind":"message"}"#.to_owned(),
+            now: ts(8_000),
+        })
+        .unwrap();
+    let revoked_msg = store
+        .revoke_message(&sid("hank"), revocable.message.id, ts(8_100))
+        .unwrap();
+    assert_eq!(
+        revoked_msg.status,
+        DeliveryStatus::Revoked { at: ts(8_100) }
+    );
+    let cancelled_outbox = store
+        .get_outbox_entry(revocable.outbox.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(cancelled_outbox.state, FederationOutboxState::Cancelled);
+    assert!(
+        store
+            .claim_due_outbox_entries(&ClaimOutboxEntriesInput {
+                next_hop_node: Some(node_b.clone()),
+                now: ts(9_000),
+                claim_lease_ms: 1_000,
+                limit: 10,
+            })
+            .unwrap()
+            .is_empty()
+    );
+
+    // 4. mark_outbox_failed transitions Pending -> DeadLetter and stops future claims.
+    let env_fail = EnvelopeId::from_timestamp_and_counter(ts(8_200), 5).unwrap();
+    let doomed = store
+        .enqueue_federated_send(EnqueueFederatedSendInput {
+            from_session: sid("hank"),
+            to_session: sid("agnes@laptop-2"),
+            thread_id: None,
+            idempotency_key: None,
+            body: "policy denied".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_at: None,
+            origin_node: node_a.clone(),
+            target_node: node_b.clone(),
+            next_hop_node: node_b.clone(),
+            envelope_id: env_fail,
+            payload_json: r#"{"kind":"message"}"#.to_owned(),
+            now: ts(8_200),
+        })
+        .unwrap();
+    let dead = store
+        .mark_outbox_failed(MarkOutboxFailedInput {
+            outbox_id: doomed.outbox.id,
+            last_error: "403 policy denied".to_owned(),
+            now: ts(8_300),
+        })
+        .unwrap();
+    assert_eq!(dead.state, FederationOutboxState::DeadLetter);
+    assert_eq!(dead.attempts, 1);
+    assert_eq!(dead.last_error.as_deref(), Some("403 policy denied"));
+
+    // 5. ingest_federated_message validates local target and deduplicates replays idempotently.
+    let inbound_env = EnvelopeId::from_timestamp_and_counter(ts(9_000), 10).unwrap();
+    let missing_target = store.ingest_federated_message(IngestFederatedMessageInput {
+        origin_node: node_b.clone(),
+        origin_message_id: Some(MessageId::new(77).unwrap()),
+        envelope_id: inbound_env.clone(),
+        from_session: sid("remote@laptop-2"),
+        to_session: sid("nobody"),
+        thread_id: Some("ops".to_owned()),
+        body: "hi local".to_owned(),
+        metadata: BTreeMap::new(),
+        require_ack: false,
+        ack_timeout_seconds: None,
+        now: ts(9_000),
+    });
+    assert!(matches!(
+        missing_target,
+        Err(StorageError::Domain(
+            DomainError::UnknownTargetSession { .. }
+        ))
+    ));
+
+    let ingested = store
+        .ingest_federated_message(IngestFederatedMessageInput {
+            origin_node: node_b.clone(),
+            origin_message_id: Some(MessageId::new(77).unwrap()),
+            envelope_id: inbound_env.clone(),
+            from_session: sid("remote@laptop-2"),
+            to_session: sid("agnes"),
+            thread_id: Some("ops".to_owned()),
+            body: "hi local".to_owned(),
+            metadata: BTreeMap::from([("tag".to_owned(), "fed".to_owned())]),
+            require_ack: true,
+            ack_timeout_seconds: Some(30),
+            now: ts(9_000),
+        })
+        .unwrap();
+    assert!(!ingested.deduplicated);
+    assert_eq!(ingested.message.status, DeliveryStatus::Pending);
+    assert_eq!(ingested.message.origin_node, Some(node_b.clone()));
+    assert_eq!(
+        ingested.message.origin_message_id,
+        Some(MessageId::new(77).unwrap())
+    );
+    assert_eq!(ingested.message.envelope_id, Some(inbound_env.clone()));
+
+    // Drain and ack the ingested message, then replay the exact same (origin_node, envelope_id):
+    // replay must return deduplicated: true with the current delivered/acked state untouched!
+    let drained = store
+        .drain_unread(&sid("agnes"), ts(9_100), RedeliveryPolicy::DISABLED)
+        .unwrap();
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].id, ingested.message.id);
+    let acked = store
+        .ack_message(AckMessageInput {
+            caller_session: sid("agnes"),
+            message_id: ingested.message.id,
+            status: AckStatus::Finished,
+            note: Some("done".to_owned()),
+            now: ts(9_200),
+        })
+        .unwrap();
+
+    let replay = store
+        .ingest_federated_message(IngestFederatedMessageInput {
+            origin_node: node_b.clone(),
+            origin_message_id: Some(MessageId::new(77).unwrap()),
+            envelope_id: inbound_env.clone(),
+            from_session: sid("remote@laptop-2"),
+            to_session: sid("agnes"),
+            thread_id: Some("ops".to_owned()),
+            body: "mutated replay body ignored".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: true,
+            ack_timeout_seconds: Some(30),
+            now: ts(9_300),
+        })
+        .unwrap();
+    assert!(replay.deduplicated);
+    assert_eq!(replay.message, acked);
+
+    // Same envelope_id from a DIFFERENT origin_node is accepted independently.
+    let diff_origin = store
+        .ingest_federated_message(IngestFederatedMessageInput {
+            origin_node: relay.clone(),
+            origin_message_id: Some(MessageId::new(1).unwrap()),
+            envelope_id: inbound_env,
+            from_session: sid("other@relay-1"),
+            to_session: sid("agnes"),
+            thread_id: None,
+            body: "independent origin namespace".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            now: ts(9_400),
+        })
+        .unwrap();
+    assert!(!diff_origin.deduplicated);
+    assert_ne!(diff_origin.message.id, ingested.message.id);
+
+    // 6. Relay custody deduplication + non-destructive pull + peer-scoped ack.
+    let relay_env_1 = EnvelopeId::from_timestamp_and_counter(ts(10_000), 20).unwrap();
+    let relay_env_2 = EnvelopeId::from_timestamp_and_counter(ts(10_100), 21).unwrap();
+    let r1 = store
+        .enqueue_relay_envelope(EnqueueRelayEnvelopeInput {
+            envelope_kind: FederationEnvelopeKind::Message,
+            target_node: node_b.clone(),
+            next_hop_node: node_b.clone(),
+            origin_node: node_a.clone(),
+            origin_message_id: Some(MessageId::new(101).unwrap()),
+            envelope_id: relay_env_1.clone(),
+            payload_json: r#"{"seq":1}"#.to_owned(),
+            now: ts(10_000),
+        })
+        .unwrap();
+    assert!(!r1.deduplicated);
+    assert_eq!(r1.entry.local_message_id, None);
+
+    // Replay returns deduplicated: true without creating a new row.
+    let r1_dup = store
+        .enqueue_relay_envelope(EnqueueRelayEnvelopeInput {
+            envelope_kind: FederationEnvelopeKind::Message,
+            target_node: node_b.clone(),
+            next_hop_node: node_b.clone(),
+            origin_node: node_a.clone(),
+            origin_message_id: Some(MessageId::new(101).unwrap()),
+            envelope_id: relay_env_1.clone(),
+            payload_json: r#"{"seq":1}"#.to_owned(),
+            now: ts(10_050),
+        })
+        .unwrap();
+    assert!(r1_dup.deduplicated);
+    assert_eq!(r1_dup.entry, r1.entry);
+
+    // Different envelope_kind (Revoke) for same (origin_node, envelope_id, target_node) is distinct.
+    let r1_revoke = store
+        .enqueue_relay_envelope(EnqueueRelayEnvelopeInput {
+            envelope_kind: FederationEnvelopeKind::Revoke,
+            target_node: node_b.clone(),
+            next_hop_node: node_b.clone(),
+            origin_node: node_a.clone(),
+            origin_message_id: Some(MessageId::new(101).unwrap()),
+            envelope_id: relay_env_1,
+            payload_json: r#"{"kind":"revoke"}"#.to_owned(),
+            now: ts(10_060),
+        })
+        .unwrap();
+    assert!(!r1_revoke.deduplicated);
+
+    // Envelope for another target_node (node_a) must never leak when node_b pulls.
+    let r_other = store
+        .enqueue_relay_envelope(EnqueueRelayEnvelopeInput {
+            envelope_kind: FederationEnvelopeKind::Message,
+            target_node: node_a.clone(),
+            next_hop_node: node_a.clone(),
+            origin_node: node_b.clone(),
+            origin_message_id: None,
+            envelope_id: relay_env_2,
+            payload_json: r#"{"for":"laptop-1"}"#.to_owned(),
+            now: ts(10_100),
+        })
+        .unwrap();
+    assert!(!r_other.deduplicated);
+
+    // Back off r1 into the future: pull_relay_envelopes MUST still return it immediately on wake!
+    store
+        .mark_outbox_retry(MarkOutboxRetryInput {
+            outbox_id: r1.entry.id,
+            next_attempt_at: ts(999_000),
+            last_error: "laptop asleep".to_owned(),
+            next_hop_node: None,
+            now: ts(10_200),
+        })
+        .unwrap();
+
+    // Paginated pull (limit=1 -> cursor after_id -> page 2), non-destructive until acked.
+    let page1 = store
+        .pull_relay_envelopes(&PullRelayEnvelopesInput {
+            target_node: node_b.clone(),
+            after_id: None,
+            limit: 1,
+        })
+        .unwrap();
+    assert_eq!(page1.len(), 1);
+    assert_eq!(page1[0].id, r1.entry.id);
+
+    let page2 = store
+        .pull_relay_envelopes(&PullRelayEnvelopesInput {
+            target_node: node_b.clone(),
+            after_id: Some(page1[0].id),
+            limit: 10,
+        })
+        .unwrap();
+    assert_eq!(page2.len(), 1);
+    assert_eq!(page2[0].id, r1_revoke.entry.id);
+
+    // Simulated crash before ack: re-pulling from None redelivers both rows safely!
+    let repull = store
+        .pull_relay_envelopes(&PullRelayEnvelopesInput {
+            target_node: node_b.clone(),
+            after_id: None,
+            limit: 10,
+        })
+        .unwrap();
+    assert_eq!(repull.len(), 2);
+
+    // Peer node_a cannot ack node_b's outbox entries.
+    let wrong_peer_ack = store
+        .ack_relay_envelopes(AckRelayEnvelopesInput {
+            target_node: node_a.clone(),
+            outbox_ids: vec![r1.entry.id, r1_revoke.entry.id],
+            now: ts(10_300),
+        })
+        .unwrap();
+    assert_eq!(wrong_peer_ack, 0);
+
+    // node_b acks both rows (with duplicate ID + unknown ID ignored cleanly) and retry is idempotent.
+    let acked_count = store
+        .ack_relay_envelopes(AckRelayEnvelopesInput {
+            target_node: node_b.clone(),
+            outbox_ids: vec![
+                r1.entry.id,
+                r1.entry.id,
+                r1_revoke.entry.id,
+                OutboxId::new(999_999).unwrap(),
+            ],
+            now: ts(10_300),
+        })
+        .unwrap();
+    assert_eq!(acked_count, 2);
+    assert_eq!(
+        store
+            .ack_relay_envelopes(AckRelayEnvelopesInput {
+                target_node: node_b.clone(),
+                outbox_ids: vec![r1.entry.id, r1_revoke.entry.id],
+                now: ts(10_350),
+            })
+            .unwrap(),
+        0
+    );
+    assert!(
+        store
+            .pull_relay_envelopes(&PullRelayEnvelopesInput {
+                target_node: node_b,
+                after_id: None,
+                limit: 10,
+            })
+            .unwrap()
+            .is_empty()
+    );
+    // node_a's buffered envelope remains untouched.
+    assert_eq!(
+        store
+            .pull_relay_envelopes(&PullRelayEnvelopesInput {
+                target_node: node_a,
+                after_id: None,
+                limit: 10,
+            })
+            .unwrap()
+            .len(),
+        1
     );
 }
 

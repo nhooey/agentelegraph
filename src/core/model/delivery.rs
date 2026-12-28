@@ -24,6 +24,7 @@ pub const MAX_ACK_TIMEOUT_SECONDS: u64 = i64::MAX as u64;
 )]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryState {
+    QueuedForPeer,
     Pending,
     Delivered,
     Revoked,
@@ -32,6 +33,7 @@ pub enum DeliveryState {
 impl DeliveryState {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::QueuedForPeer => "queued_for_peer",
             Self::Pending => "pending",
             Self::Delivered => "delivered",
             Self::Revoked => "revoked",
@@ -40,6 +42,7 @@ impl DeliveryState {
 
     pub fn parse(raw: &str) -> Result<Self, DomainError> {
         match raw {
+            "queued_for_peer" => Ok(Self::QueuedForPeer),
             "pending" => Ok(Self::Pending),
             "delivered" => Ok(Self::Delivered),
             "revoked" => Ok(Self::Revoked),
@@ -56,6 +59,7 @@ impl DeliveryState {
 /// without a timestamp) are unrepresentable by construction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DeliveryStatus {
+    QueuedForPeer,
     Pending,
     Delivered { at: TimestampMs },
     Revoked { at: TimestampMs },
@@ -64,10 +68,15 @@ pub enum DeliveryStatus {
 impl DeliveryStatus {
     pub const fn state(self) -> DeliveryState {
         match self {
+            Self::QueuedForPeer => DeliveryState::QueuedForPeer,
             Self::Pending => DeliveryState::Pending,
             Self::Delivered { .. } => DeliveryState::Delivered,
             Self::Revoked { .. } => DeliveryState::Revoked,
         }
+    }
+
+    pub const fn is_queued_for_peer(self) -> bool {
+        matches!(self, Self::QueuedForPeer)
     }
 
     pub const fn is_pending(self) -> bool {
@@ -77,30 +86,43 @@ impl DeliveryStatus {
     pub const fn delivered_at(self) -> Option<TimestampMs> {
         match self {
             Self::Delivered { at } => Some(at),
-            Self::Pending | Self::Revoked { .. } => None,
+            Self::QueuedForPeer | Self::Pending | Self::Revoked { .. } => None,
         }
     }
 
     pub const fn revoked_at(self) -> Option<TimestampMs> {
         match self {
             Self::Revoked { at } => Some(at),
-            Self::Pending | Self::Delivered { .. } => None,
+            Self::QueuedForPeer | Self::Pending | Self::Delivered { .. } => None,
         }
     }
 
-    /// Transitions a pending message to `Delivered { at }`, rejecting terminal states.
-    pub const fn deliver(self, at: TimestampMs) -> Result<Self, DeliveryState> {
+    /// Transitions a `QueuedForPeer` outbound federated message to `Pending` once the destination
+    /// node confirms ingest, rejecting all other states.
+    pub const fn confirm_peer_ingest(self) -> Result<Self, DeliveryState> {
         match self {
-            Self::Pending => Ok(Self::Delivered { at }),
+            Self::QueuedForPeer => Ok(Self::Pending),
+            Self::Pending => Err(DeliveryState::Pending),
             Self::Delivered { .. } => Err(DeliveryState::Delivered),
             Self::Revoked { .. } => Err(DeliveryState::Revoked),
         }
     }
 
-    /// Transitions a pending message to `Revoked { at }`, rejecting terminal states.
+    /// Transitions a pending message to `Delivered { at }`, rejecting non-pending states.
+    pub const fn deliver(self, at: TimestampMs) -> Result<Self, DeliveryState> {
+        match self {
+            Self::Pending => Ok(Self::Delivered { at }),
+            Self::QueuedForPeer => Err(DeliveryState::QueuedForPeer),
+            Self::Delivered { .. } => Err(DeliveryState::Delivered),
+            Self::Revoked { .. } => Err(DeliveryState::Revoked),
+        }
+    }
+
+    /// Transitions a `QueuedForPeer` or `Pending` message to `Revoked { at }`, rejecting terminal
+    /// states.
     pub const fn revoke(self, at: TimestampMs) -> Result<Self, DeliveryState> {
         match self {
-            Self::Pending => Ok(Self::Revoked { at }),
+            Self::QueuedForPeer | Self::Pending => Ok(Self::Revoked { at }),
             Self::Delivered { .. } => Err(DeliveryState::Delivered),
             Self::Revoked { .. } => Err(DeliveryState::Revoked),
         }
@@ -111,6 +133,7 @@ impl DeliveryStatus {
     pub const fn requeue_expired(self) -> Result<Self, DeliveryState> {
         match self {
             Self::Delivered { .. } => Ok(Self::Pending),
+            Self::QueuedForPeer => Err(DeliveryState::QueuedForPeer),
             Self::Pending => Err(DeliveryState::Pending),
             Self::Revoked { .. } => Err(DeliveryState::Revoked),
         }
@@ -123,6 +146,7 @@ impl DeliveryStatus {
         revoked_at: Option<TimestampMs>,
     ) -> Result<Self, DomainError> {
         match (state, delivered_at, revoked_at) {
+            (DeliveryState::QueuedForPeer, None, None) => Ok(Self::QueuedForPeer),
             (DeliveryState::Pending, None, None) => Ok(Self::Pending),
             (DeliveryState::Delivered, Some(at), None) => Ok(Self::Delivered { at }),
             (DeliveryState::Revoked, None, Some(at)) => Ok(Self::Revoked { at }),
@@ -140,6 +164,7 @@ impl DeliveryStatus {
     /// Projects this status into its wire/SQLite `(state, delivered_at, revoked_at)` columns.
     pub const fn to_parts(self) -> (DeliveryState, Option<TimestampMs>, Option<TimestampMs>) {
         match self {
+            Self::QueuedForPeer => (DeliveryState::QueuedForPeer, None, None),
             Self::Pending => (DeliveryState::Pending, None, None),
             Self::Delivered { at } => (DeliveryState::Delivered, Some(at), None),
             Self::Revoked { at } => (DeliveryState::Revoked, None, Some(at)),
@@ -293,18 +318,21 @@ pub fn validate_ack_note(raw: Option<&str>) -> Result<Option<String>, DomainErro
 
 /// Validates a recipient acknowledgment state transition purely against delivery and ack state.
 ///
-/// Valid transitions (when `delivery_state != DeliveryState::Revoked`):
+/// Valid transitions (when `delivery_state` is `Pending` or `Delivered`):
 /// - `unacked` -> `accepted` | `started` | `finished` | `failed`
 /// - `accepted` -> `accepted` | `started` | `finished` | `failed`
 /// - `started` -> `started` | `finished` | `failed`
-/// - Terminal `finished` and `failed` reject all further transitions.
+/// - `queued_for_peer`, `revoked`, and terminal `finished` / `failed` reject all further transitions.
 pub fn validate_ack_transition(
     delivery_state: DeliveryState,
     current: AckState,
     requested: AckStatus,
     message_id: MessageId,
 ) -> Result<AckState, DomainError> {
-    if matches!(delivery_state, DeliveryState::Revoked) {
+    if matches!(
+        delivery_state,
+        DeliveryState::QueuedForPeer | DeliveryState::Revoked
+    ) {
         return Err(DomainError::InvalidAckTransition {
             message_id,
             delivery_state,
@@ -366,6 +394,57 @@ pub fn validate_ack_parts(
             }
             validate_ack_note(ack_note)
         }
+    }
+}
+
+/// Validates cross-field invariants between [`DeliveryStatus`], [`AckState`], and
+/// `ack_deadline_at_ms` at construction/deserialization boundaries.
+///
+/// Rejects impossible combinations:
+/// - `QueuedForPeer` must have `ack_deadline_at_ms = None` and `ack_state = AckState::Unacked`.
+/// - `Pending` and `Revoked` must have `ack_deadline_at_ms = None`.
+///
+/// # Errors
+///
+/// Returns [`DomainError::InvalidDeliveryState`] when an impossible combination is present.
+pub fn validate_delivery_ack_invariants(
+    status: DeliveryStatus,
+    ack_state: AckState,
+    ack_deadline_at_ms: Option<TimestampMs>,
+) -> Result<(), DomainError> {
+    match status {
+        DeliveryStatus::QueuedForPeer => {
+            if ack_deadline_at_ms.is_some() {
+                return Err(DomainError::InvalidDeliveryState {
+                    value: format!(
+                        "queued_for_peer must not carry ack_deadline_at_ms (got {:?})",
+                        ack_deadline_at_ms.map(TimestampMs::as_i64)
+                    ),
+                });
+            }
+            if ack_state != AckState::Unacked {
+                return Err(DomainError::InvalidDeliveryState {
+                    value: format!(
+                        "queued_for_peer must have ack_state \"unacked\" (got \"{}\")",
+                        ack_state.as_str()
+                    ),
+                });
+            }
+            Ok(())
+        }
+        DeliveryStatus::Pending | DeliveryStatus::Revoked { .. } => {
+            if ack_deadline_at_ms.is_some() {
+                return Err(DomainError::InvalidDeliveryState {
+                    value: format!(
+                        "{} must not carry ack_deadline_at_ms (got {:?})",
+                        status.state().as_str(),
+                        ack_deadline_at_ms.map(TimestampMs::as_i64)
+                    ),
+                });
+            }
+            Ok(())
+        }
+        DeliveryStatus::Delivered { .. } => Ok(()),
     }
 }
 

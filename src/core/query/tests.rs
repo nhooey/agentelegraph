@@ -198,6 +198,9 @@ fn query_and_response_round_trip_json_and_generate_schemas() {
         ack_expiry_alert_sent_at: None,
         unread_surfaced_at: None,
         unread_resolved_notified_at: None,
+        origin_node: None,
+        origin_message_id: None,
+        envelope_id: None,
     };
     let redacted = MessageQueryRow::from_record(
         &record,
@@ -229,7 +232,7 @@ fn query_and_response_round_trip_json_and_generate_schemas() {
     let delivery_schema = serde_json::to_value(schemars::schema_for!(DeliveryState)).unwrap();
     assert_eq!(
         delivery_schema["enum"],
-        serde_json::json!(["pending", "delivered", "revoked"])
+        serde_json::json!(["queued_for_peer", "pending", "delivered", "revoked"])
     );
     let ack_schema = serde_json::to_value(schemars::schema_for!(AckState)).unwrap();
     assert_eq!(
@@ -656,6 +659,9 @@ fn since_id_defaults_to_id_asc_rejects_incompatible_sorts_and_redacts_row_fields
         ack_expiry_alert_sent_at: None,
         unread_surfaced_at: None,
         unread_resolved_notified_at: None,
+        origin_node: None,
+        origin_message_id: None,
+        envelope_id: None,
     };
     let redacted = MessageQueryRow::from_record(&record, ts(3_000), None, None, false);
     assert_eq!(redacted.body, None);

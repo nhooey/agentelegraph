@@ -8,8 +8,11 @@ mod contract_tests;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::core::{
-    AckMessageInput, AlertSweepKind, AlertSweepOutcome, BrokerState, DomainError,
-    MessageHistoryQuery, MessageId, MessageRecord, PeerSummary, Query, QueryResponse,
+    AckMessageInput, AckRelayEnvelopesInput, AlertSweepKind, AlertSweepOutcome, BrokerState,
+    ClaimOutboxEntriesInput, DomainError, EnqueueFederatedSendInput, EnqueueRelayEnvelopeInput,
+    FederationOutboxEntry, FederationOutboxState, IngestFederatedMessageInput,
+    MarkOutboxDeliveredInput, MarkOutboxFailedInput, MarkOutboxRetryInput, MessageHistoryQuery,
+    MessageId, MessageRecord, OutboxId, PeerSummary, PullRelayEnvelopesInput, Query, QueryResponse,
     RedeliveryPolicy, RegisterInput, ResolvedOutboundSummary, SendMessageInput, SessionId,
     SessionRecord, SessionSecret, TimestampMs,
 };
@@ -49,6 +52,30 @@ pub struct StoredRegistration {
 pub struct StoredMessage {
     pub message: MessageRecord,
     pub deduplicated: bool,
+}
+
+/// Result of atomically storing (or deduplicating) an outbound federated message mirror and
+/// its paired `federation_outbox` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredFederatedSend {
+    pub message: MessageRecord,
+    pub outbox: FederationOutboxEntry,
+    pub deduplicated: bool,
+}
+
+/// Result of storing (or deduplicating) a relay-custody `federation_outbox` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredOutboxEntry {
+    pub entry: FederationOutboxEntry,
+    pub deduplicated: bool,
+}
+
+/// Result of marking a `federation_outbox` entry delivered or relayed, including any updated
+/// local mirror message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxDeliveryOutcome {
+    pub entry: FederationOutboxEntry,
+    pub local_message: Option<MessageRecord>,
 }
 
 /// Evaluation context passed to [`BrokerStore::claim_and_enqueue_due_alerts`].
@@ -170,6 +197,79 @@ pub trait BrokerStore: Send {
         &mut self,
         inputs: Vec<SendMessageInput>,
     ) -> Result<Vec<StoredMessage>, StorageError>;
+
+    /// Atomically persists an outbound federated message mirror (`DeliveryStatus::QueuedForPeer`)
+    /// alongside its `federation_outbox` entry inside one transaction.
+    fn enqueue_federated_send(
+        &mut self,
+        input: EnqueueFederatedSendInput,
+    ) -> Result<StoredFederatedSend, StorageError>;
+
+    /// Idempotently inserts an inbound remote message keyed by `(origin_node, envelope_id)`,
+    /// validating local `to_session` existence inside the transaction.
+    fn ingest_federated_message(
+        &mut self,
+        input: IngestFederatedMessageInput,
+    ) -> Result<StoredMessage, StorageError>;
+
+    /// Deduplicated relay-custody insertion into `federation_outbox` by
+    /// `(origin_node, envelope_id, envelope_kind, target_node)` without touching local `messages`.
+    fn enqueue_relay_envelope(
+        &mut self,
+        input: EnqueueRelayEnvelopeInput,
+    ) -> Result<StoredOutboxEntry, StorageError>;
+
+    /// Atomically claims bounded due `Pending` `federation_outbox` rows ordered by
+    /// `(next_attempt_at ASC, id ASC)` and advances their lease (`next_attempt_at`).
+    fn claim_due_outbox_entries(
+        &mut self,
+        input: &ClaimOutboxEntriesInput,
+    ) -> Result<Vec<FederationOutboxEntry>, StorageError>;
+
+    /// Marks an outbox row `Delivered` (`destination_confirmed = true`, transitioning any paired
+    /// local `QueuedForPeer` message to `Pending`) or `Relayed` (`destination_confirmed = false`).
+    fn mark_outbox_delivered(
+        &mut self,
+        input: MarkOutboxDeliveredInput,
+    ) -> Result<OutboxDeliveryOutcome, StorageError>;
+
+    /// Increments `attempts` and reschedules a `Pending` outbox row after a transient error.
+    fn mark_outbox_retry(
+        &mut self,
+        input: MarkOutboxRetryInput,
+    ) -> Result<FederationOutboxEntry, StorageError>;
+
+    /// Transitions a `Pending` outbox row to `DeadLetter` after a permanent rejection.
+    fn mark_outbox_failed(
+        &mut self,
+        input: MarkOutboxFailedInput,
+    ) -> Result<FederationOutboxEntry, StorageError>;
+
+    /// Non-destructively pulls bounded `Pending` relay envelopes addressed to `input.target_node`
+    /// ordered by `id ASC` so crash-interrupted pulls redeliver safely until acknowledged.
+    fn pull_relay_envelopes(
+        &self,
+        input: &PullRelayEnvelopesInput,
+    ) -> Result<Vec<FederationOutboxEntry>, StorageError>;
+
+    /// Idempotently marks acknowledged `Pending` relay envelopes for `input.target_node` as
+    /// `Delivered`, returning the count of newly acknowledged entries.
+    fn ack_relay_envelopes(&mut self, input: AckRelayEnvelopesInput)
+    -> Result<usize, StorageError>;
+
+    /// Retrieves a single `federation_outbox` entry by identifier.
+    fn get_outbox_entry(
+        &self,
+        outbox_id: OutboxId,
+    ) -> Result<Option<FederationOutboxEntry>, StorageError>;
+
+    /// Lists up to `limit` `federation_outbox` entries (optionally filtered by `state`),
+    /// ordered deterministically by `id ASC`.
+    fn list_outbox_entries(
+        &self,
+        state: Option<FederationOutboxState>,
+        limit: usize,
+    ) -> Result<Vec<FederationOutboxEntry>, StorageError>;
 
     fn drain_unread(
         &mut self,
@@ -413,6 +513,113 @@ impl BrokerStore for InMemoryStore {
                 deduplicated: item.deduplicated,
             })
             .collect())
+    }
+
+    fn enqueue_federated_send(
+        &mut self,
+        input: EnqueueFederatedSendInput,
+    ) -> Result<StoredFederatedSend, StorageError> {
+        let outcome = self.state.enqueue_federated_send(input)?;
+        self.state = outcome.state;
+        Ok(StoredFederatedSend {
+            message: outcome.message,
+            outbox: outcome.outbox,
+            deduplicated: outcome.deduplicated,
+        })
+    }
+
+    fn ingest_federated_message(
+        &mut self,
+        input: IngestFederatedMessageInput,
+    ) -> Result<StoredMessage, StorageError> {
+        let outcome = self.state.ingest_federated_message(input)?;
+        self.state = outcome.state;
+        Ok(StoredMessage {
+            message: outcome.message,
+            deduplicated: outcome.deduplicated,
+        })
+    }
+
+    fn enqueue_relay_envelope(
+        &mut self,
+        input: EnqueueRelayEnvelopeInput,
+    ) -> Result<StoredOutboxEntry, StorageError> {
+        let outcome = self.state.enqueue_relay_envelope(input)?;
+        self.state = outcome.state;
+        Ok(StoredOutboxEntry {
+            entry: outcome.entry,
+            deduplicated: outcome.deduplicated,
+        })
+    }
+
+    fn claim_due_outbox_entries(
+        &mut self,
+        input: &ClaimOutboxEntriesInput,
+    ) -> Result<Vec<FederationOutboxEntry>, StorageError> {
+        let outcome = self.state.claim_due_outbox_entries(input);
+        self.state = outcome.state;
+        Ok(outcome.claimed)
+    }
+
+    fn mark_outbox_delivered(
+        &mut self,
+        input: MarkOutboxDeliveredInput,
+    ) -> Result<OutboxDeliveryOutcome, StorageError> {
+        let outcome = self.state.mark_outbox_delivered(input)?;
+        self.state = outcome.state;
+        Ok(OutboxDeliveryOutcome {
+            entry: outcome.entry,
+            local_message: outcome.local_message,
+        })
+    }
+
+    fn mark_outbox_retry(
+        &mut self,
+        input: MarkOutboxRetryInput,
+    ) -> Result<FederationOutboxEntry, StorageError> {
+        let outcome = self.state.mark_outbox_retry(input)?;
+        self.state = outcome.state;
+        Ok(outcome.entry)
+    }
+
+    fn mark_outbox_failed(
+        &mut self,
+        input: MarkOutboxFailedInput,
+    ) -> Result<FederationOutboxEntry, StorageError> {
+        let outcome = self.state.mark_outbox_failed(input)?;
+        self.state = outcome.state;
+        Ok(outcome.entry)
+    }
+
+    fn pull_relay_envelopes(
+        &self,
+        input: &PullRelayEnvelopesInput,
+    ) -> Result<Vec<FederationOutboxEntry>, StorageError> {
+        Ok(self.state.pull_relay_envelopes(input))
+    }
+
+    fn ack_relay_envelopes(
+        &mut self,
+        input: AckRelayEnvelopesInput,
+    ) -> Result<usize, StorageError> {
+        let outcome = self.state.ack_relay_envelopes(&input);
+        self.state = outcome.state;
+        Ok(outcome.acked_count)
+    }
+
+    fn get_outbox_entry(
+        &self,
+        outbox_id: OutboxId,
+    ) -> Result<Option<FederationOutboxEntry>, StorageError> {
+        Ok(self.state.get_outbox_entry(outbox_id))
+    }
+
+    fn list_outbox_entries(
+        &self,
+        state: Option<FederationOutboxState>,
+        limit: usize,
+    ) -> Result<Vec<FederationOutboxEntry>, StorageError> {
+        Ok(self.state.list_outbox_entries(state, limit))
     }
 
     fn drain_unread(

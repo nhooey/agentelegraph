@@ -61,6 +61,10 @@ pub(super) const MIGRATIONS: &[(i64, &str)] = &[
         16,
         include_str!("../../../migrations/0016_unread_surfaced_tracking.sql"),
     ),
+    (
+        17,
+        include_str!("../../../migrations/0017_federation_outbox.sql"),
+    ),
 ];
 
 impl SqliteStore {

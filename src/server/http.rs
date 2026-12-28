@@ -1136,12 +1136,14 @@ fn message_domain_error_status(err: &DomainError, provided_secret: bool) -> Stat
         | DomainError::UnauthorizedAck { .. }
         | DomainError::ForbiddenMessageBodyScope { .. } => StatusCode::FORBIDDEN,
         DomainError::SessionNotBound => StatusCode::UNAUTHORIZED,
-        DomainError::UnknownTargetSession { .. } | DomainError::UnknownMessage { .. } => {
-            StatusCode::NOT_FOUND
-        }
+        DomainError::UnknownTargetSession { .. }
+        | DomainError::UnknownMessage { .. }
+        | DomainError::UnknownOutboxEntry { .. } => StatusCode::NOT_FOUND,
         DomainError::MessageNotRevocable { .. }
         | DomainError::IdempotencyConflict { .. }
-        | DomainError::InvalidAckTransition { .. } => StatusCode::CONFLICT,
+        | DomainError::InvalidAckTransition { .. }
+        | DomainError::InvalidOutboxTransition { .. }
+        | DomainError::DuplicateEnvelope { .. } => StatusCode::CONFLICT,
         DomainError::InvalidSessionId { .. }
         | DomainError::InvalidNodeId { .. }
         | DomainError::InvalidPeerAddress { .. }
@@ -1150,6 +1152,10 @@ fn message_domain_error_status(err: &DomainError, provided_secret: bool) -> Stat
         | DomainError::InvalidIdempotencyKey { .. }
         | DomainError::IdempotencyKeyUnsupported { .. }
         | DomainError::InvalidMessageId { .. }
+        | DomainError::InvalidOutboxId { .. }
+        | DomainError::InvalidFederationEnvelopeKind { .. }
+        | DomainError::InvalidFederationOutboxState { .. }
+        | DomainError::InvalidOutboxPayload { .. }
         | DomainError::InvalidTimestamp { .. }
         | DomainError::InvalidVendor { .. }
         | DomainError::InvalidConversationId { .. }

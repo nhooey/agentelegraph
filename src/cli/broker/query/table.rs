@@ -67,7 +67,7 @@ fn recipient_status_tone(status: RecipientStatus) -> CellTone {
 
 fn delivery_state_tone(state: DeliveryState) -> CellTone {
     match state {
-        DeliveryState::Pending => CellTone::Warn,
+        DeliveryState::QueuedForPeer | DeliveryState::Pending => CellTone::Warn,
         DeliveryState::Delivered => CellTone::Good,
         DeliveryState::Revoked => CellTone::Muted,
     }

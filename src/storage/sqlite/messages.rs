@@ -6,12 +6,13 @@ use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::core::{
     AckMessageInput, AckState, AlertDecision, AlertSweepKind, AlertSweepOutcome, DeliveryState,
-    DeliveryStatus, DomainError, IdempotencyKey, MessageBody, MessageHistoryQuery, MessageId,
-    MessageQueryRow, MessageRecord, RecipientStatus, RedeliveryPolicy, ResolvedOutboundState,
-    ResolvedOutboundSummary, SendMessageInput, SessionId, SuppressedAlert, TimestampMs,
-    classify_live_session_status, decide_unread_alert, elapsed_ms_since, is_ack_lease_expired,
-    next_ack_deadline_on_ack, normalize_optional_text, validate_ack_note, validate_ack_parts,
-    validate_ack_timeout_seconds, validate_ack_transition, validate_send_ack_lease,
+    DeliveryStatus, DomainError, EnvelopeId, IdempotencyKey, MessageBody, MessageHistoryQuery,
+    MessageId, MessageQueryRow, MessageRecord, NodeId, RecipientStatus, RedeliveryPolicy,
+    ResolvedOutboundState, ResolvedOutboundSummary, SendMessageInput, SessionId, SuppressedAlert,
+    TimestampMs, classify_live_session_status, decide_unread_alert, elapsed_ms_since,
+    is_ack_lease_expired, next_ack_deadline_on_ack, normalize_optional_text, validate_ack_note,
+    validate_ack_parts, validate_ack_timeout_seconds, validate_ack_transition,
+    validate_delivery_ack_invariants, validate_send_ack_lease,
 };
 use crate::storage::{AlertSweepContext, StorageError, StoredMessage};
 
@@ -39,12 +40,12 @@ pub(super) fn decode_delivery_attempts(raw: i64) -> Result<u32, DomainError> {
 }
 
 /// Number of columns projected by [`msg_cols!`] and decoded by [`RawMessageRow::from_row`].
-pub(super) const MESSAGE_COLUMN_COUNT: usize = 23;
+pub(super) const MESSAGE_COLUMN_COUNT: usize = 26;
 
-/// Canonical 23-column `messages` projection shared across every raw SQL `SELECT` in this module.
+/// Canonical 26-column `messages` projection shared across every raw SQL `SELECT` in this module.
 macro_rules! msg_cols {
     () => {
-        "id, from_session, to_session, thread_id, idempotency_key, body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms, ack_state, ack_updated_at_ms, ack_note, require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts, unread_alert_at_ms, unread_alert_sent_at_ms, ack_expiry_alert_sent_at_ms, unread_surfaced_at_ms, unread_resolved_notified_at_ms"
+        "id, from_session, to_session, thread_id, idempotency_key, body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms, ack_state, ack_updated_at_ms, ack_note, require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts, unread_alert_at_ms, unread_alert_sent_at_ms, ack_expiry_alert_sent_at_ms, unread_surfaced_at_ms, unread_resolved_notified_at_ms, origin_node, origin_message_id, envelope_id"
     };
 }
 
@@ -74,6 +75,9 @@ pub(super) struct RawMessageRow {
     pub(super) ack_expiry_alert_sent_at_ms: Option<i64>,
     pub(super) unread_surfaced_at_ms: Option<i64>,
     pub(super) unread_resolved_notified_at_ms: Option<i64>,
+    pub(super) origin_node: Option<String>,
+    pub(super) origin_message_id: Option<i64>,
+    pub(super) envelope_id: Option<String>,
 }
 
 struct DecodedMessageFields {
@@ -97,6 +101,9 @@ struct DecodedMessageFields {
     ack_expiry_alert_sent_at: Option<TimestampMs>,
     unread_surfaced_at: Option<TimestampMs>,
     unread_resolved_notified_at: Option<TimestampMs>,
+    origin_node: Option<NodeId>,
+    origin_message_id: Option<MessageId>,
+    envelope_id: Option<EnvelopeId>,
 }
 
 impl RawMessageRow {
@@ -125,6 +132,9 @@ impl RawMessageRow {
             ack_expiry_alert_sent_at_ms: row.get(20)?,
             unread_surfaced_at_ms: row.get(21)?,
             unread_resolved_notified_at_ms: row.get(22)?,
+            origin_node: row.get(23)?,
+            origin_message_id: row.get(24)?,
+            envelope_id: row.get(25)?,
         })
     }
 
@@ -162,6 +172,13 @@ impl RawMessageRow {
             .unread_resolved_notified_at_ms
             .map(TimestampMs::new)
             .transpose()?;
+        let origin_node = self.origin_node.as_deref().map(NodeId::parse).transpose()?;
+        let origin_message_id = self.origin_message_id.map(MessageId::new).transpose()?;
+        let envelope_id = self
+            .envelope_id
+            .as_deref()
+            .map(EnvelopeId::parse)
+            .transpose()?;
         Ok(DecodedMessageFields {
             id: MessageId::new(self.id)?,
             from_session,
@@ -187,6 +204,9 @@ impl RawMessageRow {
             ack_expiry_alert_sent_at,
             unread_surfaced_at,
             unread_resolved_notified_at,
+            origin_node,
+            origin_message_id,
+            envelope_id,
         })
     }
 
@@ -196,6 +216,7 @@ impl RawMessageRow {
         status: DeliveryStatus,
     ) -> Result<MessageRecord, StorageError> {
         let fields = self.decode_fields(from_session)?;
+        validate_delivery_ack_invariants(status, fields.ack_state, fields.ack_deadline_at_ms)?;
         let body = fields.body.ok_or(DomainError::EmptyMessageBody)?;
         Ok(MessageRecord {
             id: fields.id,
@@ -220,6 +241,9 @@ impl RawMessageRow {
             ack_expiry_alert_sent_at: fields.ack_expiry_alert_sent_at,
             unread_surfaced_at: fields.unread_surfaced_at,
             unread_resolved_notified_at: fields.unread_resolved_notified_at,
+            origin_node: fields.origin_node,
+            origin_message_id: fields.origin_message_id,
+            envelope_id: fields.envelope_id,
         })
     }
 
@@ -504,13 +528,24 @@ ORDER BY id ASC
 LIMIT 1"
 );
 
-const SQL_SELECT_MESSAGE_BY_ID: &str =
+pub(super) const SQL_SELECT_MESSAGE_BY_ID: &str =
     concat!("SELECT ", msg_cols!(), " FROM messages WHERE id = ?1");
 
-const SQL_SELECT_MESSAGE_BY_IDEMPOTENCY: &str = concat!(
+pub(super) const SQL_SELECT_MESSAGE_BY_IDEMPOTENCY: &str = concat!(
     "SELECT ",
     msg_cols!(),
     " FROM messages WHERE from_session = ?1 AND idempotency_key = ?2 LIMIT 1"
+);
+
+pub(super) const SQL_SELECT_MESSAGE_BY_ORIGIN_ENVELOPE: &str = concat!(
+    "SELECT ",
+    msg_cols!(),
+    " FROM messages
+WHERE origin_node = ?1
+  AND envelope_id = ?2
+  AND origin_node IS NOT NULL
+  AND envelope_id IS NOT NULL
+LIMIT 1"
 );
 
 impl SqliteStore {
@@ -847,6 +882,7 @@ impl SqliteStore {
         }
 
         let current_status = row.decode_status()?;
+        let was_queued_for_peer = current_status.is_queued_for_peer();
         let revoked_status = current_status.revoke(now).map_err(|state| {
             StorageError::Domain(DomainError::MessageNotRevocable { message_id, state })
         })?;
@@ -856,9 +892,19 @@ impl SqliteStore {
              SET delivery_state = 'revoked',
                  revoked_at_ms = ?1,
                  ack_deadline_at_ms = NULL
-             WHERE id = ?2 AND delivery_state = 'pending'",
+             WHERE id = ?2 AND delivery_state IN ('queued_for_peer', 'pending')",
             params![now.as_i64(), message_id.as_i64()],
         )?;
+        if was_queued_for_peer {
+            tx.execute(
+                "UPDATE federation_outbox
+                 SET state = 'cancelled',
+                     updated_at_ms = ?1
+                 WHERE local_message_id = ?2
+                   AND state = 'pending'",
+                params![now.as_i64(), message_id.as_i64()],
+            )?;
+        }
         touch_session_activity_in_tx(&tx, from_session, now)?;
         tx.commit()?;
 
@@ -939,9 +985,9 @@ impl SqliteStore {
                 DeliveryStatus::Delivered { at: input.now },
                 record.delivery_attempts.saturating_add(1),
             ),
-            other @ (DeliveryStatus::Delivered { .. } | DeliveryStatus::Revoked { .. }) => {
-                (other, record.delivery_attempts)
-            }
+            other @ (DeliveryStatus::QueuedForPeer
+            | DeliveryStatus::Delivered { .. }
+            | DeliveryStatus::Revoked { .. }) => (other, record.delivery_attempts),
         };
         let (next_delivery_state, next_delivered_at, _) = next_status.to_parts();
         let ack_deadline_at_ms = next_ack_deadline_on_ack(
@@ -1209,9 +1255,9 @@ impl SqliteStore {
                         )
                     }
                     DeliveryState::Revoked => (ResolvedOutboundState::Revoked, None),
-                    DeliveryState::Pending => {
+                    state @ (DeliveryState::QueuedForPeer | DeliveryState::Pending) => {
                         return Err(StorageError::Domain(DomainError::InvalidDeliveryState {
-                            value: "pending".to_owned(),
+                            value: state.as_str().to_owned(),
                         }));
                     }
                 };
@@ -1419,12 +1465,15 @@ fn insert_message_in_tx(
             ack_expiry_alert_sent_at: None,
             unread_surfaced_at: None,
             unread_resolved_notified_at: None,
+            origin_node: None,
+            origin_message_id: None,
+            envelope_id: None,
         },
         deduplicated: false,
     })
 }
 
-fn touch_session_activity_in_tx(
+pub(super) fn touch_session_activity_in_tx(
     tx: &rusqlite::Transaction<'_>,
     session_id: &SessionId,
     now: TimestampMs,

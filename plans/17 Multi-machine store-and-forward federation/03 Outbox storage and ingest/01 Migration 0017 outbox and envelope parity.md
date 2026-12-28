@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - typed-node-and-peer-addressing-seams
   - local-arrival-fan-out-and-store-boundary-seams

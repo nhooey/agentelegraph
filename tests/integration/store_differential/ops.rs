@@ -8,11 +8,12 @@ use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 
 use agentelegraph::core::{
-    AckState, AckStatus, AlertSweepKind, ClientVendor, DeliveryState, Harness, IdempotencyKey,
-    MAX_ACK_NOTE_BYTES, MAX_CONVERSATION_ID_BYTES, MAX_HISTORY_LIMIT, MAX_QUERY_LIMIT,
-    MAX_SESSION_METADATA_ENTRIES, MAX_SESSION_METADATA_KEY_BYTES, MAX_SESSION_METADATA_VALUE_BYTES,
-    MessageFilter, QuerySort, QueryView, RecipientStatus, RedeliveryPolicy, RegisterMode,
-    SessionId, SessionSecret, SessionSelector, StaticIdentityPolicy, SummaryGroupBy,
+    AckState, AckStatus, AlertSweepKind, ClientVendor, DeliveryState, EnvelopeId,
+    FederationEnvelopeKind, Harness, IdempotencyKey, MAX_ACK_NOTE_BYTES, MAX_CONVERSATION_ID_BYTES,
+    MAX_HISTORY_LIMIT, MAX_QUERY_LIMIT, MAX_SESSION_METADATA_ENTRIES,
+    MAX_SESSION_METADATA_KEY_BYTES, MAX_SESSION_METADATA_VALUE_BYTES, MessageFilter, NodeId,
+    QuerySort, QueryView, RecipientStatus, RedeliveryPolicy, RegisterMode, SessionId,
+    SessionSecret, SessionSelector, StaticIdentityPolicy, SummaryGroupBy, TimestampMs,
 };
 use agentelegraph::storage::CallerAwarenessOrder;
 use proptest::prelude::*;
@@ -37,6 +38,16 @@ pub const ALL_SESSIONS: &[&str] = &[
 
 /// Bounded pool of Streamable HTTP MCP transport session IDs.
 pub const MCP_SESSIONS: &[&str] = &["mcp-1", "mcp-2"];
+
+/// Bounded pool of federated peer node IDs exercised by outbox/ingest/relay operations.
+pub const NODE_IDS: &[&str] = &["node-a", "node-b", "relay-1"];
+
+/// Bounded pool of host-qualified remote session addresses (`session@node`).
+pub const REMOTE_SESSIONS: &[&str] = &["rem-1@node-b", "rem-2@node-a", "rem-3@relay-1"];
+
+/// Small counter pool for deterministic UUIDv7 [`EnvelopeId`] construction so proptest triggers
+/// frequent replay deduplication and duplicate-envelope edge cases.
+const ENVELOPE_COUNTERS: &[u64] = &[1, 2, 3, 4, 5, 6];
 
 /// Bounded pool of idempotency keys (small to trigger frequent retries and conflicts).
 const IDEMPOTENCY_KEYS: &[&str] = &["idem-1", "idem-2", "idem-3"];
@@ -99,6 +110,25 @@ pub fn parse_secret(raw: &str) -> SessionSecret {
 /// Parses a static test fixture idempotency key.
 pub fn parse_idempotency_key(raw: &str) -> IdempotencyKey {
     IdempotencyKey::parse(raw).unwrap()
+}
+
+/// Parses a static test fixture node ID.
+pub fn parse_node_id(raw: &str) -> NodeId {
+    NodeId::parse(raw).unwrap()
+}
+
+/// Constructs a deterministic RFC 9562 UUIDv7 [`EnvelopeId`] from a fixed timestamp and counter.
+pub fn make_envelope_id(counter: u64) -> EnvelopeId {
+    EnvelopeId::from_timestamp_and_counter(TimestampMs::new(10_000).unwrap(), counter).unwrap()
+}
+
+/// Dynamic selector for a `federation_outbox` entry ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboxTarget {
+    Earliest,
+    Latest,
+    ByIndex(usize),
+    Unknown(i64),
 }
 
 /// How `Register` picks `provided_secret` relative to tracked oracle secrets.
@@ -258,6 +288,71 @@ pub enum StoreOp {
     DeleteMcpSession {
         mcp_idx: usize,
     },
+    EnqueueFederatedSend {
+        from_idx: usize,
+        remote_to_idx: usize,
+        origin_node_idx: usize,
+        target_node_idx: usize,
+        next_hop_node_idx: usize,
+        envelope_counter: u64,
+        thread_id: Option<String>,
+        idempotency_key: Option<String>,
+        body: String,
+        metadata: BTreeMap<String, String>,
+        require_ack: bool,
+        ack_timeout_seconds: Option<u64>,
+        unread_alert_after_seconds: Option<u64>,
+        payload_json: String,
+    },
+    IngestFederatedMessage {
+        origin_node_idx: usize,
+        origin_message_id: Option<i64>,
+        envelope_counter: u64,
+        remote_from_idx: usize,
+        to: RecipientChoice,
+        thread_id: Option<String>,
+        body: String,
+        metadata: BTreeMap<String, String>,
+        require_ack: bool,
+        ack_timeout_seconds: Option<u64>,
+    },
+    EnqueueRelayEnvelope {
+        envelope_kind: FederationEnvelopeKind,
+        origin_node_idx: usize,
+        target_node_idx: usize,
+        next_hop_node_idx: usize,
+        origin_message_id: Option<i64>,
+        envelope_counter: u64,
+        payload_json: String,
+    },
+    ClaimDueOutboxEntries {
+        next_hop_node_idx: Option<usize>,
+        claim_lease_ms: u64,
+        limit: usize,
+    },
+    MarkOutboxDelivered {
+        target: OutboxTarget,
+        destination_confirmed: bool,
+    },
+    MarkOutboxRetry {
+        target: OutboxTarget,
+        backoff_ms: u64,
+        last_error: String,
+        next_hop_node_idx: Option<usize>,
+    },
+    MarkOutboxFailed {
+        target: OutboxTarget,
+        last_error: String,
+    },
+    PullRelayEnvelopes {
+        target_node_idx: usize,
+        after_target: Option<OutboxTarget>,
+        limit: usize,
+    },
+    AckRelayEnvelopes {
+        target_node_idx: usize,
+        targets: Vec<OutboxTarget>,
+    },
     Restart,
 }
 
@@ -267,6 +362,54 @@ fn arb_session_idx() -> impl Strategy<Value = usize> {
 
 fn arb_mcp_idx() -> impl Strategy<Value = usize> {
     0..MCP_SESSIONS.len()
+}
+
+fn arb_node_idx() -> impl Strategy<Value = usize> {
+    0..NODE_IDS.len()
+}
+
+fn arb_remote_session_idx() -> impl Strategy<Value = usize> {
+    0..REMOTE_SESSIONS.len()
+}
+
+fn arb_envelope_counter() -> impl Strategy<Value = u64> {
+    prop::sample::select(ENVELOPE_COUNTERS)
+}
+
+fn arb_envelope_kind() -> impl Strategy<Value = FederationEnvelopeKind> {
+    prop_oneof![
+        4 => Just(FederationEnvelopeKind::Message),
+        2 => Just(FederationEnvelopeKind::DeliveryReceipt),
+        2 => Just(FederationEnvelopeKind::Ack),
+        2 => Just(FederationEnvelopeKind::Revoke),
+    ]
+}
+
+fn arb_outbox_target() -> impl Strategy<Value = OutboxTarget> {
+    prop_oneof![
+        3 => Just(OutboxTarget::Earliest),
+        4 => Just(OutboxTarget::Latest),
+        3 => (0usize..8).prop_map(OutboxTarget::ByIndex),
+        1 => Just(OutboxTarget::Unknown(999_999)),
+    ]
+}
+
+fn arb_outbox_payload_json() -> impl Strategy<Value = String> {
+    prop_oneof![
+        6 => Just(r#"{"kind":"message","body":"hello"}"#.to_owned()),
+        4 => Just(r#"{"kind":"revoke","reason":"cancelled"}"#.to_owned()),
+        1 => Just("   ".to_owned()),
+        1 => Just("{invalid".to_owned()),
+    ]
+}
+
+fn arb_outbox_error() -> impl Strategy<Value = String> {
+    prop_oneof![
+        4 => Just("timeout".to_owned()),
+        3 => Just("  503 service unavailable  ".to_owned()),
+        2 => Just("403 policy denied".to_owned()),
+        1 => Just("   ".to_owned()),
+    ]
 }
 
 fn arb_vendor() -> impl Strategy<Value = ClientVendor> {
@@ -704,11 +847,202 @@ pub fn arb_store_op(include_restart: bool) -> BoxedStrategy<StoreOp> {
 
     let delete_mcp = arb_mcp_idx().prop_map(|mcp_idx| StoreOp::DeleteMcpSession { mcp_idx });
 
+    let enqueue_fed_send = (
+        (
+            arb_session_idx(),
+            arb_remote_session_idx(),
+            arb_node_idx(),
+            arb_node_idx(),
+            arb_node_idx(),
+            arb_envelope_counter(),
+        ),
+        (
+            arb_thread_id(),
+            arb_idempotency_key(),
+            arb_body(),
+            arb_metadata(),
+            arb_ack_lease_choice(),
+            arb_unread_alert_after_seconds(),
+            arb_outbox_payload_json(),
+        ),
+    )
+        .prop_map(
+            |(
+                (
+                    from_idx,
+                    remote_to_idx,
+                    origin_node_idx,
+                    target_node_idx,
+                    next_hop_node_idx,
+                    envelope_counter,
+                ),
+                (
+                    thread_id,
+                    idempotency_key,
+                    body,
+                    metadata,
+                    (require_ack, ack_timeout_seconds),
+                    unread_alert_after_seconds,
+                    payload_json,
+                ),
+            )| StoreOp::EnqueueFederatedSend {
+                from_idx,
+                remote_to_idx,
+                origin_node_idx,
+                target_node_idx,
+                next_hop_node_idx,
+                envelope_counter,
+                thread_id,
+                idempotency_key,
+                body,
+                metadata,
+                require_ack,
+                ack_timeout_seconds,
+                unread_alert_after_seconds,
+                payload_json,
+            },
+        );
+
+    let ingest_fed = (
+        arb_node_idx(),
+        prop::option::of(prop::sample::select(&[1_i64, 7, 42][..])),
+        arb_envelope_counter(),
+        arb_remote_session_idx(),
+        arb_recipient_choice(),
+        arb_thread_id(),
+        arb_body(),
+        arb_metadata(),
+        arb_ack_lease_choice(),
+    )
+        .prop_map(
+            |(
+                origin_node_idx,
+                origin_message_id,
+                envelope_counter,
+                remote_from_idx,
+                to,
+                thread_id,
+                body,
+                metadata,
+                (require_ack, ack_timeout_seconds),
+            )| StoreOp::IngestFederatedMessage {
+                origin_node_idx,
+                origin_message_id,
+                envelope_counter,
+                remote_from_idx,
+                to,
+                thread_id,
+                body,
+                metadata,
+                require_ack,
+                ack_timeout_seconds,
+            },
+        );
+
+    let enqueue_relay = (
+        arb_envelope_kind(),
+        arb_node_idx(),
+        arb_node_idx(),
+        arb_node_idx(),
+        prop::option::of(prop::sample::select(&[1_i64, 9][..])),
+        arb_envelope_counter(),
+        arb_outbox_payload_json(),
+    )
+        .prop_map(
+            |(
+                envelope_kind,
+                origin_node_idx,
+                target_node_idx,
+                next_hop_node_idx,
+                origin_message_id,
+                envelope_counter,
+                payload_json,
+            )| StoreOp::EnqueueRelayEnvelope {
+                envelope_kind,
+                origin_node_idx,
+                target_node_idx,
+                next_hop_node_idx,
+                origin_message_id,
+                envelope_counter,
+                payload_json,
+            },
+        );
+
+    let claim_outbox = (
+        prop::option::of(arb_node_idx()),
+        prop::sample::select(&[0_u64, 500, 5_000][..]),
+        prop::sample::select(&[0_usize, 1, 2, 5, 20][..]),
+    )
+        .prop_map(|(next_hop_node_idx, claim_lease_ms, limit)| {
+            StoreOp::ClaimDueOutboxEntries {
+                next_hop_node_idx,
+                claim_lease_ms,
+                limit,
+            }
+        });
+
+    let mark_outbox_delivered =
+        (arb_outbox_target(), any::<bool>()).prop_map(|(target, destination_confirmed)| {
+            StoreOp::MarkOutboxDelivered {
+                target,
+                destination_confirmed,
+            }
+        });
+
+    let mark_outbox_retry = (
+        arb_outbox_target(),
+        prop::sample::select(&[0_u64, 1_000, 10_000][..]),
+        arb_outbox_error(),
+        prop::option::of(arb_node_idx()),
+    )
+        .prop_map(|(target, backoff_ms, last_error, next_hop_node_idx)| {
+            StoreOp::MarkOutboxRetry {
+                target,
+                backoff_ms,
+                last_error,
+                next_hop_node_idx,
+            }
+        });
+
+    let mark_outbox_failed = (arb_outbox_target(), arb_outbox_error())
+        .prop_map(|(target, last_error)| StoreOp::MarkOutboxFailed { target, last_error });
+
+    let pull_relay = (
+        arb_node_idx(),
+        prop::option::of(arb_outbox_target()),
+        prop::sample::select(&[0_usize, 1, 2, 10][..]),
+    )
+        .prop_map(
+            |(target_node_idx, after_target, limit)| StoreOp::PullRelayEnvelopes {
+                target_node_idx,
+                after_target,
+                limit,
+            },
+        );
+
+    let ack_relay = (
+        arb_node_idx(),
+        prop::collection::vec(arb_outbox_target(), 0..=4),
+    )
+        .prop_map(|(target_node_idx, targets)| StoreOp::AckRelayEnvelopes {
+            target_node_idx,
+            targets,
+        });
+
     let restart_weight = if include_restart { 3 } else { 0 };
 
     let mut branches: Vec<(u32, BoxedStrategy<StoreOp>)> = vec![
-        (14, register.boxed()),
+        (18, register.boxed()),
         (16, send.boxed()),
+        (8, enqueue_fed_send.boxed()),
+        (8, ingest_fed.boxed()),
+        (6, enqueue_relay.boxed()),
+        (6, claim_outbox.boxed()),
+        (6, mark_outbox_delivered.boxed()),
+        (5, mark_outbox_retry.boxed()),
+        (4, mark_outbox_failed.boxed()),
+        (5, pull_relay.boxed()),
+        (5, ack_relay.boxed()),
         (8, drain_unread.boxed()),
         (8, drain_matching.boxed()),
         (8, list_messages.boxed()),
@@ -721,7 +1055,7 @@ pub fn arb_store_op(include_restart: bool) -> BoxedStrategy<StoreOp> {
         (10, mark_outbound_unread_surfaced.boxed()),
         (10, claim_resolved_outbound_unreads.boxed()),
         (6, advance.boxed()),
-        (4, exit.boxed()),
+        (7, exit.boxed()),
         (4, list_sessions.boxed()),
         (14, query.boxed()),
         (8, caller_awareness.boxed()),
@@ -825,9 +1159,11 @@ fn arb_recipient_status_vec() -> impl Strategy<Value = Vec<RecipientStatus>> {
 fn arb_delivery_state_vec() -> impl Strategy<Value = Vec<DeliveryState>> {
     prop_oneof![
         4 => Just(Vec::new()),
+        2 => Just(vec![DeliveryState::QueuedForPeer]),
         2 => Just(vec![DeliveryState::Pending]),
         2 => Just(vec![DeliveryState::Delivered]),
         1 => Just(vec![DeliveryState::Revoked]),
+        2 => Just(vec![DeliveryState::QueuedForPeer, DeliveryState::Pending]),
         2 => Just(vec![DeliveryState::Pending, DeliveryState::Delivered]),
     ]
 }

@@ -177,6 +177,84 @@ impl BrokerStore for FaultyExitStore {
         self.0.send_messages_batch(inputs)
     }
 
+    fn enqueue_federated_send(
+        &mut self,
+        input: agentelegraph::core::EnqueueFederatedSendInput,
+    ) -> Result<agentelegraph::storage::StoredFederatedSend, StorageError> {
+        self.0.enqueue_federated_send(input)
+    }
+
+    fn ingest_federated_message(
+        &mut self,
+        input: agentelegraph::core::IngestFederatedMessageInput,
+    ) -> Result<StoredMessage, StorageError> {
+        self.0.ingest_federated_message(input)
+    }
+
+    fn enqueue_relay_envelope(
+        &mut self,
+        input: agentelegraph::core::EnqueueRelayEnvelopeInput,
+    ) -> Result<agentelegraph::storage::StoredOutboxEntry, StorageError> {
+        self.0.enqueue_relay_envelope(input)
+    }
+
+    fn claim_due_outbox_entries(
+        &mut self,
+        input: &agentelegraph::core::ClaimOutboxEntriesInput,
+    ) -> Result<Vec<agentelegraph::core::FederationOutboxEntry>, StorageError> {
+        self.0.claim_due_outbox_entries(input)
+    }
+
+    fn mark_outbox_delivered(
+        &mut self,
+        input: agentelegraph::core::MarkOutboxDeliveredInput,
+    ) -> Result<agentelegraph::storage::OutboxDeliveryOutcome, StorageError> {
+        self.0.mark_outbox_delivered(input)
+    }
+
+    fn mark_outbox_retry(
+        &mut self,
+        input: agentelegraph::core::MarkOutboxRetryInput,
+    ) -> Result<agentelegraph::core::FederationOutboxEntry, StorageError> {
+        self.0.mark_outbox_retry(input)
+    }
+
+    fn mark_outbox_failed(
+        &mut self,
+        input: agentelegraph::core::MarkOutboxFailedInput,
+    ) -> Result<agentelegraph::core::FederationOutboxEntry, StorageError> {
+        self.0.mark_outbox_failed(input)
+    }
+
+    fn pull_relay_envelopes(
+        &self,
+        input: &agentelegraph::core::PullRelayEnvelopesInput,
+    ) -> Result<Vec<agentelegraph::core::FederationOutboxEntry>, StorageError> {
+        self.0.pull_relay_envelopes(input)
+    }
+
+    fn ack_relay_envelopes(
+        &mut self,
+        input: agentelegraph::core::AckRelayEnvelopesInput,
+    ) -> Result<usize, StorageError> {
+        self.0.ack_relay_envelopes(input)
+    }
+
+    fn get_outbox_entry(
+        &self,
+        outbox_id: agentelegraph::core::OutboxId,
+    ) -> Result<Option<agentelegraph::core::FederationOutboxEntry>, StorageError> {
+        self.0.get_outbox_entry(outbox_id)
+    }
+
+    fn list_outbox_entries(
+        &self,
+        state: Option<agentelegraph::core::FederationOutboxState>,
+        limit: usize,
+    ) -> Result<Vec<agentelegraph::core::FederationOutboxEntry>, StorageError> {
+        self.0.list_outbox_entries(state, limit)
+    }
+
     fn drain_unread(
         &mut self,
         session_id: &SessionId,
@@ -297,7 +375,7 @@ fn synthetic_fault_injection_detects_divergence_and_shrinks_deterministically() 
     let run_once = || {
         let mut runner = TestRunner::new_with_rng(
             ProptestRunnerConfig {
-                cases: 64,
+                cases: 256,
                 failure_persistence: None,
                 ..ProptestRunnerConfig::default()
             },

@@ -224,6 +224,9 @@ fn message_record_wire_json_preserves_exact_schema_and_rejects_impossible_states
         ack_expiry_alert_sent_at: None,
         unread_surfaced_at: None,
         unread_resolved_notified_at: None,
+        origin_node: None,
+        origin_message_id: None,
+        envelope_id: None,
     };
 
     // Pending omits revoked_at, idempotency_key, ack_updated_at_ms, ack_note, unread_alert_at, unread_alert_sent_at (when None) and serializes delivered_at as null.
@@ -946,7 +949,9 @@ mod prop_tests {
                                     DeliveryState::Revoked => {
                                         prop_assert_eq!(status, DeliveryStatus::Revoked { at: expected_at });
                                     }
-                                    DeliveryState::Pending => unreachable!(),
+                                    DeliveryState::QueuedForPeer | DeliveryState::Pending => {
+                                        unreachable!()
+                                    }
                                 }
                             }
                         }
@@ -970,7 +975,9 @@ mod prop_tests {
                                     DeliveryState::Revoked => {
                                         prop_assert_eq!(status, DeliveryStatus::Revoked { at: expected_at });
                                     }
-                                    DeliveryState::Pending => unreachable!(),
+                                    DeliveryState::QueuedForPeer | DeliveryState::Pending => {
+                                        unreachable!()
+                                    }
                                 }
                             }
                         }
@@ -1570,6 +1577,9 @@ mod prop_tests {
             ack_expiry_alert_sent_at: None,
             unread_surfaced_at: None,
             unread_resolved_notified_at: None,
+            origin_node: None,
+            origin_message_id: None,
+            envelope_id: None,
         };
         assert!(!pending.is_ack_expired(t(999_999)));
 
@@ -2037,5 +2047,218 @@ mod prop_tests {
             compute_unread_alert_in_seconds(Some(t(10_000)), None, t(99_999)),
             Some(0)
         );
+    }
+
+    #[test]
+    fn queued_for_peer_delivery_and_outbox_invariants_reject_impossible_states() {
+        let t = |ms: i64| TimestampMs::new(ms).unwrap();
+        let node = NodeId::parse("laptop-1").unwrap();
+        let env_id = EnvelopeId::from_timestamp_and_counter(t(1_000), 1).unwrap();
+
+        assert_eq!(DeliveryState::QueuedForPeer.as_str(), "queued_for_peer");
+        assert_eq!(
+            DeliveryState::parse("queued_for_peer"),
+            Ok(DeliveryState::QueuedForPeer)
+        );
+        assert_eq!(
+            serde_json::to_value(DeliveryState::QueuedForPeer).unwrap(),
+            serde_json::json!("queued_for_peer")
+        );
+
+        let queued = DeliveryStatus::QueuedForPeer;
+        assert!(queued.is_queued_for_peer());
+        assert!(!queued.is_pending());
+        assert_eq!(queued.delivered_at(), None);
+        assert_eq!(queued.revoked_at(), None);
+        assert_eq!(queued.confirm_peer_ingest(), Ok(DeliveryStatus::Pending));
+        assert_eq!(
+            queued.revoke(t(2_000)),
+            Ok(DeliveryStatus::Revoked { at: t(2_000) })
+        );
+        assert_eq!(queued.deliver(t(2_000)), Err(DeliveryState::QueuedForPeer));
+        assert_eq!(queued.requeue_expired(), Err(DeliveryState::QueuedForPeer));
+        assert_eq!(
+            DeliveryStatus::Pending.confirm_peer_ingest(),
+            Err(DeliveryState::Pending)
+        );
+        assert_eq!(
+            DeliveryStatus::Delivered { at: t(2_000) }.confirm_peer_ingest(),
+            Err(DeliveryState::Delivered)
+        );
+        assert_eq!(
+            DeliveryStatus::Revoked { at: t(2_000) }.confirm_peer_ingest(),
+            Err(DeliveryState::Revoked)
+        );
+
+        assert_eq!(
+            DeliveryStatus::from_parts(DeliveryState::QueuedForPeer, None, None),
+            Ok(DeliveryStatus::QueuedForPeer)
+        );
+        assert!(matches!(
+            DeliveryStatus::from_parts(DeliveryState::QueuedForPeer, Some(t(1_000)), None),
+            Err(DomainError::InvalidDeliveryState { .. })
+        ));
+        assert!(matches!(
+            DeliveryStatus::from_parts(DeliveryState::QueuedForPeer, None, Some(t(1_000))),
+            Err(DomainError::InvalidDeliveryState { .. })
+        ));
+
+        let mid = MessageId::new(9).unwrap();
+        assert!(matches!(
+            validate_ack_transition(
+                DeliveryState::QueuedForPeer,
+                AckState::Unacked,
+                AckStatus::Accepted,
+                mid,
+            ),
+            Err(DomainError::InvalidAckTransition {
+                delivery_state: DeliveryState::QueuedForPeer,
+                ..
+            })
+        ));
+
+        let record = MessageRecord {
+            id: mid,
+            from_session: SessionId::parse("hank").unwrap(),
+            to_session: SessionId::parse("agnes@laptop-2").unwrap(),
+            thread_id: Some("sync".to_owned()),
+            idempotency_key: None,
+            body: "queued payload".to_owned(),
+            metadata: BTreeMap::new(),
+            status: DeliveryStatus::QueuedForPeer,
+            created_at: t(1_000),
+            ack_state: AckState::Unacked,
+            ack_updated_at_ms: None,
+            ack_note: None,
+            require_ack: true,
+            ack_timeout_seconds: Some(30),
+            ack_deadline_at_ms: None,
+            delivery_attempts: 0,
+            ack_expired: false,
+            unread_alert_at: None,
+            unread_alert_sent_at: None,
+            ack_expiry_alert_sent_at: None,
+            unread_surfaced_at: None,
+            unread_resolved_notified_at: None,
+            origin_node: Some(node),
+            origin_message_id: Some(MessageId::new(7).unwrap()),
+            envelope_id: Some(env_id),
+        };
+        let encoded = serde_json::to_value(&record).unwrap();
+        assert_eq!(encoded["state"], "queued_for_peer");
+        assert_eq!(encoded["origin_node"], "laptop-1");
+        assert_eq!(encoded["origin_message_id"], 7);
+        assert!(encoded["envelope_id"].is_string());
+        assert_eq!(
+            serde_json::from_value::<MessageRecord>(encoded).unwrap(),
+            record
+        );
+
+        for impossible in [
+            serde_json::json!({
+                "id": 9, "from_session": "hank", "to_session": "agnes@laptop-2",
+                "thread_id": null, "body": "hi", "metadata": {},
+                "state": "queued_for_peer", "created_at": 1000, "delivered_at": null,
+                "require_ack": true, "ack_timeout_seconds": 30, "ack_deadline_at_ms": 31000
+            }),
+            serde_json::json!({
+                "id": 9, "from_session": "hank", "to_session": "agnes@laptop-2",
+                "thread_id": null, "body": "hi", "metadata": {},
+                "state": "queued_for_peer", "created_at": 1000, "delivered_at": null,
+                "ack_state": "accepted", "ack_updated_at_ms": 1100
+            }),
+            serde_json::json!({
+                "id": 9, "from_session": "hank", "to_session": "agnes@laptop-2",
+                "thread_id": null, "body": "hi", "metadata": {},
+                "state": "queued_for_peer", "created_at": 1000, "delivered_at": 1500
+            }),
+            serde_json::json!({
+                "id": 9, "from_session": "hank", "to_session": "agnes@laptop-2",
+                "thread_id": null, "body": "hi", "metadata": {},
+                "state": "queued_for_peer", "created_at": 1000, "delivered_at": null,
+                "revoked_at": 1500
+            }),
+            serde_json::json!({
+                "id": 9, "from_session": "hank", "to_session": "agnes",
+                "thread_id": null, "body": "hi", "metadata": {},
+                "state": "pending", "created_at": 1000, "delivered_at": null,
+                "require_ack": true, "ack_timeout_seconds": 30, "ack_deadline_at_ms": 31000
+            }),
+        ] {
+            assert!(
+                serde_json::from_value::<MessageRecord>(impossible.clone()).is_err(),
+                "impossible wire record must be rejected: {impossible}"
+            );
+        }
+
+        assert!(matches!(
+            OutboxId::new(0),
+            Err(DomainError::InvalidOutboxId { value: 0 })
+        ));
+        assert!(matches!(
+            OutboxId::new(-5),
+            Err(DomainError::InvalidOutboxId { value: -5 })
+        ));
+        let oid = OutboxId::new(1).unwrap();
+        for kind in [
+            FederationEnvelopeKind::Message,
+            FederationEnvelopeKind::DeliveryReceipt,
+            FederationEnvelopeKind::Ack,
+            FederationEnvelopeKind::Revoke,
+        ] {
+            assert_eq!(FederationEnvelopeKind::parse(kind.as_str()), Ok(kind));
+        }
+        assert!(matches!(
+            FederationEnvelopeKind::parse("bogus"),
+            Err(DomainError::InvalidFederationEnvelopeKind { .. })
+        ));
+
+        for state in [
+            FederationOutboxState::Pending,
+            FederationOutboxState::Relayed,
+            FederationOutboxState::Delivered,
+            FederationOutboxState::Cancelled,
+            FederationOutboxState::DeadLetter,
+        ] {
+            assert_eq!(FederationOutboxState::parse(state.as_str()), Ok(state));
+        }
+        assert!(matches!(
+            FederationOutboxState::parse("bogus"),
+            Err(DomainError::InvalidFederationOutboxState { .. })
+        ));
+        assert_eq!(
+            FederationOutboxState::Pending.validate_transition(oid, FederationOutboxState::Relayed),
+            Ok(FederationOutboxState::Relayed)
+        );
+        assert_eq!(
+            FederationOutboxState::Relayed
+                .validate_transition(oid, FederationOutboxState::Delivered),
+            Ok(FederationOutboxState::Delivered)
+        );
+        assert!(matches!(
+            FederationOutboxState::Relayed.validate_transition(oid, FederationOutboxState::Pending),
+            Err(DomainError::InvalidOutboxTransition { .. })
+        ));
+        for terminal in [
+            FederationOutboxState::Delivered,
+            FederationOutboxState::Cancelled,
+            FederationOutboxState::DeadLetter,
+        ] {
+            assert!(terminal.is_terminal());
+            assert!(matches!(
+                terminal.validate_transition(oid, FederationOutboxState::Pending),
+                Err(DomainError::InvalidOutboxTransition { .. })
+            ));
+        }
+
+        assert!(validate_outbox_payload_json(r#"{"kind":"message"}"#).is_ok());
+        assert!(matches!(
+            validate_outbox_payload_json("   "),
+            Err(DomainError::InvalidOutboxPayload { .. })
+        ));
+        assert!(matches!(
+            validate_outbox_payload_json("{not-json"),
+            Err(DomainError::InvalidOutboxPayload { .. })
+        ));
     }
 }

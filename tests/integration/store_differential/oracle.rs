@@ -7,10 +7,13 @@ use std::path::PathBuf;
 
 use agentelegraph::config::SqliteSynchronous;
 use agentelegraph::core::{
-    AckMessageInput, AlertSweepKind, AlertSweepOutcome, DeliveryStatus, DomainError,
-    MAX_HISTORY_LIMIT, MessageFilter, MessageHistoryQuery, MessageId, MessageRecord, Query,
-    QueryResponse, QueryView, RedeliveryPolicy, RegisterInput, ResolvedOutboundState,
-    SendMessageInput, SessionId, SessionSecret, SummaryGroupBy, TimestampMs,
+    AckMessageInput, AckRelayEnvelopesInput, AlertSweepKind, AlertSweepOutcome,
+    ClaimOutboxEntriesInput, DeliveryStatus, DomainError, EnqueueFederatedSendInput,
+    EnqueueRelayEnvelopeInput, FederationOutboxEntry, IngestFederatedMessageInput,
+    MAX_HISTORY_LIMIT, MarkOutboxDeliveredInput, MarkOutboxFailedInput, MarkOutboxRetryInput,
+    MessageFilter, MessageHistoryQuery, MessageId, MessageRecord, OutboxId,
+    PullRelayEnvelopesInput, Query, QueryResponse, QueryView, RedeliveryPolicy, RegisterInput,
+    ResolvedOutboundState, SendMessageInput, SessionId, SessionSecret, SummaryGroupBy, TimestampMs,
 };
 use agentelegraph::storage::sqlite::SqliteStore;
 use agentelegraph::storage::{
@@ -21,8 +24,9 @@ use proptest::test_runner::TestCaseError;
 use tempfile::TempDir;
 
 use super::ops::{
-    ALL_SESSIONS, MCP_INIT_PAYLOADS, MCP_SESSIONS, MessageTarget, RecipientChoice, SecretChoice,
-    StoreOp, TTL_BUCKETS_SECS, UNKNOWN_TARGET_SESSION, parse_idempotency_key, parse_secret,
+    ALL_SESSIONS, MCP_INIT_PAYLOADS, MCP_SESSIONS, MessageTarget, NODE_IDS, OutboxTarget,
+    REMOTE_SESSIONS, RecipientChoice, SecretChoice, StoreOp, TTL_BUCKETS_SECS,
+    UNKNOWN_TARGET_SESSION, make_envelope_id, parse_idempotency_key, parse_node_id, parse_secret,
     parse_session_id, static_policy_for,
 };
 
@@ -153,6 +157,84 @@ impl BrokerStore for InMemorySqliteStore {
         inputs: Vec<SendMessageInput>,
     ) -> Result<Vec<StoredMessage>, StorageError> {
         self.0.send_messages_batch(inputs)
+    }
+
+    fn enqueue_federated_send(
+        &mut self,
+        input: agentelegraph::core::EnqueueFederatedSendInput,
+    ) -> Result<agentelegraph::storage::StoredFederatedSend, StorageError> {
+        self.0.enqueue_federated_send(input)
+    }
+
+    fn ingest_federated_message(
+        &mut self,
+        input: agentelegraph::core::IngestFederatedMessageInput,
+    ) -> Result<StoredMessage, StorageError> {
+        self.0.ingest_federated_message(input)
+    }
+
+    fn enqueue_relay_envelope(
+        &mut self,
+        input: agentelegraph::core::EnqueueRelayEnvelopeInput,
+    ) -> Result<agentelegraph::storage::StoredOutboxEntry, StorageError> {
+        self.0.enqueue_relay_envelope(input)
+    }
+
+    fn claim_due_outbox_entries(
+        &mut self,
+        input: &agentelegraph::core::ClaimOutboxEntriesInput,
+    ) -> Result<Vec<agentelegraph::core::FederationOutboxEntry>, StorageError> {
+        self.0.claim_due_outbox_entries(input)
+    }
+
+    fn mark_outbox_delivered(
+        &mut self,
+        input: agentelegraph::core::MarkOutboxDeliveredInput,
+    ) -> Result<agentelegraph::storage::OutboxDeliveryOutcome, StorageError> {
+        self.0.mark_outbox_delivered(input)
+    }
+
+    fn mark_outbox_retry(
+        &mut self,
+        input: agentelegraph::core::MarkOutboxRetryInput,
+    ) -> Result<agentelegraph::core::FederationOutboxEntry, StorageError> {
+        self.0.mark_outbox_retry(input)
+    }
+
+    fn mark_outbox_failed(
+        &mut self,
+        input: agentelegraph::core::MarkOutboxFailedInput,
+    ) -> Result<agentelegraph::core::FederationOutboxEntry, StorageError> {
+        self.0.mark_outbox_failed(input)
+    }
+
+    fn pull_relay_envelopes(
+        &self,
+        input: &agentelegraph::core::PullRelayEnvelopesInput,
+    ) -> Result<Vec<agentelegraph::core::FederationOutboxEntry>, StorageError> {
+        self.0.pull_relay_envelopes(input)
+    }
+
+    fn ack_relay_envelopes(
+        &mut self,
+        input: agentelegraph::core::AckRelayEnvelopesInput,
+    ) -> Result<usize, StorageError> {
+        self.0.ack_relay_envelopes(input)
+    }
+
+    fn get_outbox_entry(
+        &self,
+        outbox_id: agentelegraph::core::OutboxId,
+    ) -> Result<Option<agentelegraph::core::FederationOutboxEntry>, StorageError> {
+        self.0.get_outbox_entry(outbox_id)
+    }
+
+    fn list_outbox_entries(
+        &self,
+        state: Option<agentelegraph::core::FederationOutboxState>,
+        limit: usize,
+    ) -> Result<Vec<agentelegraph::core::FederationOutboxEntry>, StorageError> {
+        self.0.list_outbox_entries(state, limit)
     }
 
     fn drain_unread(
@@ -408,6 +490,84 @@ impl BrokerStore for TempSqliteStore {
         self.inner_mut().send_messages_batch(inputs)
     }
 
+    fn enqueue_federated_send(
+        &mut self,
+        input: agentelegraph::core::EnqueueFederatedSendInput,
+    ) -> Result<agentelegraph::storage::StoredFederatedSend, StorageError> {
+        self.inner_mut().enqueue_federated_send(input)
+    }
+
+    fn ingest_federated_message(
+        &mut self,
+        input: agentelegraph::core::IngestFederatedMessageInput,
+    ) -> Result<StoredMessage, StorageError> {
+        self.inner_mut().ingest_federated_message(input)
+    }
+
+    fn enqueue_relay_envelope(
+        &mut self,
+        input: agentelegraph::core::EnqueueRelayEnvelopeInput,
+    ) -> Result<agentelegraph::storage::StoredOutboxEntry, StorageError> {
+        self.inner_mut().enqueue_relay_envelope(input)
+    }
+
+    fn claim_due_outbox_entries(
+        &mut self,
+        input: &agentelegraph::core::ClaimOutboxEntriesInput,
+    ) -> Result<Vec<agentelegraph::core::FederationOutboxEntry>, StorageError> {
+        self.inner_mut().claim_due_outbox_entries(input)
+    }
+
+    fn mark_outbox_delivered(
+        &mut self,
+        input: agentelegraph::core::MarkOutboxDeliveredInput,
+    ) -> Result<agentelegraph::storage::OutboxDeliveryOutcome, StorageError> {
+        self.inner_mut().mark_outbox_delivered(input)
+    }
+
+    fn mark_outbox_retry(
+        &mut self,
+        input: agentelegraph::core::MarkOutboxRetryInput,
+    ) -> Result<agentelegraph::core::FederationOutboxEntry, StorageError> {
+        self.inner_mut().mark_outbox_retry(input)
+    }
+
+    fn mark_outbox_failed(
+        &mut self,
+        input: agentelegraph::core::MarkOutboxFailedInput,
+    ) -> Result<agentelegraph::core::FederationOutboxEntry, StorageError> {
+        self.inner_mut().mark_outbox_failed(input)
+    }
+
+    fn pull_relay_envelopes(
+        &self,
+        input: &agentelegraph::core::PullRelayEnvelopesInput,
+    ) -> Result<Vec<agentelegraph::core::FederationOutboxEntry>, StorageError> {
+        self.inner().pull_relay_envelopes(input)
+    }
+
+    fn ack_relay_envelopes(
+        &mut self,
+        input: agentelegraph::core::AckRelayEnvelopesInput,
+    ) -> Result<usize, StorageError> {
+        self.inner_mut().ack_relay_envelopes(input)
+    }
+
+    fn get_outbox_entry(
+        &self,
+        outbox_id: agentelegraph::core::OutboxId,
+    ) -> Result<Option<agentelegraph::core::FederationOutboxEntry>, StorageError> {
+        self.inner().get_outbox_entry(outbox_id)
+    }
+
+    fn list_outbox_entries(
+        &self,
+        state: Option<agentelegraph::core::FederationOutboxState>,
+        limit: usize,
+    ) -> Result<Vec<agentelegraph::core::FederationOutboxEntry>, StorageError> {
+        self.inner().list_outbox_entries(state, limit)
+    }
+
     fn drain_unread(
         &mut self,
         session_id: &SessionId,
@@ -599,6 +759,7 @@ struct OracleTracker {
     current_secrets: BTreeMap<SessionId, SessionSecret>,
     previous_secrets: BTreeMap<SessionId, SessionSecret>,
     seen_message_ids: Vec<MessageId>,
+    seen_outbox_ids: Vec<OutboxId>,
 }
 
 impl OracleTracker {
@@ -608,6 +769,7 @@ impl OracleTracker {
             current_secrets: BTreeMap::new(),
             previous_secrets: BTreeMap::new(),
             seen_message_ids: Vec::new(),
+            seen_outbox_ids: Vec::new(),
         }
     }
 
@@ -672,6 +834,35 @@ impl OracleTracker {
     fn record_message_id(&mut self, id: MessageId) {
         if !self.seen_message_ids.contains(&id) {
             self.seen_message_ids.push(id);
+        }
+    }
+
+    fn resolve_outbox_target(&self, target: OutboxTarget) -> OutboxId {
+        match target {
+            OutboxTarget::Earliest => self
+                .seen_outbox_ids
+                .first()
+                .copied()
+                .unwrap_or_else(|| OutboxId::new(1).unwrap()),
+            OutboxTarget::Latest => self
+                .seen_outbox_ids
+                .last()
+                .copied()
+                .unwrap_or_else(|| OutboxId::new(1).unwrap()),
+            OutboxTarget::ByIndex(idx) => {
+                if self.seen_outbox_ids.is_empty() {
+                    OutboxId::new(1).unwrap()
+                } else {
+                    self.seen_outbox_ids[idx % self.seen_outbox_ids.len()]
+                }
+            }
+            OutboxTarget::Unknown(raw) => OutboxId::new(raw.max(1)).unwrap(),
+        }
+    }
+
+    fn record_outbox_id(&mut self, id: OutboxId) {
+        if !self.seen_outbox_ids.contains(&id) {
+            self.seen_outbox_ids.push(id);
         }
     }
 }
@@ -1193,6 +1384,211 @@ fn apply_op<R: RestartableStore, C: RestartableStore>(
             let cand_res = candidate.delete_mcp_session(mcp_id);
             compare_results("delete_mcp_session", step, &ref_res, &cand_res)?;
         }
+        StoreOp::EnqueueFederatedSend {
+            from_idx,
+            remote_to_idx,
+            origin_node_idx,
+            target_node_idx,
+            next_hop_node_idx,
+            envelope_counter,
+            thread_id,
+            idempotency_key,
+            body,
+            metadata,
+            require_ack,
+            ack_timeout_seconds,
+            unread_alert_after_seconds,
+            payload_json,
+        } => {
+            let now = tracker.now();
+            let unread_alert_at = unread_alert_after_seconds
+                .filter(|&secs| secs > 0)
+                .map(|secs| now.saturating_add_secs(secs));
+            let input = EnqueueFederatedSendInput {
+                from_session: parse_session_id(ALL_SESSIONS[*from_idx]),
+                to_session: parse_session_id(REMOTE_SESSIONS[*remote_to_idx]),
+                thread_id: thread_id.clone(),
+                idempotency_key: idempotency_key.as_deref().map(parse_idempotency_key),
+                body: body.clone(),
+                metadata: metadata.clone(),
+                require_ack: *require_ack,
+                ack_timeout_seconds: *ack_timeout_seconds,
+                unread_alert_at,
+                origin_node: parse_node_id(NODE_IDS[*origin_node_idx]),
+                target_node: parse_node_id(NODE_IDS[*target_node_idx]),
+                next_hop_node: parse_node_id(NODE_IDS[*next_hop_node_idx]),
+                envelope_id: make_envelope_id(*envelope_counter),
+                payload_json: payload_json.clone(),
+                now,
+            };
+            let ref_res = reference.enqueue_federated_send(input.clone());
+            let cand_res = candidate.enqueue_federated_send(input);
+            compare_results("enqueue_federated_send", step, &ref_res, &cand_res)?;
+            if let Ok(stored) = ref_res {
+                tracker.record_message_id(stored.message.id);
+                tracker.record_outbox_id(stored.outbox.id);
+                if stored.message.ack_deadline_at_ms.is_some()
+                    && stored.message.status.is_queued_for_peer()
+                {
+                    return Err(TestCaseError::fail(format!(
+                        "step {step} (enqueue_federated_send): QueuedForPeer message {} must never set ack_deadline_at_ms",
+                        stored.message.id
+                    )));
+                }
+            }
+        }
+        StoreOp::IngestFederatedMessage {
+            origin_node_idx,
+            origin_message_id,
+            envelope_counter,
+            remote_from_idx,
+            to,
+            thread_id,
+            body,
+            metadata,
+            require_ack,
+            ack_timeout_seconds,
+        } => {
+            let to_session = match *to {
+                RecipientChoice::Pool(idx) => parse_session_id(ALL_SESSIONS[idx]),
+                RecipientChoice::UnknownGhost => parse_session_id(UNKNOWN_TARGET_SESSION),
+            };
+            let input = IngestFederatedMessageInput {
+                origin_node: parse_node_id(NODE_IDS[*origin_node_idx]),
+                origin_message_id: origin_message_id.map(|id| MessageId::new(id).unwrap()),
+                envelope_id: make_envelope_id(*envelope_counter),
+                from_session: parse_session_id(REMOTE_SESSIONS[*remote_from_idx]),
+                to_session,
+                thread_id: thread_id.clone(),
+                body: body.clone(),
+                metadata: metadata.clone(),
+                require_ack: *require_ack,
+                ack_timeout_seconds: *ack_timeout_seconds,
+                now: tracker.now(),
+            };
+            let ref_res = reference.ingest_federated_message(input.clone());
+            let cand_res = candidate.ingest_federated_message(input);
+            compare_results("ingest_federated_message", step, &ref_res, &cand_res)?;
+            if let Ok(stored) = ref_res {
+                tracker.record_message_id(stored.message.id);
+            }
+        }
+        StoreOp::EnqueueRelayEnvelope {
+            envelope_kind,
+            origin_node_idx,
+            target_node_idx,
+            next_hop_node_idx,
+            origin_message_id,
+            envelope_counter,
+            payload_json,
+        } => {
+            let input = EnqueueRelayEnvelopeInput {
+                envelope_kind: *envelope_kind,
+                target_node: parse_node_id(NODE_IDS[*target_node_idx]),
+                next_hop_node: parse_node_id(NODE_IDS[*next_hop_node_idx]),
+                origin_node: parse_node_id(NODE_IDS[*origin_node_idx]),
+                origin_message_id: origin_message_id.map(|id| MessageId::new(id).unwrap()),
+                envelope_id: make_envelope_id(*envelope_counter),
+                payload_json: payload_json.clone(),
+                now: tracker.now(),
+            };
+            let ref_res = reference.enqueue_relay_envelope(input.clone());
+            let cand_res = candidate.enqueue_relay_envelope(input);
+            compare_results("enqueue_relay_envelope", step, &ref_res, &cand_res)?;
+            if let Ok(stored) = ref_res {
+                tracker.record_outbox_id(stored.entry.id);
+            }
+        }
+        StoreOp::ClaimDueOutboxEntries {
+            next_hop_node_idx,
+            claim_lease_ms,
+            limit,
+        } => {
+            let now = tracker.now();
+            let input = ClaimOutboxEntriesInput {
+                next_hop_node: next_hop_node_idx.map(|idx| parse_node_id(NODE_IDS[idx])),
+                now,
+                claim_lease_ms: *claim_lease_ms,
+                limit: *limit,
+            };
+            let ref_res = reference.claim_due_outbox_entries(&input);
+            let cand_res = candidate.claim_due_outbox_entries(&input);
+            compare_results("claim_due_outbox_entries", step, &ref_res, &cand_res)?;
+            if let Ok(ref claimed) = ref_res {
+                assert_claimed_outbox_invariants(step, &input, claimed)?;
+            }
+        }
+        StoreOp::MarkOutboxDelivered {
+            target,
+            destination_confirmed,
+        } => {
+            let input = MarkOutboxDeliveredInput {
+                outbox_id: tracker.resolve_outbox_target(*target),
+                destination_confirmed: *destination_confirmed,
+                now: tracker.now(),
+            };
+            let ref_res = reference.mark_outbox_delivered(input.clone());
+            let cand_res = candidate.mark_outbox_delivered(input);
+            compare_results("mark_outbox_delivered", step, &ref_res, &cand_res)?;
+        }
+        StoreOp::MarkOutboxRetry {
+            target,
+            backoff_ms,
+            last_error,
+            next_hop_node_idx,
+        } => {
+            let now = tracker.now();
+            let input = MarkOutboxRetryInput {
+                outbox_id: tracker.resolve_outbox_target(*target),
+                next_attempt_at: now.saturating_add_ms(*backoff_ms),
+                last_error: last_error.clone(),
+                next_hop_node: next_hop_node_idx.map(|idx| parse_node_id(NODE_IDS[idx])),
+                now,
+            };
+            let ref_res = reference.mark_outbox_retry(input.clone());
+            let cand_res = candidate.mark_outbox_retry(input);
+            compare_results("mark_outbox_retry", step, &ref_res, &cand_res)?;
+        }
+        StoreOp::MarkOutboxFailed { target, last_error } => {
+            let input = MarkOutboxFailedInput {
+                outbox_id: tracker.resolve_outbox_target(*target),
+                last_error: last_error.clone(),
+                now: tracker.now(),
+            };
+            let ref_res = reference.mark_outbox_failed(input.clone());
+            let cand_res = candidate.mark_outbox_failed(input);
+            compare_results("mark_outbox_failed", step, &ref_res, &cand_res)?;
+        }
+        StoreOp::PullRelayEnvelopes {
+            target_node_idx,
+            after_target,
+            limit,
+        } => {
+            let input = PullRelayEnvelopesInput {
+                target_node: parse_node_id(NODE_IDS[*target_node_idx]),
+                after_id: after_target.map(|t| tracker.resolve_outbox_target(t)),
+                limit: *limit,
+            };
+            let ref_res = reference.pull_relay_envelopes(&input);
+            let cand_res = candidate.pull_relay_envelopes(&input);
+            compare_results("pull_relay_envelopes", step, &ref_res, &cand_res)?;
+        }
+        StoreOp::AckRelayEnvelopes {
+            target_node_idx,
+            targets,
+        } => {
+            let input = AckRelayEnvelopesInput {
+                target_node: parse_node_id(NODE_IDS[*target_node_idx]),
+                outbox_ids: targets
+                    .iter()
+                    .map(|t| tracker.resolve_outbox_target(*t))
+                    .collect(),
+                now: tracker.now(),
+            };
+            let ref_res = reference.ack_relay_envelopes(input.clone());
+            let cand_res = candidate.ack_relay_envelopes(input);
+            compare_results("ack_relay_envelopes", step, &ref_res, &cand_res)?;
+        }
         StoreOp::Restart => {
             let ref_res = reference.restart();
             let cand_res = candidate.restart();
@@ -1556,5 +1952,79 @@ fn assert_observable_state_parity<R: RestartableStore, C: RestartableStore>(
         )?;
     }
 
+    compare_results(
+        "state.list_outbox_entries",
+        step,
+        &reference.list_outbox_entries(None, 500),
+        &candidate.list_outbox_entries(None, 500),
+    )?;
+    if let Some(&first_outbox) = tracker.seen_outbox_ids.first() {
+        compare_results(
+            "state.get_outbox_entry.oldest",
+            step,
+            &reference.get_outbox_entry(first_outbox),
+            &candidate.get_outbox_entry(first_outbox),
+        )?;
+    }
+    if let Some(&latest_outbox) = tracker.seen_outbox_ids.last() {
+        compare_results(
+            "state.get_outbox_entry.latest",
+            step,
+            &reference.get_outbox_entry(latest_outbox),
+            &candidate.get_outbox_entry(latest_outbox),
+        )?;
+    }
+    for &node_raw in NODE_IDS {
+        let pull_req = PullRelayEnvelopesInput {
+            target_node: parse_node_id(node_raw),
+            after_id: None,
+            limit: 100,
+        };
+        compare_results(
+            "state.pull_relay_envelopes",
+            step,
+            &reference.pull_relay_envelopes(&pull_req),
+            &candidate.pull_relay_envelopes(&pull_req),
+        )?;
+    }
+
+    Ok(())
+}
+
+fn assert_claimed_outbox_invariants(
+    step: usize,
+    input: &ClaimOutboxEntriesInput,
+    claimed: &[FederationOutboxEntry],
+) -> Result<(), TestCaseError> {
+    if claimed.len() > input.limit {
+        return Err(TestCaseError::fail(format!(
+            "step {step} (claim_due_outbox_entries): returned {} rows exceeding limit {}",
+            claimed.len(),
+            input.limit
+        )));
+    }
+    let expected_lease = input.now.saturating_add_ms(input.claim_lease_ms);
+    for entry in claimed {
+        if !entry.state.is_pending() {
+            return Err(TestCaseError::fail(format!(
+                "step {step} (claim_due_outbox_entries): claimed non-pending outbox {} ({:?})",
+                entry.id, entry.state
+            )));
+        }
+        if let Some(ref hop) = input.next_hop_node
+            && entry.next_hop_node != *hop
+        {
+            return Err(TestCaseError::fail(format!(
+                "step {step} (claim_due_outbox_entries): claimed entry {} for hop {}, expected {hop}",
+                entry.id, entry.next_hop_node
+            )));
+        }
+        if entry.next_attempt_at != expected_lease || entry.updated_at != input.now {
+            return Err(TestCaseError::fail(format!(
+                "step {step} (claim_due_outbox_entries): claimed entry {} had next_attempt_at={:?}, updated_at={:?}",
+                entry.id, entry.next_attempt_at, entry.updated_at
+            )));
+        }
+    }
     Ok(())
 }
