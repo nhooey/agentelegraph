@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 pub use crate::core::DisplayFormat as DisplayConfig;
 pub use crate::core::{PolicyConfig, PolicyGrant, ProgrammaticRenderPolicy};
 
+use super::secret_source::{SecretSource, SecretSourceValidationError};
+
 /// Validated runtime configuration for `agentelegraph`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -66,6 +68,22 @@ pub struct ServerConfig {
     /// Optional filesystem path to a file containing the operator admin token required for `POST /waiters/cancel` with `all: true` (mutually exclusive with `admin_token_env`; unset disables `all: true`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin_token_file: Option<PathBuf>,
+}
+
+impl ServerConfig {
+    /// Validates and projects `admin_token_env` / `admin_token_file` into an optional
+    /// [`SecretSource`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`SecretSourceValidationError`] when both sources are configured or when the
+    /// configured environment variable name or file path is invalid.
+    pub fn admin_token_source(&self) -> Result<Option<SecretSource>, SecretSourceValidationError> {
+        SecretSource::from_optional_pair(
+            self.admin_token_env.as_deref(),
+            self.admin_token_file.as_deref(),
+        )
+    }
 }
 
 /// SQLite `PRAGMA synchronous` durability mode for WAL-mode persistence.
@@ -175,6 +193,18 @@ pub struct StaticIdentityConfig {
     /// Optional working directory for the spawned wake process (supports leading `~/` expansion).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake_working_dir: Option<PathBuf>,
+}
+
+impl StaticIdentityConfig {
+    /// Validates and projects `secret_env` / `secret_file` into a required [`SecretSource`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`SecretSourceValidationError`] when neither or both sources are configured or
+    /// when the configured environment variable name or file path is invalid.
+    pub fn secret_source(&self) -> Result<SecretSource, SecretSourceValidationError> {
+        SecretSource::from_required_pair(self.secret_env.as_deref(), self.secret_file.as_deref())
+    }
 }
 
 /// Session liveness, `wait`, and permanent bot identity configuration.

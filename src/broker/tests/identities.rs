@@ -349,7 +349,7 @@ fn rejects_missing_blank_invalid_and_ambiguous_static_identity_secrets_without_l
     assert!(!rendered_err.contains("topsecret-part1"));
     assert!(!rendered_err.contains("part2"));
 
-    // 5. Neither or both secret sources.
+    // 5. Neither, both, or malformed secret sources (blank, `=`, whitespace, NUL bytes).
     for cfg in [
         StaticIdentityConfig {
             secret_env: None,
@@ -365,6 +365,39 @@ fn rejects_missing_blank_invalid_and_ambiguous_static_identity_secrets_without_l
         StaticIdentityConfig {
             secret_env: Some("A".to_owned()),
             secret_file: Some(PathBuf::from("/tmp/a")),
+            description: None,
+            allow_takeover: true,
+            roles: Vec::new(),
+            wake_command: Vec::new(),
+            wake_cooldown_seconds: 30,
+            wake_timeout_seconds: 300,
+            wake_working_dir: None,
+        },
+        StaticIdentityConfig {
+            secret_env: Some("HANK=BAD".to_owned()),
+            secret_file: None,
+            description: None,
+            allow_takeover: true,
+            roles: Vec::new(),
+            wake_command: Vec::new(),
+            wake_cooldown_seconds: 30,
+            wake_timeout_seconds: 300,
+            wake_working_dir: None,
+        },
+        StaticIdentityConfig {
+            secret_env: Some("HANK\0BAD".to_owned()),
+            secret_file: None,
+            description: None,
+            allow_takeover: true,
+            roles: Vec::new(),
+            wake_command: Vec::new(),
+            wake_cooldown_seconds: 30,
+            wake_timeout_seconds: 300,
+            wake_working_dir: None,
+        },
+        StaticIdentityConfig {
+            secret_env: None,
+            secret_file: Some(PathBuf::from("/tmp/hank\0.secret")),
             description: None,
             allow_takeover: true,
             roles: Vec::new(),

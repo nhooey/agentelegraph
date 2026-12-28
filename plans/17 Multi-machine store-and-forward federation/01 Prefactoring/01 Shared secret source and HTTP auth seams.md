@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 touches:
   - src/config/model.rs
   - src/config/validate.rs

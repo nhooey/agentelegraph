@@ -1,4 +1,6 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::future::Future;
 use std::net::IpAddr;
 use std::path::{Path as FsPath, PathBuf};
@@ -31,7 +33,9 @@ use tokio_util::sync::CancellationToken;
 use tower_http::limit::RequestBodyLimitLayer;
 
 use crate::broker::{BrokerError, BrokerService};
-use crate::config::{AppConfig, ServerConfig};
+use crate::config::{
+    AppConfig, SecretResolveError, SecretSourceValidationError, ServerConfig, resolve_secret_with,
+};
 use crate::core::{DomainError, SessionSecret, TimestampMs};
 use crate::protocol::http::{
     AckMessageParams, ApiErrorResponse, CancelTarget, CancelWaitersRequest, CancelWaitersResponse,
@@ -171,6 +175,8 @@ impl SessionStore for BrokerMcpSessionStore {
 pub enum AdminTokenError {
     #[error("server must specify at most one of `admin_token_env` or `admin_token_file`")]
     ConflictingSources,
+    #[error("invalid server admin token source: {0}")]
+    InvalidSource(#[from] SecretSourceValidationError),
     #[error("server.admin_token_env references missing environment variable {env_var:?}")]
     MissingEnvVar { env_var: String },
     #[error("server.admin_token_file failed to read {path}: {source}")]
@@ -196,40 +202,32 @@ pub fn resolve_admin_token_with<EnvFn, FileFn>(
     read_file: FileFn,
 ) -> Result<Option<SessionSecret>, AdminTokenError>
 where
-    EnvFn: Fn(&str) -> Option<String>,
-    FileFn: Fn(&FsPath) -> Result<String, std::io::Error>,
+    EnvFn: FnOnce(&str) -> Option<String>,
+    FileFn: FnOnce(&FsPath) -> Result<String, std::io::Error>,
 {
-    match (&server.admin_token_env, &server.admin_token_file) {
-        (None, None) => Ok(None),
-        (Some(_), Some(_)) => Err(AdminTokenError::ConflictingSources),
-        (Some(env_var), None) => {
-            let raw = read_env(env_var).ok_or_else(|| AdminTokenError::MissingEnvVar {
-                env_var: env_var.clone(),
-            })?;
-            SessionSecret::parse(raw.trim())
-                .map(Some)
-                .map_err(|source| AdminTokenError::InvalidToken {
-                    source_desc: format!("env var {env_var:?}"),
-                    source,
-                })
+    let source = match server.admin_token_source() {
+        Ok(Some(source)) => source,
+        Ok(None) => return Ok(None),
+        Err(SecretSourceValidationError::Conflicting) => {
+            return Err(AdminTokenError::ConflictingSources);
         }
-        (None, Some(path)) => {
-            let resolved_path = path.to_str().map_or_else(
-                || path.clone(),
-                |raw| cli_plugin_config::expand_tilde(raw, home_dir),
-            );
-            let raw = read_file(&resolved_path).map_err(|source| AdminTokenError::FileIo {
-                path: resolved_path.clone(),
+        Err(err) => return Err(AdminTokenError::InvalidSource(err)),
+    };
+    resolve_secret_with(&source, home_dir, read_env, read_file)
+        .map(Some)
+        .map_err(|err| match err {
+            SecretResolveError::MissingEnvVar { env_var } => {
+                AdminTokenError::MissingEnvVar { env_var }
+            }
+            SecretResolveError::FileIo { path, source } => AdminTokenError::FileIo { path, source },
+            SecretResolveError::InvalidSecret {
+                source_desc,
                 source,
-            })?;
-            SessionSecret::parse(raw.trim())
-                .map(Some)
-                .map_err(|source| AdminTokenError::InvalidToken {
-                    source_desc: format!("file {}", resolved_path.display()),
-                    source,
-                })
-        }
-    }
+            } => AdminTokenError::InvalidToken {
+                source_desc,
+                source,
+            },
+        })
 }
 
 /// Resolves the optional operator admin token configured on `server` from the live process
@@ -937,12 +935,131 @@ where
     serve_result
 }
 
+type BackgroundTaskSpawner =
+    Box<dyn FnOnce(CancellationToken) -> tokio::task::JoinHandle<()> + Send>;
+
+/// Named [`CancellationToken`]-scoped background daemon task supervised by
+/// [`serve_with_background_tasks`].
+pub struct BackgroundTask {
+    name: Cow<'static, str>,
+    spawn: BackgroundTaskSpawner,
+}
+
+impl BackgroundTask {
+    /// Creates a supervised background task from a closure that spawns a Tokio task
+    /// observing the provided [`CancellationToken`].
+    #[must_use]
+    pub fn new<F>(name: impl Into<Cow<'static, str>>, spawn: F) -> Self
+    where
+        F: FnOnce(CancellationToken) -> tokio::task::JoinHandle<()> + Send + 'static,
+    {
+        Self {
+            name: name.into(),
+            spawn: Box::new(spawn),
+        }
+    }
+
+    /// Creates a supervised background task from a factory returning a future that
+    /// observes the provided [`CancellationToken`].
+    #[must_use]
+    pub fn from_future<F, Fut>(name: impl Into<Cow<'static, str>>, task: F) -> Self
+    where
+        F: FnOnce(CancellationToken) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        Self::new(name, move |cancel| tokio::spawn(task(cancel)))
+    }
+
+    /// Returns the diagnostic name of this background task.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        self.name.as_ref()
+    }
+
+    fn start(self) -> RunningBackgroundTask {
+        let cancel = CancellationToken::new();
+        let handle = (self.spawn)(cancel.clone());
+        RunningBackgroundTask {
+            name: self.name,
+            _cancel_on_drop: CancelOnDrop(cancel.clone()),
+            cancel,
+            handle,
+        }
+    }
+}
+
+impl fmt::Debug for BackgroundTask {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BackgroundTask")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+struct RunningBackgroundTask {
+    name: Cow<'static, str>,
+    cancel: CancellationToken,
+    _cancel_on_drop: CancelOnDrop,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+/// Builds the supervised [`BackgroundTask`] running [`BrokerService::spawn_unread_alert_sweeper`].
+#[must_use]
+pub fn unread_alert_sweeper_task(broker: &BrokerService) -> BackgroundTask {
+    let sweeper_broker = broker.clone();
+    BackgroundTask::new("unread-alert-sweeper", move |cancel| {
+        sweeper_broker.spawn_unread_alert_sweeper(cancel)
+    })
+}
+
+/// Runs the HTTP server on `listener` alongside an ordered list of supervised
+/// [`CancellationToken`]-scoped background tasks until `shutdown` completes.
+///
+/// Tasks are spawned in list order (`[0, 1, ..., n - 1]`) before HTTP serving starts.
+/// When `shutdown` fires (or if the HTTP server returns early), every task is cancelled and
+/// awaited sequentially in reverse startup order (LIFO: `n - 1` down to `0`) so later-registered
+/// workers finish cleanly before earlier foundational tasks are torn down.
+pub async fn serve_with_background_tasks<F>(
+    listener: TcpListener,
+    broker: BrokerService,
+    config: &AppConfig,
+    sse_keep_alive: Option<Duration>,
+    tasks: Vec<BackgroundTask>,
+    shutdown: F,
+) -> Result<(), std::io::Error>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let running: Vec<RunningBackgroundTask> =
+        tasks.into_iter().map(BackgroundTask::start).collect();
+
+    let serve_result =
+        serve_with_sse_keep_alive(listener, broker, config, sse_keep_alive, shutdown).await;
+
+    for task in running.into_iter().rev() {
+        let RunningBackgroundTask {
+            name,
+            cancel,
+            _cancel_on_drop,
+            handle,
+        } = task;
+        cancel.cancel();
+        if let Err(err) = handle.await {
+            tracing::warn!(
+                task = %name,
+                error = %err,
+                "background daemon task failed during shutdown"
+            );
+        }
+    }
+
+    serve_result
+}
+
 /// Runs the HTTP server on `listener` alongside a supervised background unread-alert sweeper
 /// until `shutdown` completes.
 ///
-/// When `shutdown` fires (or if the HTTP server returns early), the sweeper's
-/// [`CancellationToken`] is cancelled immediately and its [`tokio::task::JoinHandle`] is awaited
-/// cleanly before returning.
+/// Thin wrapper around [`serve_with_background_tasks`] supervising [`unread_alert_sweeper_task`].
 pub async fn serve_with_unread_alert_sweeper<F>(
     listener: TcpListener,
     broker: BrokerService,
@@ -953,26 +1070,16 @@ pub async fn serve_with_unread_alert_sweeper<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let sweeper_cancellation = CancellationToken::new();
-    let sweeper_handle = broker.spawn_unread_alert_sweeper(sweeper_cancellation.clone());
-    let shutdown_sweeper = sweeper_cancellation.clone();
-
-    let serve_result =
-        serve_with_sse_keep_alive(listener, broker, config, sse_keep_alive, async move {
-            shutdown.await;
-            shutdown_sweeper.cancel();
-        })
-        .await;
-
-    sweeper_cancellation.cancel();
-    if let Err(err) = sweeper_handle.await {
-        tracing::warn!(
-            error = %err,
-            "unread alert sweeper task failed during shutdown"
-        );
-    }
-
-    serve_result
+    let sweeper = unread_alert_sweeper_task(&broker);
+    serve_with_background_tasks(
+        listener,
+        broker,
+        config,
+        sse_keep_alive,
+        vec![sweeper],
+        shutdown,
+    )
+    .await
 }
 
 async fn healthz_handler(
@@ -1907,5 +2014,336 @@ mod tests {
         let mut basic = HeaderMap::new();
         basic.insert(AUTHORIZATION, "Basic dXNlcjpwYXNz".parse().unwrap());
         assert_eq!(extract_admin_token_header(&basic).unwrap(), None);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn resolve_admin_token_with_delegates_to_shared_secret_source_and_redacts_errors() {
+        let base_server = ServerConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 7337,
+            mcp_path: "/mcp".to_owned(),
+            allowed_hosts: Vec::new(),
+            allowed_origins: Vec::new(),
+            admin_token_env: None,
+            admin_token_file: None,
+        };
+
+        let no_env = |_: &str| None;
+        let no_file = |_: &FsPath| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing test file",
+            ))
+        };
+
+        assert_eq!(
+            resolve_admin_token_with(&base_server, None, no_env, no_file).unwrap(),
+            None
+        );
+
+        let env_server = ServerConfig {
+            admin_token_env: Some("ADMIN_TOKEN".to_owned()),
+            ..base_server.clone()
+        };
+        let env_secret = resolve_admin_token_with(
+            &env_server,
+            None,
+            |key| (key == "ADMIN_TOKEN").then(|| "  admin-secret-1\n".to_owned()),
+            no_file,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(env_secret.as_str(), "admin-secret-1");
+        assert!(!format!("{env_secret:?}").contains("admin-secret-1"));
+
+        let file_server = ServerConfig {
+            admin_token_file: Some(PathBuf::from("~/.config/agentelegraph/admin.token")),
+            ..base_server.clone()
+        };
+        let file_secret = resolve_admin_token_with(
+            &file_server,
+            Some(FsPath::new("/home/tester")),
+            no_env,
+            |path| {
+                if path == FsPath::new("/home/tester/.config/agentelegraph/admin.token") {
+                    Ok("admin-file-secret\r\n".to_owned())
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "unexpected path",
+                    ))
+                }
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(file_secret.as_str(), "admin-file-secret");
+
+        let conflicting = ServerConfig {
+            admin_token_env: Some("ADMIN_TOKEN".to_owned()),
+            admin_token_file: Some(PathBuf::from("/etc/admin.token")),
+            ..base_server.clone()
+        };
+        assert!(matches!(
+            resolve_admin_token_with(&conflicting, None, no_env, no_file).unwrap_err(),
+            AdminTokenError::ConflictingSources
+        ));
+
+        let bad_env_name = ServerConfig {
+            admin_token_env: Some("ADMIN=TOKEN".to_owned()),
+            ..base_server.clone()
+        };
+        assert!(matches!(
+            resolve_admin_token_with(&bad_env_name, None, no_env, no_file).unwrap_err(),
+            AdminTokenError::InvalidSource(SecretSourceValidationError::InvalidEnvVarName { .. })
+        ));
+
+        let nul_file = ServerConfig {
+            admin_token_file: Some(PathBuf::from("/etc/admin\0.token")),
+            ..base_server.clone()
+        };
+        assert!(matches!(
+            resolve_admin_token_with(&nul_file, None, no_env, no_file).unwrap_err(),
+            AdminTokenError::InvalidSource(SecretSourceValidationError::NulInFilePath { .. })
+        ));
+
+        assert!(matches!(
+            resolve_admin_token_with(&env_server, None, no_env, no_file).unwrap_err(),
+            AdminTokenError::MissingEnvVar { ref env_var } if env_var == "ADMIN_TOKEN"
+        ));
+
+        assert!(matches!(
+            resolve_admin_token_with(&file_server, Some(FsPath::new("/home/tester")), no_env, no_file)
+                .unwrap_err(),
+            AdminTokenError::FileIo { ref path, .. }
+                if path == FsPath::new("/home/tester/.config/agentelegraph/admin.token")
+        ));
+
+        let invalid_token = resolve_admin_token_with(
+            &env_server,
+            None,
+            |_| Some("leaky-admin-part1\x07part2".to_owned()),
+            no_file,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            invalid_token,
+            AdminTokenError::InvalidToken {
+                source: DomainError::InvalidSessionSecret { .. },
+                ..
+            }
+        ));
+        let rendered = invalid_token.to_string();
+        assert!(!rendered.contains("leaky-admin-part1"));
+        assert!(!rendered.contains("part2"));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    async fn serve_with_background_tasks_spawns_in_order_and_cancels_in_reverse_order() {
+        use crate::broker::BrokerOptions;
+        use crate::config::load_shipped_defaults;
+        use crate::storage::InMemoryStore;
+        use tokio::sync::oneshot;
+
+        let config = load_shipped_defaults().unwrap().config;
+        let options = BrokerOptions::new(config.sessions.clone(), config.display.clone())
+            .with_messages_config(config.messages.clone())
+            .with_timing_dir(None);
+        let broker = BrokerService::with_options(Box::new(InMemoryStore::new()), options);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let tokens = Arc::new(Mutex::new(Vec::<(&'static str, CancellationToken)>::new()));
+        let mut ready_rxs = Vec::new();
+        let mut tasks = Vec::new();
+
+        for name in ["first", "second", "third"] {
+            let (ready_tx, ready_rx) = oneshot::channel::<()>();
+            ready_rxs.push(ready_rx);
+            let events_for_start = Arc::clone(&events);
+            let events_for_stop = Arc::clone(&events);
+            let tokens_for_start = Arc::clone(&tokens);
+            let tokens_for_check = Arc::clone(&tokens);
+
+            tasks.push(BackgroundTask::new(name, move |cancel| {
+                events_for_start
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(format!("spawn:{name}"));
+                tokens_for_start
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((name, cancel.clone()));
+
+                tokio::spawn(async move {
+                    let _ = ready_tx.send(());
+                    cancel.cancelled().await;
+                    // Pause briefly during cleanup to verify the supervisor awaits this task
+                    // before cancelling earlier-registered tasks.
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    let earlier_cancelled = {
+                        let guard = tokens_for_check
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard
+                            .iter()
+                            .take_while(|(entry_name, _)| *entry_name != name)
+                            .any(|(_, tok)| tok.is_cancelled())
+                    };
+                    assert!(
+                        !earlier_cancelled,
+                        "earlier task must not be cancelled before `{name}` finishes shutdown"
+                    );
+                    events_for_stop
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(format!("stop:{name}"));
+                })
+            }));
+        }
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let server_handle = tokio::spawn(async move {
+            serve_with_background_tasks(
+                listener,
+                broker,
+                &config,
+                Some(DEFAULT_SSE_KEEP_ALIVE),
+                tasks,
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+            )
+            .await
+            .unwrap();
+        });
+
+        for rx in ready_rxs {
+            tokio::time::timeout(Duration::from_secs(2), rx)
+                .await
+                .expect("background task should start promptly")
+                .unwrap();
+        }
+
+        let _ = shutdown_tx.send(());
+        tokio::time::timeout(Duration::from_secs(3), server_handle)
+            .await
+            .expect("serve_with_background_tasks should exit cleanly after joining all tasks")
+            .unwrap();
+
+        let recorded = events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            recorded,
+            vec![
+                "spawn:first",
+                "spawn:second",
+                "spawn:third",
+                "stop:third",
+                "stop:second",
+                "stop:first",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    async fn serve_with_background_tasks_continues_shutdown_after_task_panic_and_supports_empty_list()
+     {
+        use crate::broker::BrokerOptions;
+        use crate::config::load_shipped_defaults;
+        use crate::storage::InMemoryStore;
+        use tokio::sync::oneshot;
+
+        let config = load_shipped_defaults().unwrap().config;
+
+        // 1. Empty background task list shuts down cleanly.
+        let empty_broker = BrokerService::with_options(
+            Box::new(InMemoryStore::new()),
+            BrokerOptions::new(config.sessions.clone(), config.display.clone())
+                .with_messages_config(config.messages.clone())
+                .with_timing_dir(None),
+        );
+        let empty_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (empty_tx, empty_rx) = oneshot::channel::<()>();
+        let empty_cfg = config.clone();
+        let empty_handle = tokio::spawn(async move {
+            serve_with_background_tasks(
+                empty_listener,
+                empty_broker,
+                &empty_cfg,
+                None,
+                Vec::new(),
+                async move {
+                    let _ = empty_rx.await;
+                },
+            )
+            .await
+            .unwrap();
+        });
+        let _ = empty_tx.send(());
+        tokio::time::timeout(Duration::from_secs(2), empty_handle)
+            .await
+            .expect("empty task list should stop cleanly")
+            .unwrap();
+
+        // 2. A panicking later task does not prevent cancelling and awaiting earlier tasks.
+        let broker = BrokerService::with_options(
+            Box::new(InMemoryStore::new()),
+            BrokerOptions::new(config.sessions.clone(), config.display.clone())
+                .with_messages_config(config.messages.clone())
+                .with_timing_dir(None),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (healthy_ready_tx, healthy_ready_rx) = oneshot::channel::<()>();
+        let (healthy_stopped_tx, healthy_stopped_rx) = oneshot::channel::<()>();
+        let (panicking_ready_tx, panicking_ready_rx) = oneshot::channel::<()>();
+
+        let tasks = vec![
+            BackgroundTask::from_future("healthy", move |cancel| async move {
+                let _ = healthy_ready_tx.send(());
+                cancel.cancelled().await;
+                let _ = healthy_stopped_tx.send(());
+            }),
+            BackgroundTask::from_future("panicking", move |cancel| async move {
+                let _ = panicking_ready_tx.send(());
+                cancel.cancelled().await;
+                panic!("simulated worker panic on shutdown");
+            }),
+        ];
+        assert_eq!(tasks[0].name(), "healthy");
+        assert!(format!("{:?}", tasks[0]).contains("healthy"));
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let server_handle = tokio::spawn(async move {
+            serve_with_background_tasks(listener, broker, &config, None, tasks, async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+            .unwrap();
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), healthy_ready_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), panicking_ready_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let _ = shutdown_tx.send(());
+        tokio::time::timeout(Duration::from_secs(3), server_handle)
+            .await
+            .expect("server should finish shutdown cleanly despite background task panic")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), healthy_stopped_rx)
+            .await
+            .expect("earlier healthy task must still be cancelled and awaited")
+            .unwrap();
     }
 }

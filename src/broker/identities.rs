@@ -3,7 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use crate::config::{StaticIdentityConfig, validate_identity_wake_fields};
+use crate::config::{
+    SecretResolveError, StaticIdentityConfig, expand_tilde_path, resolve_secret_with,
+    validate_identity_wake_fields,
+};
 use crate::core::{
     BROKER_SYSTEM_SESSION_ID, DomainError, SessionId, SessionSecret, StaticIdentityPolicy,
     normalize_optional_text, validate_role_name,
@@ -183,62 +186,35 @@ where
     EnvFn: Fn(&str) -> Option<String>,
     FileFn: Fn(&Path) -> Result<String, std::io::Error>,
 {
-    match (&entry.secret_env, &entry.secret_file) {
-        (Some(env_var), None) => {
-            if env_var.trim().is_empty() {
-                return Err(StaticIdentityResolutionError::InvalidSecretSource {
-                    session_id: raw_id.to_owned(),
-                });
-            }
-            let raw_secret =
-                read_env(env_var).ok_or_else(|| StaticIdentityResolutionError::MissingEnvVar {
-                    session_id: raw_id.to_owned(),
-                    env_var: env_var.clone(),
-                })?;
-            SessionSecret::parse(raw_secret.trim()).map_err(|source| {
-                StaticIdentityResolutionError::InvalidSecret {
-                    session_id: raw_id.to_owned(),
-                    source_desc: format!("env var {env_var:?}"),
-                    source,
-                }
-            })
-        }
-        (None, Some(path)) => {
-            if path.as_os_str().is_empty() || path.to_str().is_some_and(|raw| raw.trim().is_empty())
-            {
-                return Err(StaticIdentityResolutionError::InvalidSecretSource {
-                    session_id: raw_id.to_owned(),
-                });
-            }
-            let resolved_path = resolve_secret_file_path(path, home_dir);
-            let raw_secret = read_file(&resolved_path).map_err(|source| {
-                StaticIdentityResolutionError::SecretFileIo {
-                    session_id: raw_id.to_owned(),
-                    path: resolved_path.clone(),
-                    source,
-                }
-            })?;
-            SessionSecret::parse(raw_secret.trim()).map_err(|source| {
-                StaticIdentityResolutionError::InvalidSecret {
-                    session_id: raw_id.to_owned(),
-                    source_desc: format!("secret file {}", resolved_path.display()),
-                    source,
-                }
-            })
-        }
-        (None, None) | (Some(_), Some(_)) => {
-            Err(StaticIdentityResolutionError::InvalidSecretSource {
+    let source =
+        entry
+            .secret_source()
+            .map_err(|_| StaticIdentityResolutionError::InvalidSecretSource {
                 session_id: raw_id.to_owned(),
-            })
+            })?;
+    resolve_secret_with(&source, home_dir, read_env, read_file).map_err(|err| match err {
+        SecretResolveError::MissingEnvVar { env_var } => {
+            StaticIdentityResolutionError::MissingEnvVar {
+                session_id: raw_id.to_owned(),
+                env_var,
+            }
         }
-    }
-}
-
-fn resolve_secret_file_path(path: &Path, home_dir: Option<&Path>) -> PathBuf {
-    path.to_str().map_or_else(
-        || path.to_path_buf(),
-        |raw| cli_plugin_config::expand_tilde(raw, home_dir),
-    )
+        SecretResolveError::FileIo { path, source } => {
+            StaticIdentityResolutionError::SecretFileIo {
+                session_id: raw_id.to_owned(),
+                path,
+                source,
+            }
+        }
+        SecretResolveError::InvalidSecret {
+            source_desc,
+            source,
+        } => StaticIdentityResolutionError::InvalidSecret {
+            session_id: raw_id.to_owned(),
+            source_desc,
+            source,
+        },
+    })
 }
 
 fn resolve_entry_wake(
@@ -265,7 +241,7 @@ fn resolve_entry_wake(
     let working_dir = entry
         .wake_working_dir
         .as_deref()
-        .map(|path| resolve_secret_file_path(path, home_dir));
+        .map(|path| expand_tilde_path(path, home_dir));
 
     Ok(Some(ResolvedWakeConfig {
         command: entry.wake_command.clone(),
