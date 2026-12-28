@@ -58,22 +58,30 @@ pub struct LaunchRequest<'a> {
     pub extra_args: &'a [String],
 }
 
-/// Attempts loopback HTTP `POST /sessions/register` for a Codex session before `exec`,
-/// caching returned credentials under `state_dir` (`0o600`) via [`agentelegraph::hooks::state_store`].
+struct LaunchPreRegisterContext<'a> {
+    state_dir: Option<&'a Path>,
+    conversation_id: Option<&'a str>,
+    metadata: &'a BTreeMap<String, String>,
+}
+
+/// Attempts loopback HTTP `POST /sessions/register` for a harness session before `exec`,
+/// caching returned credentials under `ctx.state_dir` (`0o600`) via [`agentelegraph::hooks::state_store`].
 ///
 /// Returns `true` when pre-registration succeeds; returns `false` cleanly on connectivity
 /// or broker errors so the launcher degrades to the prompt flow.
-async fn pre_register_codex_session(
+async fn pre_register_harness_session(
+    harness: Harness,
     bind_addr: SocketAddr,
     workspace: &Path,
     session_name: &str,
     mode: RegisterMode,
-    state_dir: Option<&Path>,
-    conversation_id: Option<&str>,
-    metadata: &BTreeMap<String, String>,
+    ctx: LaunchPreRegisterContext<'_>,
 ) -> bool {
+    let adapter = harness.adapter();
+    let vendor_label = adapter.canonical_vendor_label();
     let workspace_str = workspace.to_string_lossy().into_owned();
-    let cached_secret = state_dir
+    let cached_secret = ctx
+        .state_dir
         .and_then(|dir| load_credential_in_dir(dir, session_name))
         .filter(|cached| cached.session_id.as_deref() == Some(session_name))
         .and_then(|cached| {
@@ -85,12 +93,12 @@ async fn pre_register_codex_session(
     };
     let params = RegisterParams {
         session_id: Some(session_name.to_owned()),
-        vendor: Harness::Codex.adapter().canonical_vendor_label().to_owned(),
+        vendor: vendor_label.to_owned(),
         workspace: workspace_str.clone(),
         description: None,
-        conversation_id: normalize_injectable_conversation_id(conversation_id),
-        metadata: sanitize_safe_metadata(metadata),
-        supports_claude_channel: Some(false),
+        conversation_id: normalize_injectable_conversation_id(ctx.conversation_id),
+        metadata: sanitize_safe_metadata(ctx.metadata),
+        supports_claude_channel: Some(adapter.default_supports_claude_channel()),
         session_secret: cached_secret,
         mode: Some(mode),
         include_recent_messages: None,
@@ -106,17 +114,17 @@ async fn pre_register_codex_session(
     };
     let reg = envelope.data;
 
-    if let Some(dir) = state_dir {
+    if let Some(dir) = ctx.state_dir {
         let update = CredentialUpdate {
             session_id: Some(reg.session.session_id.as_str()),
             session_secret: Some(reg.session_secret.as_str()),
-            vendor: Some(Harness::Codex.adapter().canonical_vendor_label()),
+            vendor: Some(vendor_label),
             mode: Some(reg.mode.as_str()),
             workspace: Some(workspace_str.as_str()),
         };
         let _ = save_credential_in_dir(
             dir,
-            Harness::Codex,
+            harness,
             reg.session.session_id.as_str(),
             update,
             now_unix_ms(),
@@ -272,30 +280,36 @@ pub async fn run(req: LaunchRequest<'_>) -> ExitCode {
         }
         Err(code) => return code,
     };
-    let codex_pre_registered = if !req.dry_run
+    let pre_registered_before_exec = if !req.dry_run
         && effective.config.launch.hook_pre_register
-        && req.harness == Harness::Codex
+        && req.harness.adapter().supports_launch_pre_register()
         && let Some(session_name) = final_name.session_name.as_deref()
     {
-        let codex_state_dir = default_harness_state_dir(Harness::Codex);
-        let codex_identity = resolve_codex_pre_register_identity(
-            inputs.is_resuming,
-            resolve_codex_identity_from_env,
-        );
-        let mut codex_metadata = collect_mux_pane_metadata_from_env();
+        let harness_state_dir = default_harness_state_dir(req.harness);
+        let codex_identity = match req.harness {
+            Harness::Codex => resolve_codex_pre_register_identity(
+                inputs.is_resuming,
+                resolve_codex_identity_from_env,
+            ),
+            Harness::Antigravity | Harness::ClaudeCode | Harness::OpenCode => None,
+        };
+        let mut launch_metadata = collect_mux_pane_metadata_from_env();
         if let Some(identity) = codex_identity.as_ref() {
-            codex_metadata.extend(identity.to_metadata());
+            launch_metadata.extend(identity.to_metadata());
         }
-        pre_register_codex_session(
+        pre_register_harness_session(
+            req.harness,
             bind_addr,
             &workspace,
             session_name,
             effective_mode,
-            codex_state_dir.as_deref(),
-            codex_identity
-                .as_ref()
-                .and_then(|id| id.conversation_id.as_deref()),
-            &codex_metadata,
+            LaunchPreRegisterContext {
+                state_dir: harness_state_dir.as_deref(),
+                conversation_id: codex_identity
+                    .as_ref()
+                    .and_then(|id| id.conversation_id.as_deref()),
+                metadata: &launch_metadata,
+            },
         )
         .await
     } else {
@@ -316,7 +330,7 @@ pub async fn run(req: LaunchRequest<'_>) -> ExitCode {
         req.bin,
         LaunchPromptOptions {
             pre_registration_enabled: effective.config.launch.hook_pre_register,
-            codex_pre_registered,
+            pre_registered_before_exec,
         },
     );
 
@@ -628,14 +642,17 @@ mod tests {
             ("session_secret".to_owned(), "must-not-leak".to_owned()),
         ]);
         assert!(
-            pre_register_codex_session(
+            pre_register_harness_session(
+                Harness::Codex,
                 addr,
                 ws,
                 "codex-alpha",
                 RegisterMode::OnDemand,
-                Some(state_dir.path()),
-                Some("thr-codex-1"),
-                &codex_meta,
+                LaunchPreRegisterContext {
+                    state_dir: Some(state_dir.path()),
+                    conversation_id: Some("thr-codex-1"),
+                    metadata: &codex_meta,
+                },
             )
             .await
         );
@@ -692,15 +709,19 @@ mod tests {
         }
 
         // 2. Re-running pre-registration reuses cached secret for idempotent refresh.
+        let empty_meta = BTreeMap::new();
         assert!(
-            pre_register_codex_session(
+            pre_register_harness_session(
+                Harness::Codex,
                 addr,
                 ws,
                 "codex-alpha",
                 RegisterMode::SendOnly,
-                Some(state_dir.path()),
-                None,
-                &BTreeMap::new(),
+                LaunchPreRegisterContext {
+                    state_dir: Some(state_dir.path()),
+                    conversation_id: None,
+                    metadata: &empty_meta,
+                },
             )
             .await
         );
@@ -715,14 +736,17 @@ mod tests {
         let closed_addr = closed_listener.local_addr().unwrap();
         drop(closed_listener);
         assert!(
-            !pre_register_codex_session(
+            !pre_register_harness_session(
+                Harness::Codex,
                 closed_addr,
                 ws,
                 "codex-offline",
                 RegisterMode::OnDemand,
-                Some(state_dir.path()),
-                None,
-                &BTreeMap::new(),
+                LaunchPreRegisterContext {
+                    state_dir: Some(state_dir.path()),
+                    conversation_id: None,
+                    metadata: &empty_meta,
+                },
             )
             .await
         );
@@ -775,7 +799,7 @@ mod tests {
             bin.as_deref(),
             LaunchPromptOptions {
                 pre_registration_enabled,
-                codex_pre_registered: false,
+                pre_registered_before_exec: false,
             },
         );
         format_shell_command_with_env(&spec.env, &spec.program, &spec.args).unwrap()

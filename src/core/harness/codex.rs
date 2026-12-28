@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use crate::core::display::DisplayCapability;
+use crate::core::env::ENV_CODEX_THREAD_ID;
 use crate::core::model::RegisterMode;
 
 use super::{
@@ -35,6 +36,14 @@ impl HarnessAdapter for CodexAdapter {
 
     fn binary_name(&self) -> &'static str {
         "codex"
+    }
+
+    fn fresh_launch_scrub_env_vars(&self) -> &'static [&'static str] {
+        &[ENV_CODEX_THREAD_ID]
+    }
+
+    fn supports_launch_pre_register(&self) -> bool {
+        true
     }
 
     fn aliases(&self) -> &'static [&'static str] {
@@ -73,23 +82,23 @@ impl HarnessAdapter for CodexAdapter {
         &self,
         _mode: RegisterMode,
         _pre_registration_enabled: bool,
-        codex_pre_registered: bool,
+        pre_registered_before_exec: bool,
     ) -> bool {
-        !codex_pre_registered
+        !pre_registered_before_exec
     }
 
     fn build_launch_args(&self, input: HarnessLaunchArgInput<'_>) -> Vec<String> {
-        let codex_prompt = if input.inject_register_prompt {
+        let launch_prompt = if input.inject_register_prompt {
             Some(input.prompt)
         } else if matches!(input.mode, RegisterMode::Listen) {
-            Some(input.codex_pre_registered_hint.to_owned())
+            Some(input.pre_registered_hint.to_owned())
         } else {
             None
         };
         input
             .filtered_extra_args
             .into_iter()
-            .chain(codex_prompt)
+            .chain(launch_prompt)
             .collect()
     }
 

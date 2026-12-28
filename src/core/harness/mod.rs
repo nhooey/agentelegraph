@@ -94,7 +94,8 @@ pub struct HarnessLaunchArgInput<'a> {
     pub prompt: String,
     pub has_existing_prompt: bool,
     pub inject_register_prompt: bool,
-    pub codex_pre_registered_hint: &'a str,
+    /// Minimal context hint emitted in `listen` mode when launch pre-registration succeeded before `exec`.
+    pub pre_registered_hint: &'a str,
 }
 
 /// Pure inputs for building a headless invocation in `agentelegraph-live-test`.
@@ -164,6 +165,28 @@ pub trait HarnessAdapter: Sync {
     /// Executable binary name on `PATH` (`"agy"`, `"claude"`, `"codex"`, `"opencode"`).
     fn binary_name(&self) -> &'static str;
 
+    /// Subdirectory name under `$XDG_STATE_HOME/agentelegraph/` storing this harness's state and credentials.
+    fn state_subdir(&self) -> &'static str {
+        self.canonical_vendor_label()
+    }
+
+    /// Environment variable carrying this harness's ambient session ID for direct credential cache lookup.
+    fn ambient_session_id_env_var(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Inherited environment variables scrubbed on fresh (non-resume) launches so nested sessions
+    /// cannot inherit a parent session's native thread or session identity.
+    fn fresh_launch_scrub_env_vars(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Returns `true` when `agentelegraph launch` should attempt loopback HTTP pre-registration
+    /// before `exec` when `launch.hook_pre_register` is enabled.
+    fn supports_launch_pre_register(&self) -> bool {
+        false
+    }
+
     /// Case-insensitive vendor and CLI aliases recognized by [`Harness::parse`].
     fn aliases(&self) -> &'static [&'static str];
 
@@ -209,7 +232,7 @@ pub trait HarnessAdapter: Sync {
         &self,
         mode: RegisterMode,
         pre_registration_enabled: bool,
-        codex_pre_registered: bool,
+        pre_registered_before_exec: bool,
     ) -> bool;
 
     /// Assembles the harness CLI argument vector for `agentelegraph launch`.

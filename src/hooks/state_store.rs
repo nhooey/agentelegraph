@@ -24,12 +24,7 @@ use crate::util::xdg::{
 pub const STATE_RECORD_SCHEMA_VERSION: u32 = 1;
 
 /// Default harness directory scan order when resolving credentials by `session_id`.
-pub const DEFAULT_VENDOR_LOOKUP_ORDER: [Harness; 4] = [
-    Harness::Antigravity,
-    Harness::ClaudeCode,
-    Harness::Codex,
-    Harness::OpenCode,
-];
+pub const DEFAULT_VENDOR_LOOKUP_ORDER: [Harness; Harness::ALL.len()] = Harness::ALL;
 
 const LOCKS_SUBDIR: &str = ".locks";
 const MAX_LEGACY_FALLBACK_STEM_BYTES: usize = 240;
@@ -40,13 +35,8 @@ const fn default_schema_version() -> u32 {
 
 /// Returns the state subdirectory name under `$XDG_STATE_HOME/agentelegraph/` for `harness`.
 #[must_use]
-pub const fn harness_state_subdir(harness: Harness) -> &'static str {
-    match harness {
-        Harness::Antigravity => "antigravity",
-        Harness::ClaudeCode => "secrets",
-        Harness::Codex => "codex",
-        Harness::OpenCode => "opencode",
-    }
+pub fn harness_state_subdir(harness: Harness) -> &'static str {
+    harness.adapter().state_subdir()
 }
 
 /// Resolves `<state_root>/<harness_subdir>` for `harness`.
@@ -61,21 +51,18 @@ pub fn default_harness_state_dir(harness: Harness) -> Option<PathBuf> {
     app_state_dir().map(|root| harness_state_dir(&root, harness))
 }
 
-/// Builds a 4-harness lookup priority order, placing `preferred` first when provided.
+/// Builds a full-harness lookup priority order, placing `preferred` first when provided.
 #[must_use]
-pub fn vendor_lookup_order(preferred: Option<Harness>) -> [Harness; 4] {
+pub fn vendor_lookup_order(preferred: Option<Harness>) -> [Harness; Harness::ALL.len()] {
     let Some(first) = preferred else {
         return DEFAULT_VENDOR_LOOKUP_ORDER;
     };
-    let mut order = [first; 4];
-    let mut idx = 1;
-    for harness in DEFAULT_VENDOR_LOOKUP_ORDER {
-        if harness != first && idx < order.len() {
-            order[idx] = harness;
-            idx += 1;
-        }
-    }
-    order
+    let mut iter = std::iter::once(first).chain(
+        DEFAULT_VENDOR_LOOKUP_ORDER
+            .into_iter()
+            .filter(|&harness| harness != first),
+    );
+    std::array::from_fn(|_| iter.next().unwrap_or(first))
 }
 
 /// Returns the current wall-clock Unix timestamp in milliseconds via [`crate::util::now_unix_ms`].
@@ -449,7 +436,7 @@ pub fn find_credential_across_dirs_by_session_id(
         .find_map(|&(harness, dir)| find_credential_in_dir_by_session_id(dir, harness, target))
 }
 
-/// Resolves a credential matching `session_id` across `<state_root>/{antigravity,secrets,codex,opencode}/`
+/// Resolves a credential matching `session_id` across each harness state subdirectory under `state_root`
 /// in `vendor_priority` order (defaulting to [`DEFAULT_VENDOR_LOOKUP_ORDER`] when empty).
 #[must_use]
 pub fn find_credential_by_session_id(

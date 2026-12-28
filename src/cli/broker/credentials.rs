@@ -1,7 +1,9 @@
 //! Local caller credential resolution (`session_id` + `session_secret`) for zero-LLM CLI fast-paths.
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
+use agentelegraph::core::env::ENV_ANTIGRAVITY_CONVERSATION_ID;
 use agentelegraph::core::{Harness, PreviewMode, RenderTarget};
 use agentelegraph::hooks::antigravity::{
     load_conversation_state, load_surface_conversation_state, resolve_surface_key_with,
@@ -41,11 +43,30 @@ impl std::fmt::Debug for ResolvedCredentials {
 /// Injectable environment and cache directories for hermetic credential resolution tests.
 #[derive(Debug, Default)]
 pub struct CredentialResolutionContext<'a> {
-    pub antigravity_state_dir: Option<&'a Path>,
-    pub claude_secrets_dir: Option<&'a Path>,
-    pub codex_state_dir: Option<&'a Path>,
-    pub opencode_state_dir: Option<&'a Path>,
+    pub harness_state_dirs: BTreeMap<Harness, &'a Path>,
     pub cwd: Option<&'a Path>,
+}
+
+impl<'a> CredentialResolutionContext<'a> {
+    /// Returns the configured state directory for `harness`, if present.
+    #[must_use]
+    pub fn state_dir(&self, harness: Harness) -> Option<&'a Path> {
+        self.harness_state_dirs.get(&harness).copied()
+    }
+
+    /// Returns a copy of this context with `harness` mapped to `dir`.
+    #[must_use]
+    pub fn with_harness_dir(mut self, harness: Harness, dir: &'a Path) -> Self {
+        self.harness_state_dirs.insert(harness, dir);
+        self
+    }
+
+    /// Returns a copy of this context with `cwd` set.
+    #[must_use]
+    pub fn with_cwd(mut self, cwd: &'a Path) -> Self {
+        self.cwd = Some(cwd);
+        self
+    }
 }
 
 /// Detects the appropriate [`RenderTarget`] for interactive CLI stdout.
@@ -54,23 +75,23 @@ pub fn detect_cli_render_target() -> RenderTarget {
 }
 
 /// Resolves caller `session_id` and `session_secret` from explicit CLI flags, environment
-/// variables, and unified local credential caches (`antigravity/`, `secrets/`, `codex/`,
-/// `opencode/`).
+/// variables, and unified local credential caches across all supported harnesses.
 pub fn resolve_credentials_from_env(
     explicit_session_id: Option<&str>,
     explicit_secret: Option<&str>,
 ) -> ResolvedCredentials {
-    let agy_dir = default_harness_state_dir(Harness::Antigravity);
-    let claude_dir = default_harness_state_dir(Harness::ClaudeCode);
-    let codex_dir = default_harness_state_dir(Harness::Codex);
-    let opencode_dir = default_harness_state_dir(Harness::OpenCode);
+    let owned_dirs: BTreeMap<Harness, PathBuf> = Harness::ALL
+        .into_iter()
+        .filter_map(|harness| default_harness_state_dir(harness).map(|dir| (harness, dir)))
+        .collect();
     let cwd = std::env::current_dir().ok();
-    let ctx = CredentialResolutionContext {
-        antigravity_state_dir: agy_dir.as_deref(),
-        claude_secrets_dir: claude_dir.as_deref(),
-        codex_state_dir: codex_dir.as_deref(),
-        opencode_state_dir: opencode_dir.as_deref(),
-        cwd: cwd.as_deref(),
+    let ctx = owned_dirs.iter().fold(
+        CredentialResolutionContext::default(),
+        |ctx, (&harness, dir)| ctx.with_harness_dir(harness, dir.as_path()),
+    );
+    let ctx = match cwd.as_deref() {
+        Some(cwd) => ctx.with_cwd(cwd),
+        None => ctx,
     };
     resolve_credentials_with(explicit_session_id, explicit_secret, &ctx, |key| {
         std::env::var(key).ok()
@@ -122,8 +143,8 @@ where
 
     // 1. Antigravity conversation state via ANTIGRAVITY_CONVERSATION_ID.
     if (session_id.is_none() || session_secret.is_none())
-        && let Some(agy_dir) = ctx.antigravity_state_dir
-        && let Some(conv_id) = lookup_trimmed("ANTIGRAVITY_CONVERSATION_ID")
+        && let Some(agy_dir) = ctx.state_dir(Harness::Antigravity)
+        && let Some(conv_id) = lookup_trimmed(ENV_ANTIGRAVITY_CONVERSATION_ID)
         && let Some(state) = load_conversation_state(agy_dir, &conv_id)
     {
         let cached_sid = state
@@ -145,7 +166,7 @@ where
 
     // 2. Antigravity surface state via TMUX_PANE + cwd.
     if (session_id.is_none() || session_secret.is_none())
-        && let (Some(agy_dir), Some(cwd)) = (ctx.antigravity_state_dir, ctx.cwd)
+        && let (Some(agy_dir), Some(cwd)) = (ctx.state_dir(Harness::Antigravity), ctx.cwd)
         && let Some(surface_key) = resolve_surface_key_with(&env_lookup)
         && let Some(surface) = load_surface_conversation_state(agy_dir, &surface_key, cwd)
     {
@@ -181,18 +202,23 @@ where
         );
     }
 
-    // 3. Claude Code secrets cache via CLAUDE_SESSION_ID.
-    if (session_id.is_none() || session_secret.is_none())
-        && let Some(claude_dir) = ctx.claude_secrets_dir
-        && let Some(claude_sid) = lookup_trimmed("CLAUDE_SESSION_ID")
-        && let Some(cached) = load_credential_in_dir(claude_dir, &claude_sid)
-    {
-        apply_ambient_credential(
-            &mut session_id,
-            &mut session_secret,
-            cached.session_id.as_deref(),
-            cached.session_secret.as_deref(),
-        );
+    // 3. Harness ambient session-ID credential caches (e.g. CLAUDE_SESSION_ID -> secrets/).
+    for harness in Harness::ALL {
+        if session_id.is_some() && session_secret.is_some() {
+            break;
+        }
+        if let Some(env_var) = harness.adapter().ambient_session_id_env_var()
+            && let Some(state_dir) = ctx.state_dir(harness)
+            && let Some(ambient_sid) = lookup_trimmed(env_var)
+            && let Some(cached) = load_credential_in_dir(state_dir, &ambient_sid)
+        {
+            apply_ambient_credential(
+                &mut session_id,
+                &mut session_secret,
+                cached.session_id.as_deref(),
+                cached.session_secret.as_deref(),
+            );
+        }
     }
 
     // 4. Fallback session_id from AGENTELEGRAPH_LAUNCH_NAME.
@@ -201,20 +227,14 @@ where
     }
 
     // 5. If session_id is known but session_secret is still missing, look up by exact
-    //    session_id across Antigravity, Claude, Codex, and OpenCode credential stores.
+    //    session_id across configured harness credential stores in canonical order.
     if let Some(ref sid) = session_id
         && session_secret.is_none()
     {
-        let dirs: Vec<(Harness, &Path)> = [
-            ctx.antigravity_state_dir
-                .map(|dir| (Harness::Antigravity, dir)),
-            ctx.claude_secrets_dir.map(|dir| (Harness::ClaudeCode, dir)),
-            ctx.codex_state_dir.map(|dir| (Harness::Codex, dir)),
-            ctx.opencode_state_dir.map(|dir| (Harness::OpenCode, dir)),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
+        let dirs: Vec<(Harness, &Path)> = Harness::ALL
+            .into_iter()
+            .filter_map(|harness| ctx.state_dir(harness).map(|dir| (harness, dir)))
+            .collect();
         if let Some(record) = find_credential_across_dirs_by_session_id(&dirs, sid) {
             session_secret =
                 non_empty_trimmed(record.session_secret.as_deref()).map(ToOwned::to_owned);
@@ -281,11 +301,9 @@ mod tests {
         )
         .unwrap();
 
-        let ctx = CredentialResolutionContext {
-            antigravity_state_dir: Some(&agy_dir),
-            cwd: Some(&cwd),
-            ..CredentialResolutionContext::default()
-        };
+        let ctx = CredentialResolutionContext::default()
+            .with_harness_dir(Harness::Antigravity, &agy_dir)
+            .with_cwd(&cwd);
 
         // Via ANTIGRAVITY_CONVERSATION_ID
         let conv_vars = BTreeMap::from([("ANTIGRAVITY_CONVERSATION_ID", "conv-42")]);
@@ -339,11 +357,9 @@ mod tests {
         )
         .unwrap();
 
-        let ctx = CredentialResolutionContext {
-            claude_secrets_dir: Some(&claude_dir),
-            codex_state_dir: Some(&codex_dir),
-            ..CredentialResolutionContext::default()
-        };
+        let ctx = CredentialResolutionContext::default()
+            .with_harness_dir(Harness::ClaudeCode, &claude_dir)
+            .with_harness_dir(Harness::Codex, &codex_dir);
 
         // Via CLAUDE_SESSION_ID
         let claude_vars = BTreeMap::from([("CLAUDE_SESSION_ID", "claude-abc")]);
@@ -403,12 +419,10 @@ mod tests {
         )
         .unwrap();
 
-        let ctx = CredentialResolutionContext {
-            antigravity_state_dir: Some(&agy_dir),
-            claude_secrets_dir: Some(&claude_dir),
-            cwd: Some(&cwd),
-            ..CredentialResolutionContext::default()
-        };
+        let ctx = CredentialResolutionContext::default()
+            .with_harness_dir(Harness::Antigravity, &agy_dir)
+            .with_harness_dir(Harness::ClaudeCode, &claude_dir)
+            .with_cwd(&cwd);
 
         // Ambient Antigravity conversation, surface, and Claude session all belong to other IDs.
         let ambient_vars = BTreeMap::from([

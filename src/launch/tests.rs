@@ -153,7 +153,7 @@ fn builds_non_listen_prompts_for_all_harnesses() {
                         None,
                         LaunchPromptOptions {
                             pre_registration_enabled: false,
-                            codex_pre_registered: false,
+                            pre_registered_before_exec: false,
                         },
                     );
                     assert_eq!(
@@ -708,7 +708,7 @@ fn launch_prompt_options_control_codex_and_fallback_prompt_injection() {
             None,
             LaunchPromptOptions {
                 pre_registration_enabled: true,
-                codex_pre_registered: true,
+                pre_registered_before_exec: true,
             },
         );
         assert!(
@@ -726,7 +726,7 @@ fn launch_prompt_options_control_codex_and_fallback_prompt_injection() {
         None,
         LaunchPromptOptions {
             pre_registration_enabled: true,
-            codex_pre_registered: true,
+            pre_registered_before_exec: true,
         },
     );
     assert_eq!(listen_spec.args.len(), 1);
@@ -737,7 +737,7 @@ fn launch_prompt_options_control_codex_and_fallback_prompt_injection() {
     // With pre_registration_enabled = false, OpenCode and Claude on-demand still inject prompts.
     let disabled = LaunchPromptOptions {
         pre_registration_enabled: false,
-        codex_pre_registered: false,
+        pre_registered_before_exec: false,
     };
     let opencode_inputs = resolve_launch_inputs(Harness::OpenCode, Some("oc-peer"), None, ws, &[]);
     let oc_name = opencode_inputs.initial_name.clone();
