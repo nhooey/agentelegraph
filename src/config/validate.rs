@@ -3,7 +3,8 @@
 use std::net::IpAddr;
 
 use crate::core::{
-    MAX_ACK_TIMEOUT_SECONDS, SessionId, validate_policy_selector, validate_role_name,
+    BROKER_SYSTEM_SESSION_ID, MAX_ACK_TIMEOUT_SECONDS, SessionId, validate_policy_selector,
+    validate_role_name,
 };
 
 use super::model::{
@@ -526,6 +527,15 @@ fn validate_static_identities(
                 &prefix,
                 raw_id.clone(),
                 "session_id key must not have leading or trailing whitespace",
+            ));
+        }
+        if parsed.as_str() == BROKER_SYSTEM_SESSION_ID {
+            return Err(invalid_value(
+                &prefix,
+                raw_id.clone(),
+                format!(
+                    "session ID \"{BROKER_SYSTEM_SESSION_ID}\" is reserved for broker system notifications"
+                ),
             ));
         }
 

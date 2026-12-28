@@ -494,8 +494,21 @@ async fn security_hardening_blocks_spoofing_redacts_query_metadata_and_validates
     let server = TestServer::start(&db_path).await;
     let raw_http = super::support::localhost_http_client();
 
-    // 1. Registering the reserved BROKER_SYSTEM_SESSION_ID ("agentelegraph") is rejected with 400.
+    // 1. Registering the reserved BROKER_SYSTEM_SESSION_ID ("_broker") is rejected with 400,
+    // while normal sessions named "agentelegraph" register cleanly.
     let reserved_reg = raw_http
+        .post(format!("{}/sessions/register", server.base_url))
+        .json(&json!({
+            "session_id": "_broker",
+            "vendor": "codex",
+            "workspace": "/repo"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reserved_reg.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let repo_name_reg = raw_http
         .post(format!("{}/sessions/register", server.base_url))
         .json(&json!({
             "session_id": "agentelegraph",
@@ -505,7 +518,7 @@ async fn security_hardening_blocks_spoofing_redacts_query_metadata_and_validates
         .send()
         .await
         .unwrap();
-    assert_eq!(reserved_reg.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(repo_name_reg.status(), reqwest::StatusCode::OK);
 
     // 2. Session metadata containing control characters in values is rejected with 400.
     let bad_meta_reg = raw_http

@@ -898,7 +898,7 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
       messages: [
         {
           id: 101,
-          from_session: "agentelegraph",
+          from_session: "_broker",
           thread_id: "release",
           body: "Unread after 5m: peer-b #12",
           metadata: {
@@ -951,7 +951,7 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
       messages: [
         {
           id: 102,
-          from_session: "agentelegraph",
+          from_session: "_broker",
           thread_id: "review",
           body: "Ack lease expired",
           metadata: {
@@ -1213,18 +1213,32 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
   });
 
   it("avoids colliding with reserved BROKER_SYSTEM_SESSION_ID when deriving default register name from directory", async () => {
-    const mock = makeMockClient("");
-    const plugin = await AgentelegraphPlugin({
-      client: mock.client,
+    const reservedMock = makeMockClient("");
+    const reservedPlugin = await AgentelegraphPlugin({
+      client: reservedMock.client,
+      directory: "/work/_broker",
+    });
+
+    const reservedOut = { args: {} as Record<string, unknown> };
+    await reservedPlugin["tool.execute.before"](
+      { tool: "agentelegraph_register", sessionID: "oc-sys-collision", callID: "c-sys" },
+      reservedOut,
+    );
+    assert.equal(reservedOut.args.session_id, "_broker-dev");
+    assert.deepEqual(reservedMock.updatedTitles, ["_broker-dev"]);
+
+    const repoMock = makeMockClient("");
+    const repoPlugin = await AgentelegraphPlugin({
+      client: repoMock.client,
       directory: "/work/agentelegraph",
     });
 
-    const regOut = { args: {} as Record<string, unknown> };
-    await plugin["tool.execute.before"](
-      { tool: "agentelegraph_register", sessionID: "oc-sys-collision", callID: "c-sys" },
-      regOut,
+    const repoOut = { args: {} as Record<string, unknown> };
+    await repoPlugin["tool.execute.before"](
+      { tool: "agentelegraph_register", sessionID: "oc-repo-name", callID: "c-repo" },
+      repoOut,
     );
-    assert.equal(regOut.args.session_id, "agentelegraph-dev");
-    assert.deepEqual(mock.updatedTitles, ["agentelegraph-dev"]);
+    assert.equal(repoOut.args.session_id, "agentelegraph");
+    assert.deepEqual(repoMock.updatedTitles, ["agentelegraph"]);
   });
 });

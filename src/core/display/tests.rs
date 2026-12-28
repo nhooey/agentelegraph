@@ -653,7 +653,7 @@ fn build_tool_result_view_handles_envelopes_warnings_replies_and_errors() {
         "messages": [
             {
                 "id": 99,
-                "from_session": "agentelegraph",
+                "from_session": BROKER_SYSTEM_SESSION_ID,
                 "thread_id": "Release",
                 "body": "Unread after 5m: message #42 to \"reviewer\" is still pending (recipient status: stale).",
                 "metadata": {
@@ -1567,7 +1567,7 @@ fn ack_timeout_alert_ir_covers_structured_multiline_and_fallback_metadata() {
     };
     let mut msg = sample_message(
         99,
-        "agentelegraph",
+        BROKER_SYSTEM_SESSION_ID,
         Some("Deploy"),
         "Ack lease expired after 2m: message #42 to \"agnes\" is still started (recipient status: stale).",
     );
@@ -1622,7 +1622,7 @@ fn ack_timeout_alert_ir_covers_structured_multiline_and_fallback_metadata() {
     let wait_envelope = serde_json::json!({
         "messages": [{
             "id": 99,
-            "from_session": "agentelegraph",
+            "from_session": BROKER_SYSTEM_SESSION_ID,
             "to_session": "hank",
             "thread_id": "Deploy",
             "body": "Ack lease expired after 2m: message #42 to \"agnes\" is still started (recipient status: stale).",

@@ -189,7 +189,7 @@ const MAX_SESSION_METADATA_VALUE_BYTES = 512;
 const MAX_SESSION_METADATA_ENTRIES = 32;
 const OUTBOUND_AWARENESS_MAX_ITEMS = 3;
 
-const BROKER_SYSTEM_SESSION_ID = "agentelegraph";
+const BROKER_SYSTEM_SESSION_ID = "_broker";
 const ALERT_META_KIND_KEY = "agentelegraph.kind";
 const ALERT_KIND_UNREAD_TIMEOUT = "unread_timeout_alert";
 const ALERT_KIND_ACK_TIMEOUT = "ack_timeout_alert";

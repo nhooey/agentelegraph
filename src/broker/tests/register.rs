@@ -12,6 +12,48 @@ use crate::storage::{BrokerStore, InMemoryStore, StorageError};
 use super::{shipped_display_format, test_broker};
 
 #[tokio::test]
+async fn register_reserves_broker_system_session_id_and_allows_agentelegraph_session_id() {
+    let parsed_system = SessionId::parse(crate::core::BROKER_SYSTEM_SESSION_ID).unwrap();
+    assert_eq!(parsed_system.as_str(), "_broker");
+
+    let broker = test_broker();
+    let err = broker
+        .register(
+            RegisterParams {
+                session_id: Some("_broker".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo".to_owned(),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        BrokerError::Domain(DomainError::InvalidSessionId { ref reason })
+            if reason.contains("\"_broker\"")
+    ));
+
+    let ok = broker
+        .register(
+            RegisterParams {
+                session_id: Some("agentelegraph".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo".to_owned(),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .data;
+    assert_eq!(ok.session.session_id.as_str(), "agentelegraph");
+}
+
+#[tokio::test]
 async fn register_reports_pending_unread_count_on_reconnect() {
     let broker = test_broker();
     let receiver = broker
