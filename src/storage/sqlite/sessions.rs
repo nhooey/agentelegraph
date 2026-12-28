@@ -1,10 +1,9 @@
 //! Session registration, lookup, secret verification, listing, and expiry pruning SQL.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
-use sea_query::{Expr, ExprTrait, Iden, Query as SeaQuery, SqliteQueryBuilder};
+use sea_query::{Expr, ExprTrait, Query as SeaQuery, SqliteQueryBuilder};
 use sea_query_rusqlite::RusqliteBinder;
 
 use crate::core::{
@@ -16,37 +15,11 @@ use crate::core::{
 use crate::storage::{StorageError, StoredRegistration};
 
 use super::SqliteStore;
-use super::query::schema::Sessions;
+use super::query::schema::{Messages, Sessions};
 
 /// Maximum number of session IDs bound per `IN (...)` delete statement during `prune_expired`,
 /// staying safely below SQLite's bind-parameter limit on every SQLite build.
 const PRUNE_IN_CHUNK_SIZE: usize = 500;
-
-/// Minimal `sea-query` table/column identifier for explicit `messages` cleanup in `prune_expired`.
-#[derive(Debug, Clone, Copy)]
-enum MessagesTarget {
-    Table,
-    ToSession,
-}
-
-impl MessagesTarget {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Table => "messages",
-            Self::ToSession => "to_session",
-        }
-    }
-}
-
-impl Iden for MessagesTarget {
-    fn quoted(&self) -> Cow<'static, str> {
-        Cow::Borrowed(self.as_str())
-    }
-
-    fn unquoted(&self) -> &str {
-        self.as_str()
-    }
-}
 
 struct RawSessionRow {
     session_id: String,
@@ -472,8 +445,8 @@ impl SqliteStore {
             let chunk_refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
 
             let (delete_messages_sql, delete_messages_values) = SeaQuery::delete()
-                .from_table(MessagesTarget::Table)
-                .and_where(Expr::col(MessagesTarget::ToSession).is_in(chunk_refs.iter().copied()))
+                .from_table(Messages::Table)
+                .and_where(Expr::col(Messages::ToSession).is_in(chunk_refs.iter().copied()))
                 .build_rusqlite(SqliteQueryBuilder);
             tx.execute(&delete_messages_sql, &*delete_messages_values.as_params())?;
 

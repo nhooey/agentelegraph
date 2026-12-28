@@ -6,6 +6,7 @@
 //! to keep migration behavior minimal and preserve compatibility with existing user
 //! databases.
 
+mod federation;
 mod mcp_sessions;
 mod messages;
 mod migrations;
@@ -25,14 +26,18 @@ use rusqlite::Connection;
 
 use crate::config::SqliteSynchronous;
 use crate::core::{
-    AckMessageInput, AlertSweepKind, AlertSweepOutcome, MessageHistoryQuery, MessageId,
-    MessageRecord, PeerSummary, Query, QueryResponse, RedeliveryPolicy, RegisterInput,
-    ResolvedOutboundSummary, SendMessageInput, SessionId, SessionRecord, SessionSecret,
-    TimestampMs,
+    AckMessageInput, AckRelayEnvelopesInput, AlertSweepKind, AlertSweepOutcome,
+    ClaimOutboxEntriesInput, EnqueueFederatedSendInput, EnqueueRelayEnvelopeInput,
+    FederationOutboxEntry, FederationOutboxState, IngestFederatedMessageInput,
+    MarkOutboxDeliveredInput, MarkOutboxFailedInput, MarkOutboxRetryInput, MessageHistoryQuery,
+    MessageId, MessageRecord, OutboxId, PeerSummary, PullRelayEnvelopesInput, Query, QueryResponse,
+    RedeliveryPolicy, RegisterInput, ResolvedOutboundSummary, SendMessageInput, SessionId,
+    SessionRecord, SessionSecret, TimestampMs,
 };
 use crate::storage::{
-    AlertSweepContext, BrokerStore, CallerAwarenessRequest, RawCallerAwareness, StorageError,
-    StorageQueryContext, StoredMcpSession, StoredMessage, StoredRegistration,
+    AlertSweepContext, BrokerStore, CallerAwarenessRequest, OutboxDeliveryOutcome,
+    RawCallerAwareness, StorageError, StorageQueryContext, StoredFederatedSend, StoredMcpSession,
+    StoredMessage, StoredOutboxEntry, StoredRegistration,
 };
 
 /// WAL-mode SQLite implementation of `BrokerStore`.
@@ -217,6 +222,84 @@ impl BrokerStore for SqliteStore {
         inputs: Vec<SendMessageInput>,
     ) -> Result<Vec<StoredMessage>, StorageError> {
         self.send_messages_batch_sql(inputs)
+    }
+
+    fn enqueue_federated_send(
+        &mut self,
+        input: EnqueueFederatedSendInput,
+    ) -> Result<StoredFederatedSend, StorageError> {
+        self.enqueue_federated_send_sql(input)
+    }
+
+    fn ingest_federated_message(
+        &mut self,
+        input: IngestFederatedMessageInput,
+    ) -> Result<StoredMessage, StorageError> {
+        self.ingest_federated_message_sql(input)
+    }
+
+    fn enqueue_relay_envelope(
+        &mut self,
+        input: EnqueueRelayEnvelopeInput,
+    ) -> Result<StoredOutboxEntry, StorageError> {
+        self.enqueue_relay_envelope_sql(input)
+    }
+
+    fn claim_due_outbox_entries(
+        &mut self,
+        input: &ClaimOutboxEntriesInput,
+    ) -> Result<Vec<FederationOutboxEntry>, StorageError> {
+        self.claim_due_outbox_entries_sql(input)
+    }
+
+    fn mark_outbox_delivered(
+        &mut self,
+        input: MarkOutboxDeliveredInput,
+    ) -> Result<OutboxDeliveryOutcome, StorageError> {
+        self.mark_outbox_delivered_sql(input)
+    }
+
+    fn mark_outbox_retry(
+        &mut self,
+        input: MarkOutboxRetryInput,
+    ) -> Result<FederationOutboxEntry, StorageError> {
+        self.mark_outbox_retry_sql(input)
+    }
+
+    fn mark_outbox_failed(
+        &mut self,
+        input: MarkOutboxFailedInput,
+    ) -> Result<FederationOutboxEntry, StorageError> {
+        self.mark_outbox_failed_sql(input)
+    }
+
+    fn pull_relay_envelopes(
+        &self,
+        input: &PullRelayEnvelopesInput,
+    ) -> Result<Vec<FederationOutboxEntry>, StorageError> {
+        self.pull_relay_envelopes_sql(input)
+    }
+
+    fn ack_relay_envelopes(
+        &mut self,
+        input: AckRelayEnvelopesInput,
+    ) -> Result<usize, StorageError> {
+        self.ack_relay_envelopes_sql(input)
+    }
+
+    fn get_outbox_entry(
+        &self,
+        outbox_id: OutboxId,
+    ) -> Result<Option<FederationOutboxEntry>, StorageError> {
+        self.get_outbox_entry_sql(outbox_id)
+    }
+
+    fn list_outbox_entries(
+        &self,
+        state: Option<FederationOutboxState>,
+        limit: usize,
+    ) -> Result<Vec<FederationOutboxEntry>, StorageError> {
+        self.list_outbox_entries_sql(state, limit)
     }
 
     fn drain_unread(

@@ -867,7 +867,7 @@ fn sqlite_migration_v13_before_v12_applies_0012_backfills_and_persists_alerts_ac
             );",
         )
         .unwrap();
-        for &(version, sql) in MIGRATIONS.iter().filter(|&&(v, _)| v != 12) {
+        for &(version, sql) in MIGRATIONS.iter().filter(|&&(v, _)| v <= 13 && v != 12) {
             conn.execute_batch(sql).unwrap();
             conn.execute(
                 "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
@@ -2270,5 +2270,523 @@ fn sqlite_migration_0015_to_0016_adds_unread_surfaced_columns_and_partial_index(
             .claim_resolved_outbound_unreads(&sid("sender-15"), ts(7_000))
             .unwrap()
             .is_empty()
+    );
+}
+
+#[test]
+fn sqlite_migration_0001_to_0017_preserves_rows_0016_columns_indexes_sequence_and_atomicity() {
+    use crate::core::{
+        AckState, DeliveryState, DomainError, EnqueueFederatedSendInput, EnvelopeId, MessageId,
+        NodeId,
+    };
+    use crate::storage::StorageError;
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("upgrade_1_to_17.sqlite3");
+
+    // 1. Apply migrations 0001 through 0016 and populate every prior column plus deleted tail rows.
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at_ms INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+        for &(version, sql) in MIGRATIONS.iter().filter(|&&(v, _)| v <= 16) {
+            conn.execute_batch(sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, 100)",
+                params![version],
+            )
+            .unwrap();
+        }
+        for (id, sec) in [("hank", "sec-h"), ("agnes", "sec-a")] {
+            conn.execute(
+                "INSERT INTO sessions (
+                    session_id, vendor, workspace, description, supports_claude_channel, mode,
+                    registered_at_ms, last_seen_at_ms, exited_at_ms, session_secret,
+                    conversation_id, metadata_json, session_epoch
+                 ) VALUES (?1, 'codex', '/repo/fed', 'peer', 1, 'listen', 1000, 2000, NULL, ?2, 'conv-1', '{\"k\":\"v\"}', 2)",
+                params![id, sec],
+            )
+            .unwrap();
+        }
+        // Populate all 0001..0016 columns (including 0016 unread_surfaced_at_ms & unread_resolved_notified_at_ms).
+        conn.execute(
+            "INSERT INTO messages (
+                from_session, to_session, thread_id, idempotency_key, body, metadata_json,
+                delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
+                ack_state, ack_updated_at_ms, ack_note,
+                require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts,
+                unread_alert_at_ms, unread_alert_sent_at_ms, ack_expiry_alert_sent_at_ms,
+                unread_surfaced_at_ms, unread_resolved_notified_at_ms
+             ) VALUES
+                (
+                    'hank', 'agnes', 't-deliv', 'idem-1', 'delivered with 0016 cols', '{\"p\":\"1\"}',
+                    'delivered', 1100, 1500, NULL,
+                    'started', 1600, 'in progress',
+                    1, 30, 31600, 2,
+                    5100, 5200, 32000,
+                    5200, 5900
+                ),
+                (
+                    'hank', 'agnes', 't-pend', 'idem-2', 'pending surfaced row', '{}',
+                    'pending', 2000, NULL, NULL,
+                    'unacked', NULL, NULL,
+                    0, NULL, NULL, 0,
+                    8000, NULL, NULL,
+                    6000, NULL
+                ),
+                (
+                    'hank', 'agnes', 't-tail-del', NULL, 'tail row 3', '{}',
+                    'pending', 2100, NULL, NULL,
+                    'unacked', NULL, NULL,
+                    0, NULL, NULL, 0,
+                    NULL, NULL, NULL,
+                    NULL, NULL
+                ),
+                (
+                    'hank', 'agnes', 't-tail-del', NULL, 'tail row 4', '{}',
+                    'pending', 2200, NULL, NULL,
+                    'unacked', NULL, NULL,
+                    0, NULL, NULL, 0,
+                    NULL, NULL, NULL,
+                    NULL, NULL
+                )",
+            [],
+        )
+        .unwrap();
+        // Delete rows 3 and 4 so MAX(id) = 2 < sqlite_sequence.seq = 4 prior to rebuild in 0017.
+        conn.execute("DELETE FROM messages WHERE id >= 3", [])
+            .unwrap();
+    }
+
+    // 2. Open with SqliteStore::open -> runs migration 0017 cleanly.
+    let (fed_msg_id, fed_outbox_id) = {
+        let mut store = SqliteStore::open(&db_path, 5_000, SqliteSynchronous::Full).unwrap();
+
+        let versions: Vec<i64> = store
+            .conn
+            .prepare("SELECT version FROM schema_migrations ORDER BY version ASC")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let expected_versions: Vec<i64> = MIGRATIONS.iter().map(|(v, _)| *v).collect();
+        assert_eq!(versions, expected_versions);
+
+        // Verify all prior rows + 0016 columns survived verbatim and new federation cols are None.
+        let m1 = store
+            .get_message(&sid("hank"), MessageId::new(1).unwrap())
+            .unwrap();
+        assert_eq!(m1.body, "delivered with 0016 cols");
+        assert_eq!(
+            m1.idempotency_key.as_ref().map(|k| k.as_str()),
+            Some("idem-1")
+        );
+        assert_eq!(m1.status, DeliveryStatus::Delivered { at: ts(1_500) });
+        assert_eq!(m1.ack_state, AckState::Started);
+        assert_eq!(m1.ack_updated_at_ms, Some(ts(1_600)));
+        assert_eq!(m1.ack_note.as_deref(), Some("in progress"));
+        assert!(m1.require_ack);
+        assert_eq!(m1.ack_timeout_seconds, Some(30));
+        assert_eq!(m1.ack_deadline_at_ms, Some(ts(31_600)));
+        assert_eq!(m1.delivery_attempts, 2);
+        assert_eq!(m1.unread_alert_at, Some(ts(5_100)));
+        assert_eq!(m1.unread_alert_sent_at, Some(ts(5_200)));
+        assert_eq!(m1.ack_expiry_alert_sent_at, Some(ts(32_000)));
+        assert_eq!(m1.unread_surfaced_at, Some(ts(5_200)));
+        assert_eq!(m1.unread_resolved_notified_at, Some(ts(5_900)));
+        assert_eq!(m1.origin_node, None);
+        assert_eq!(m1.origin_message_id, None);
+        assert_eq!(m1.envelope_id, None);
+
+        let m2 = store
+            .get_message(&sid("hank"), MessageId::new(2).unwrap())
+            .unwrap();
+        assert_eq!(m2.unread_surfaced_at, Some(ts(6_000)));
+        assert_eq!(m2.unread_resolved_notified_at, None);
+
+        // Verify EVERY prior index on `messages` AND all new `0017` indexes exist.
+        let msg_indexes: Vec<String> = store
+            .conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'messages'",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for expected in [
+            "idx_messages_target_state_id",
+            "idx_messages_sender_idempotency",
+            "idx_messages_from_id",
+            "idx_messages_to_id",
+            "idx_messages_created_at",
+            "idx_messages_state_from_created",
+            "idx_messages_state_to_created",
+            "idx_messages_due_unread_alerts",
+            "idx_messages_ack_lease_expiry",
+            "idx_messages_due_ack_expiry_alerts",
+            "idx_messages_pending_unread_resolutions",
+            "idx_messages_origin_envelope",
+        ] {
+            assert!(
+                msg_indexes.iter().any(|name| name == expected),
+                "missing expected messages index {expected}; found {msg_indexes:?}"
+            );
+        }
+
+        let outbox_indexes: Vec<String> = store
+            .conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'federation_outbox'",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for expected in [
+            "idx_federation_outbox_claim",
+            "idx_federation_outbox_pending_due",
+            "idx_federation_outbox_relay_pull",
+            "idx_federation_outbox_local_message",
+            "idx_federation_outbox_dedup",
+        ] {
+            assert!(
+                outbox_indexes.iter().any(|name| name == expected),
+                "missing expected federation_outbox index {expected}; found {outbox_indexes:?}"
+            );
+        }
+
+        // Verify the `to_session` foreign key was dropped while local send still checks sessions.
+        let fk_count: usize = store
+            .conn
+            .prepare("PRAGMA foreign_key_list(messages)")
+            .unwrap()
+            .query_map([], |row| row.get::<_, i64>(0))
+            .unwrap()
+            .count();
+        assert_eq!(
+            fk_count, 0,
+            "migration 0017 must drop the to_session foreign key on messages"
+        );
+        let unknown_local = store.send_message(SendMessageInput {
+            from_session: sid("hank"),
+            to_session: sid("missing-local-peer"),
+            thread_id: None,
+            idempotency_key: None,
+            body: "must still validate local target".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_at: None,
+            now: ts(7_000),
+        });
+        assert!(matches!(
+            unknown_local,
+            Err(StorageError::Domain(
+                DomainError::UnknownTargetSession { .. }
+            ))
+        ));
+
+        // Verify sqlite_sequence was preserved above deleted tail rows (seq was 4 -> next id >= 5).
+        let env_1 = EnvelopeId::from_timestamp_and_counter(ts(7_100), 1).unwrap();
+        let queued = store
+            .enqueue_federated_send(EnqueueFederatedSendInput {
+                from_session: sid("hank"),
+                to_session: sid("agnes@laptop-2"),
+                thread_id: Some("fed-1".to_owned()),
+                idempotency_key: None,
+                body: "outbound remote message".to_owned(),
+                metadata: BTreeMap::new(),
+                require_ack: true,
+                ack_timeout_seconds: Some(60),
+                unread_alert_at: None,
+                origin_node: NodeId::parse("laptop-1").unwrap(),
+                target_node: NodeId::parse("laptop-2").unwrap(),
+                next_hop_node: NodeId::parse("laptop-2").unwrap(),
+                envelope_id: env_1,
+                payload_json: r#"{"body":"outbound remote message"}"#.to_owned(),
+                now: ts(7_100),
+            })
+            .unwrap();
+        assert!(
+            queued.message.id.as_i64() > 4,
+            "expected preserved sqlite_sequence id > 4, got {}",
+            queued.message.id.as_i64()
+        );
+        assert_eq!(queued.message.status.state(), DeliveryState::QueuedForPeer);
+        assert_eq!(queued.message.ack_deadline_at_ms, None);
+
+        // Verify CHECK constraints on messages and federation_outbox reject invalid values.
+        assert!(
+            store
+                .conn
+                .execute(
+                    "UPDATE messages SET delivery_state = 'bogus' WHERE id = 1",
+                    []
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .conn
+                .execute("UPDATE messages SET origin_message_id = 0 WHERE id = 1", [])
+                .is_err()
+        );
+        assert!(
+            store
+                .conn
+                .execute(
+                    "UPDATE federation_outbox SET state = 'bogus' WHERE id = ?1",
+                    params![queued.outbox.id.as_i64()]
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .conn
+                .execute(
+                    "UPDATE federation_outbox SET envelope_kind = 'bogus' WHERE id = ?1",
+                    params![queued.outbox.id.as_i64()]
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .conn
+                .execute(
+                    "UPDATE federation_outbox SET attempts = -1 WHERE id = ?1",
+                    params![queued.outbox.id.as_i64()]
+                )
+                .is_err()
+        );
+
+        // Verify atomic rollback of `enqueue_federated_send` when outbox insert fails.
+        store
+            .conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_outbox_insert
+                 BEFORE INSERT ON federation_outbox
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected outbox failure');
+                 END;",
+            )
+            .unwrap();
+        let before_msg_count: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+            .unwrap();
+        let env_fail = EnvelopeId::from_timestamp_and_counter(ts(7_200), 2).unwrap();
+        let fail_res = store.enqueue_federated_send(EnqueueFederatedSendInput {
+            from_session: sid("hank"),
+            to_session: sid("agnes@laptop-2"),
+            thread_id: None,
+            idempotency_key: None,
+            body: "must roll back".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_at: None,
+            origin_node: NodeId::parse("laptop-1").unwrap(),
+            target_node: NodeId::parse("laptop-2").unwrap(),
+            next_hop_node: NodeId::parse("laptop-2").unwrap(),
+            envelope_id: env_fail,
+            payload_json: r#"{"body":"must roll back"}"#.to_owned(),
+            now: ts(7_200),
+        });
+        assert!(matches!(fail_res, Err(StorageError::Sqlite(_))));
+        let after_msg_count: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            before_msg_count, after_msg_count,
+            "failed federation_outbox insert must roll back the paired messages row"
+        );
+
+        (queued.message.id, queued.outbox.id)
+    };
+
+    // 3. Reopen database and confirm idempotent migrations + durability of queued message & outbox.
+    let mut reopened = SqliteStore::open(&db_path, 5_000, SqliteSynchronous::Full).unwrap();
+    reopened.migrate().unwrap();
+    let reloaded_msg = reopened.get_message(&sid("hank"), fed_msg_id).unwrap();
+    assert_eq!(reloaded_msg.status, DeliveryStatus::QueuedForPeer);
+    let reloaded_outbox = reopened.get_outbox_entry(fed_outbox_id).unwrap().unwrap();
+    assert_eq!(reloaded_outbox.local_message_id, Some(fed_msg_id));
+}
+
+#[test]
+fn sqlite_explain_federation_queries_use_indexes_without_table_scan_or_temp_sort() {
+    use crate::core::{
+        EnqueueFederatedSendInput, EnqueueRelayEnvelopeInput, EnvelopeId, FederationEnvelopeKind,
+        NodeId,
+    };
+
+    use super::federation::{
+        SQL_CLAIM_DUE_OUTBOX_ALL, SQL_CLAIM_DUE_OUTBOX_FOR_HOP, SQL_PULL_RELAY_ENVELOPES,
+        SQL_SELECT_OUTBOX_BY_DEDUP,
+    };
+    use super::messages::SQL_SELECT_MESSAGE_BY_ORIGIN_ENVELOPE;
+
+    let mut store = SqliteStore::open_in_memory().unwrap();
+    store
+        .register(RegisterInput {
+            session_id: sid("hank"),
+            vendor: ClientVendor::Known(Harness::Codex),
+            workspace: "/repo".to_owned(),
+            description: None,
+            conversation_id: None,
+            metadata: BTreeMap::new(),
+            supports_claude_channel: false,
+            mode: RegisterMode::Listen,
+            caller_already_bound: false,
+            provided_secret: None,
+            generated_secret: SessionSecret::parse("sec-hank").unwrap(),
+            has_active_listener: false,
+            session_ttl_seconds: 3_600,
+            static_identity: None,
+            now: ts(1_000),
+        })
+        .unwrap();
+
+    for i in 0..40_u64 {
+        let now = ts(1_000 + i64::try_from(i).unwrap() * 100);
+        let env_id = EnvelopeId::from_timestamp_and_counter(now, i + 1).unwrap();
+        let target = if i % 2 == 0 { "laptop-2" } else { "laptop-3" };
+        store
+            .enqueue_federated_send(EnqueueFederatedSendInput {
+                from_session: sid("hank"),
+                to_session: sid(&format!("agnes@{target}")),
+                thread_id: None,
+                idempotency_key: None,
+                body: format!("msg-{i}"),
+                metadata: BTreeMap::new(),
+                require_ack: false,
+                ack_timeout_seconds: None,
+                unread_alert_at: None,
+                origin_node: NodeId::parse("laptop-1").unwrap(),
+                target_node: NodeId::parse(target).unwrap(),
+                next_hop_node: NodeId::parse(target).unwrap(),
+                envelope_id: env_id,
+                payload_json: r#"{"kind":"message"}"#.to_owned(),
+                now,
+            })
+            .unwrap();
+
+        let relay_env = EnvelopeId::from_timestamp_and_counter(now, 1_000 + i).unwrap();
+        store
+            .enqueue_relay_envelope(EnqueueRelayEnvelopeInput {
+                envelope_kind: FederationEnvelopeKind::Message,
+                target_node: NodeId::parse(target).unwrap(),
+                next_hop_node: NodeId::parse(target).unwrap(),
+                origin_node: NodeId::parse("laptop-1").unwrap(),
+                origin_message_id: None,
+                envelope_id: relay_env,
+                payload_json: r#"{"kind":"message"}"#.to_owned(),
+                now,
+            })
+            .unwrap();
+    }
+    store.conn.execute_batch("ANALYZE;").unwrap();
+
+    let run_explain = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> String {
+        let explain_sql = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut stmt = store.conn.prepare(&explain_sql).unwrap();
+        stmt.query_map(params, |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join("\n")
+    };
+
+    let sample_env = EnvelopeId::from_timestamp_and_counter(ts(1_000), 1).unwrap();
+
+    let claim_hop_plan = run_explain(
+        SQL_CLAIM_DUE_OUTBOX_FOR_HOP,
+        &[&"laptop-2", &10_000_i64, &10_i64],
+    );
+    assert!(
+        claim_hop_plan.contains("idx_federation_outbox_claim"),
+        "claim_due_outbox_entries (per hop) must use idx_federation_outbox_claim; plan:\n{claim_hop_plan}"
+    );
+    assert!(
+        !claim_hop_plan.to_ascii_uppercase().contains("SCAN "),
+        "claim_due_outbox_entries (per hop) must not table-scan; plan:\n{claim_hop_plan}"
+    );
+    assert!(
+        !claim_hop_plan
+            .to_ascii_uppercase()
+            .contains("USE TEMP B-TREE FOR ORDER BY"),
+        "claim_due_outbox_entries (per hop) must not temp-sort; plan:\n{claim_hop_plan}"
+    );
+
+    let claim_all_plan = run_explain(SQL_CLAIM_DUE_OUTBOX_ALL, &[&10_000_i64, &10_i64]);
+    assert!(
+        claim_all_plan.contains("idx_federation_outbox_pending_due"),
+        "claim_due_outbox_entries (all peers) must use idx_federation_outbox_pending_due; plan:\n{claim_all_plan}"
+    );
+    assert!(
+        !claim_all_plan.to_ascii_uppercase().contains("SCAN "),
+        "claim_due_outbox_entries (all peers) must not table-scan; plan:\n{claim_all_plan}"
+    );
+    assert!(
+        !claim_all_plan
+            .to_ascii_uppercase()
+            .contains("USE TEMP B-TREE FOR ORDER BY"),
+        "claim_due_outbox_entries (all peers) must not temp-sort; plan:\n{claim_all_plan}"
+    );
+
+    let ingest_plan = run_explain(
+        SQL_SELECT_MESSAGE_BY_ORIGIN_ENVELOPE,
+        &[&"laptop-1", &sample_env.as_str()],
+    );
+    assert!(
+        ingest_plan.contains("idx_messages_origin_envelope"),
+        "ingest lookup must use idx_messages_origin_envelope; plan:\n{ingest_plan}"
+    );
+    assert!(
+        !ingest_plan.to_ascii_uppercase().contains("SCAN "),
+        "ingest lookup must not table-scan; plan:\n{ingest_plan}"
+    );
+
+    let dedup_plan = run_explain(
+        SQL_SELECT_OUTBOX_BY_DEDUP,
+        &[&"laptop-1", &sample_env.as_str(), &"message", &"laptop-2"],
+    );
+    assert!(
+        dedup_plan.contains("idx_federation_outbox_dedup"),
+        "relay dedup lookup must use idx_federation_outbox_dedup; plan:\n{dedup_plan}"
+    );
+    assert!(
+        !dedup_plan.to_ascii_uppercase().contains("SCAN "),
+        "relay dedup lookup must not table-scan; plan:\n{dedup_plan}"
+    );
+
+    let pull_plan = run_explain(
+        SQL_PULL_RELAY_ENVELOPES,
+        &[&"laptop-2", &Option::<i64>::None, &10_i64],
+    );
+    assert!(
+        pull_plan.contains("idx_federation_outbox_relay_pull"),
+        "pull_relay_envelopes must use idx_federation_outbox_relay_pull; plan:\n{pull_plan}"
+    );
+    assert!(
+        !pull_plan.to_ascii_uppercase().contains("SCAN "),
+        "pull_relay_envelopes must not table-scan; plan:\n{pull_plan}"
+    );
+    assert!(
+        !pull_plan
+            .to_ascii_uppercase()
+            .contains("USE TEMP B-TREE FOR ORDER BY"),
+        "pull_relay_envelopes must not temp-sort; plan:\n{pull_plan}"
     );
 }

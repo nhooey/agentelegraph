@@ -294,7 +294,7 @@ fn style_delivery_state(state: DeliveryState, color: bool) -> Cell {
         return cell;
     }
     match state {
-        DeliveryState::Pending => cell.fg(Color::Yellow),
+        DeliveryState::QueuedForPeer | DeliveryState::Pending => cell.fg(Color::Yellow),
         DeliveryState::Delivered => cell.fg(Color::Green),
         DeliveryState::Revoked => cell.fg(Color::DarkGrey),
     }

@@ -162,6 +162,9 @@ fn sample_message(
         ack_expiry_alert_sent_at: None,
         unread_surfaced_at: None,
         unread_resolved_notified_at: None,
+        origin_node: None,
+        origin_message_id: None,
+        envelope_id: None,
     }
 }
 

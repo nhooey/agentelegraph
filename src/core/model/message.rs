@@ -7,8 +7,11 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use super::delivery::{
     AckState, AckStatus, DeliveryState, DeliveryStatus, is_ack_lease_expired,
     next_ack_deadline_on_ack, validate_ack_parts, validate_ack_timeout_seconds,
+    validate_delivery_ack_invariants,
 };
-use super::ids::{IdempotencyKey, MessageBody, MessageId, SessionId, TimestampMs};
+use super::ids::{
+    EnvelopeId, IdempotencyKey, MessageBody, MessageId, NodeId, SessionId, TimestampMs,
+};
 use super::normalize_optional_text;
 
 /// Default maximum number of messages returned by conversation history queries.
@@ -45,6 +48,9 @@ pub struct MessageRecord {
     pub ack_expiry_alert_sent_at: Option<TimestampMs>,
     pub unread_surfaced_at: Option<TimestampMs>,
     pub unread_resolved_notified_at: Option<TimestampMs>,
+    pub origin_node: Option<NodeId>,
+    pub origin_message_id: Option<MessageId>,
+    pub envelope_id: Option<EnvelopeId>,
 }
 
 impl MessageRecord {
@@ -85,6 +91,18 @@ impl MessageRecord {
     pub fn with_ack_expired(mut self, now: TimestampMs) -> Self {
         self.ack_expired = self.is_ack_expired(now);
         self
+    }
+
+    /// Transitions a `QueuedForPeer` outbound federated record to `Pending` once destination
+    /// ingest is confirmed, leaving `ack_deadline_at_ms` unset.
+    pub fn confirm_peer_ingest(self) -> Result<Self, DeliveryState> {
+        let status = self.status.confirm_peer_ingest()?;
+        Ok(Self {
+            status,
+            ack_deadline_at_ms: None,
+            ack_expired: false,
+            ..self
+        })
     }
 
     /// Transitions this pending record to `Delivered { at }`, incrementing `delivery_attempts`
@@ -165,6 +183,12 @@ struct MessageRecordWireRef<'a> {
     unread_surfaced_at: Option<TimestampMs>,
     #[serde(skip_serializing_if = "Option::is_none")]
     unread_resolved_notified_at: Option<TimestampMs>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin_node: &'a Option<NodeId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin_message_id: Option<MessageId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    envelope_id: &'a Option<EnvelopeId>,
 }
 
 #[derive(Deserialize)]
@@ -208,6 +232,12 @@ struct MessageRecordWire {
     unread_surfaced_at: Option<TimestampMs>,
     #[serde(default)]
     unread_resolved_notified_at: Option<TimestampMs>,
+    #[serde(default)]
+    origin_node: Option<NodeId>,
+    #[serde(default)]
+    origin_message_id: Option<MessageId>,
+    #[serde(default)]
+    envelope_id: Option<EnvelopeId>,
 }
 
 impl Serialize for MessageRecord {
@@ -238,6 +268,9 @@ impl Serialize for MessageRecord {
             ack_expiry_alert_sent_at: self.ack_expiry_alert_sent_at,
             unread_surfaced_at: self.unread_surfaced_at,
             unread_resolved_notified_at: self.unread_resolved_notified_at,
+            origin_node: &self.origin_node,
+            origin_message_id: self.origin_message_id,
+            envelope_id: &self.envelope_id,
         }
         .serialize(serializer)
     }
@@ -254,6 +287,8 @@ impl<'de> Deserialize<'de> for MessageRecord {
             wire.ack_note.as_deref(),
         )
         .map_err(serde::de::Error::custom)?;
+        validate_delivery_ack_invariants(status, wire.ack_state, wire.ack_deadline_at_ms)
+            .map_err(serde::de::Error::custom)?;
         let ack_timeout_seconds = validate_ack_timeout_seconds(wire.ack_timeout_seconds)
             .map_err(serde::de::Error::custom)?;
         Ok(Self {
@@ -279,6 +314,9 @@ impl<'de> Deserialize<'de> for MessageRecord {
             ack_expiry_alert_sent_at: wire.ack_expiry_alert_sent_at,
             unread_surfaced_at: wire.unread_surfaced_at,
             unread_resolved_notified_at: wire.unread_resolved_notified_at,
+            origin_node: wire.origin_node,
+            origin_message_id: wire.origin_message_id,
+            envelope_id: wire.envelope_id,
         })
     }
 }

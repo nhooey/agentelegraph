@@ -7,6 +7,7 @@
 
 mod activity;
 mod delivery;
+mod federation;
 mod ids;
 mod message;
 mod session;
@@ -30,7 +31,15 @@ pub use delivery::{
     is_ack_timeout_alert, is_ack_timeout_alert_metadata, is_broker_alert, is_broker_alert_metadata,
     is_unread_timeout_alert, is_unread_timeout_alert_metadata, next_ack_deadline_on_ack,
     resolve_ack_lease, resolve_unread_alert_deadline, validate_ack_note, validate_ack_parts,
-    validate_ack_timeout_seconds, validate_ack_transition, validate_send_ack_lease,
+    validate_ack_timeout_seconds, validate_ack_transition, validate_delivery_ack_invariants,
+    validate_send_ack_lease,
+};
+pub use federation::{
+    AckRelayEnvelopesInput, ClaimOutboxEntriesInput, EnqueueFederatedSendInput,
+    EnqueueRelayEnvelopeInput, FederationEnvelopeKind, FederationOutboxEntry,
+    FederationOutboxState, IngestFederatedMessageInput, MAX_OUTBOX_PAYLOAD_BYTES,
+    MarkOutboxDeliveredInput, MarkOutboxFailedInput, MarkOutboxRetryInput, OutboxId,
+    PullRelayEnvelopesInput, validate_outbox_payload_json,
 };
 pub use ids::{
     EnvelopeId, IdempotencyKey, MAX_MESSAGE_METADATA_ENTRIES, MAX_MESSAGE_METADATA_KEY_BYTES,
@@ -90,6 +99,30 @@ pub enum DomainError {
     },
     InvalidMessageId {
         value: i64,
+    },
+    InvalidOutboxId {
+        value: i64,
+    },
+    InvalidFederationEnvelopeKind {
+        value: String,
+    },
+    InvalidFederationOutboxState {
+        value: String,
+    },
+    InvalidOutboxPayload {
+        reason: String,
+    },
+    UnknownOutboxEntry {
+        outbox_id: OutboxId,
+    },
+    InvalidOutboxTransition {
+        outbox_id: OutboxId,
+        current: FederationOutboxState,
+        target: FederationOutboxState,
+    },
+    DuplicateEnvelope {
+        origin_node: NodeId,
+        envelope_id: EnvelopeId,
     },
     InvalidTimestamp {
         value: i64,
@@ -229,6 +262,34 @@ impl fmt::Display for DomainError {
                 "idempotency_key \"{idempotency_key}\" was already used for message {existing_message_id} with a different recipient, thread, or body"
             ),
             Self::InvalidMessageId { value } => write!(f, "invalid message_id: {value}"),
+            Self::InvalidOutboxId { value } => write!(f, "invalid outbox_id: {value}"),
+            Self::InvalidFederationEnvelopeKind { value } => {
+                write!(f, "invalid federation envelope_kind: \"{value}\"")
+            }
+            Self::InvalidFederationOutboxState { value } => {
+                write!(f, "invalid federation outbox state: \"{value}\"")
+            }
+            Self::InvalidOutboxPayload { reason } => {
+                write!(f, "invalid federation outbox payload: {reason}")
+            }
+            Self::UnknownOutboxEntry { outbox_id } => {
+                write!(f, "federation outbox entry {outbox_id} was not found")
+            }
+            Self::InvalidOutboxTransition {
+                outbox_id,
+                current,
+                target,
+            } => write!(
+                f,
+                "federation outbox entry {outbox_id} cannot transition from \"{current}\" to \"{target}\""
+            ),
+            Self::DuplicateEnvelope {
+                origin_node,
+                envelope_id,
+            } => write!(
+                f,
+                "federation envelope ({origin_node}, {envelope_id}) already exists"
+            ),
             Self::InvalidTimestamp { value } => write!(f, "invalid timestamp_ms: {value}"),
             Self::InvalidVendor { reason } => write!(f, "invalid vendor: {reason}"),
             Self::InvalidConversationId { reason } => {
@@ -257,10 +318,14 @@ impl fmt::Display for DomainError {
                 current,
                 requested,
             } => {
-                if matches!(delivery_state, DeliveryState::Revoked) {
+                if matches!(
+                    delivery_state,
+                    DeliveryState::QueuedForPeer | DeliveryState::Revoked
+                ) {
                     write!(
                         f,
-                        "message {message_id} cannot be acknowledged as \"{requested}\" because its delivery state is \"revoked\""
+                        "message {message_id} cannot be acknowledged as \"{requested}\" because its delivery state is \"{}\"",
+                        delivery_state.as_str()
                     )
                 } else {
                     write!(

@@ -130,7 +130,7 @@ fn infer_snapshot_now(rows: &[MessageQueryRow], fallback_now: TimestampMs) -> Ti
 
 fn is_row_waiting(row: &MessageQueryRow, all_rows: &[MessageQueryRow]) -> bool {
     match row.state {
-        DeliveryState::Pending => true,
+        DeliveryState::QueuedForPeer | DeliveryState::Pending => true,
         DeliveryState::Revoked => false,
         DeliveryState::Delivered => {
             if row.ack_state.is_terminal() {

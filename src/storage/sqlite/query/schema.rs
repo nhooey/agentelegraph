@@ -58,7 +58,7 @@ impl Iden for Sessions {
 
 /// SQLite `messages` table and columns.
 #[derive(Debug, Clone, Copy)]
-pub(super) enum Messages {
+pub(in super::super) enum Messages {
     Table,
     Id,
     FromSession,
@@ -83,6 +83,9 @@ pub(super) enum Messages {
     AckExpiryAlertSentAtMs,
     UnreadSurfacedAtMs,
     UnreadResolvedNotifiedAtMs,
+    OriginNode,
+    OriginMessageId,
+    EnvelopeId,
 }
 
 impl Messages {
@@ -112,6 +115,9 @@ impl Messages {
             Self::AckExpiryAlertSentAtMs => "ack_expiry_alert_sent_at_ms",
             Self::UnreadSurfacedAtMs => "unread_surfaced_at_ms",
             Self::UnreadResolvedNotifiedAtMs => "unread_resolved_notified_at_ms",
+            Self::OriginNode => "origin_node",
+            Self::OriginMessageId => "origin_message_id",
+            Self::EnvelopeId => "envelope_id",
         }
     }
 }
@@ -227,7 +233,7 @@ pub(super) fn text_match_expr(column: Expr, pattern: &str) -> Expr {
     }
 }
 
-/// Appends the canonical 23-column `messages` projection matching [`RawMessageRow::from_row`],
+/// Appends the canonical 26-column `messages` projection matching [`RawMessageRow::from_row`],
 /// redacting `idempotency_key`, `body`, `metadata_json`, and `ack_note` when `!include_body`.
 pub(super) fn project_message_columns(
     stmt: &mut SelectStatement,
@@ -274,6 +280,9 @@ pub(super) fn project_message_columns(
         (alias, Messages::AckExpiryAlertSentAtMs),
         (alias, Messages::UnreadSurfacedAtMs),
         (alias, Messages::UnreadResolvedNotifiedAtMs),
+        (alias, Messages::OriginNode),
+        (alias, Messages::OriginMessageId),
+        (alias, Messages::EnvelopeId),
     ]);
 }
 
