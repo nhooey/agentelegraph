@@ -801,7 +801,7 @@ func TestSecretCanaryZeroLeakageAcrossAll19EventsAnd3Sinks(t *testing.T) {
 		canaryPeerToken     = "CANARY_PEER_TOKEN_fedcba987654"
 		canaryBearerToken   = "CANARY_BEARER_TOKEN_0192837465ab"
 		canaryNATSCreds     = "CANARY_NATS_CREDS_nkey_SUAEXAMPLE"
-		canaryTSAuthKey     = "CANARY_TS_AUTHKEY_tskey-auth-k123456"
+		canaryTSAuthKey     = "CANARY_TS_AUTHKEY_example-k123456"
 		canaryBodySecret    = "CANARY_RAW_BODY_SECRET_do_not_emit_default"
 		canaryNoteSecret    = "CANARY_RAW_NOTE_SECRET_do_not_emit_default"
 	)
