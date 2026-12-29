@@ -97,3 +97,118 @@ $defs:
       sinks:
         $ref: '#/$defs/EventLogSinksConfig'
     additionalProperties: false
+  ArchiveRetentionMode:
+    description: Combination mode for time and active-set retention triggers (`any` or `all`).
+    type: string
+    enum:
+      - any
+      - all
+  ArchiveRetentionRuleConfig:
+    description: Optional ordered retention rule evaluated top-to-bottom against eligible terminal messages.
+    type: object
+    properties:
+      match_session:
+        description: Optional glob pattern matched against message `from_session` or `to_session`.
+        type:
+          - string
+          - 'null'
+        minLength: 1
+      match_thread:
+        description: Optional glob pattern matched against message `thread_id`.
+        type:
+          - string
+          - 'null'
+        minLength: 1
+      when_age:
+        description: Optional minimum message age duration (supports `d` day suffix and Go duration units).
+        type:
+          - string
+          - 'null'
+        minLength: 1
+      when_count:
+        description: Optional active message count threshold (>= 1).
+        type:
+          - integer
+          - 'null'
+        format: uint64
+        minimum: 1
+      when_size_bytes:
+        description: Optional active storage size threshold in bytes (>= 1).
+        type:
+          - integer
+          - 'null'
+        format: uint64
+        minimum: 1
+    additionalProperties: false
+  StorageArchiveConfig:
+    description: Automatic archival and retention policy configuration for terminal messages.
+    type: object
+    properties:
+      compact_after_archive:
+        description: Compact the active bbolt database after an archive sweep when reclaimable space meets the threshold.
+        type: boolean
+      compact_min_reclaim_ratio:
+        description: Minimum fraction of active database size reclaimed before triggering post-archive compaction (0..=1).
+        type: number
+        minimum: 0
+        maximum: 1
+      dir:
+        description: Directory where monthly compressed archive partitions and sidecar manifests are stored.
+        type: string
+        minLength: 1
+      enabled:
+        description: Master toggle for automatic background archival of terminal messages.
+        type: boolean
+      include_in_queries:
+        description: Include archived messages when serving message history and query requests.
+        type: boolean
+      max_active_bytes:
+        description: Active database size watermark in bytes before size-based archival triggers (0 disables).
+        type: integer
+        format: uint64
+        minimum: 0
+      max_active_messages:
+        description: Active message count watermark before count-based archival triggers (0 disables).
+        type: integer
+        format: uint64
+        minimum: 0
+      max_age:
+        description: Maximum age before terminal messages trigger time-based archival (supports `d` day suffix).
+        type: string
+        minLength: 1
+      min_age:
+        description: Minimum age safety floor before any terminal message becomes eligible for archival.
+        type: string
+        minLength: 1
+      mode:
+        $ref: '#/$defs/ArchiveRetentionMode'
+      rules:
+        description: Optional ordered retention rules evaluated top-to-bottom against message metadata.
+        type: array
+        default: []
+        items:
+          $ref: '#/$defs/ArchiveRetentionRuleConfig'
+      sweep_interval:
+        description: Interval between periodic background archive sweeps.
+        type: string
+        minLength: 1
+      target_ratio:
+        description: Target fraction of watermarks to drain down to during an archive sweep (0 < target_ratio < 1).
+        type: number
+        exclusiveMinimum: 0
+        exclusiveMaximum: 1
+    additionalProperties: false
+  StorageConfig:
+    description: Storage persistence and tiered archival configuration.
+    type: object
+    properties:
+      archive:
+        $ref: '#/$defs/StorageArchiveConfig'
+      auto_migrate_sqlite:
+        description: Opt-in flag to automatically migrate an existing SQLite database into bbolt on startup.
+        type: boolean
+      bbolt_path:
+        description: Path to the primary bbolt embedded key-value database file.
+        type: string
+        minLength: 1
+    additionalProperties: false

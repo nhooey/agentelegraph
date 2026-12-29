@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 touches:
   - config/go-extensions.yaml
   - config/go-extensions.schema.yaml

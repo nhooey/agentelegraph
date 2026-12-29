@@ -76,11 +76,48 @@ const (
 	SqliteSynchronousNormal SqliteSynchronous = "normal"
 )
 
-// StorageConfig configures SQLite persistence.
+// ArchiveRetentionMode controls how age and active-set watermarks combine.
+type ArchiveRetentionMode string
+
+const (
+	ArchiveRetentionModeAny ArchiveRetentionMode = "any"
+	ArchiveRetentionModeAll ArchiveRetentionMode = "all"
+)
+
+// ArchiveRetentionRuleConfig configures an optional ordered retention rule.
+type ArchiveRetentionRuleConfig struct {
+	WhenAge       *string `yaml:"when_age,omitempty" json:"when_age,omitempty"`
+	WhenSizeBytes *uint64 `yaml:"when_size_bytes,omitempty" json:"when_size_bytes,omitempty"`
+	WhenCount     *uint64 `yaml:"when_count,omitempty" json:"when_count,omitempty"`
+	MatchSession  *string `yaml:"match_session,omitempty" json:"match_session,omitempty"`
+	MatchThread   *string `yaml:"match_thread,omitempty" json:"match_thread,omitempty"`
+}
+
+// StorageArchiveConfig configures automatic archival and retention of terminal messages.
+type StorageArchiveConfig struct {
+	Enabled                bool                         `yaml:"enabled" json:"enabled"`
+	Dir                    string                       `yaml:"dir" json:"dir"`
+	IncludeInQueries       bool                         `yaml:"include_in_queries" json:"include_in_queries"`
+	MinAge                 string                       `yaml:"min_age" json:"min_age"`
+	MaxAge                 string                       `yaml:"max_age" json:"max_age"`
+	MaxActiveBytes         uint64                       `yaml:"max_active_bytes" json:"max_active_bytes"`
+	MaxActiveMessages      uint64                       `yaml:"max_active_messages" json:"max_active_messages"`
+	TargetRatio            float64                      `yaml:"target_ratio" json:"target_ratio"`
+	Mode                   ArchiveRetentionMode         `yaml:"mode" json:"mode"`
+	SweepInterval          string                       `yaml:"sweep_interval" json:"sweep_interval"`
+	CompactAfterArchive    bool                         `yaml:"compact_after_archive" json:"compact_after_archive"`
+	CompactMinReclaimRatio float64                      `yaml:"compact_min_reclaim_ratio" json:"compact_min_reclaim_ratio"`
+	Rules                  []ArchiveRetentionRuleConfig `yaml:"rules" json:"rules"`
+}
+
+// StorageConfig configures storage persistence and tiered archival.
 type StorageConfig struct {
-	DBPath        string            `yaml:"db_path" json:"db_path"`
-	BusyTimeoutMs uint64            `yaml:"busy_timeout_ms" json:"busy_timeout_ms"`
-	Synchronous   SqliteSynchronous `yaml:"synchronous" json:"synchronous"`
+	DBPath            string               `yaml:"db_path" json:"db_path"`
+	BusyTimeoutMs     uint64               `yaml:"busy_timeout_ms" json:"busy_timeout_ms"`
+	Synchronous       SqliteSynchronous    `yaml:"synchronous" json:"synchronous"`
+	BboltPath         string               `yaml:"bbolt_path" json:"bbolt_path"`
+	AutoMigrateSqlite bool                 `yaml:"auto_migrate_sqlite" json:"auto_migrate_sqlite"`
+	Archive           StorageArchiveConfig `yaml:"archive" json:"archive"`
 }
 
 // StaticIdentityConfig configures a permanent bot identity under sessions.identities.<session_id>.

@@ -47,6 +47,9 @@ func ValidateConfig(cfg AppConfig) error {
 	if cfg.Storage.BusyTimeoutMs == 0 {
 		return invalidValue("storage.busy_timeout_ms", "0", "must be >= 1")
 	}
+	if err := validateStorageExtensions(cfg.Storage); err != nil {
+		return err
+	}
 	if cfg.Sessions.TTLSeconds == 0 {
 		return invalidValue("sessions.ttl_seconds", "0", "must be >= 1")
 	}
