@@ -1000,6 +1000,80 @@ let
         };
       };
     }
+    {
+      name = "storage-bbolt-path-in-store";
+      service = {
+        storage.bboltPath = userOverrideFile;
+      };
+    }
+    {
+      name = "storage-bbolt-path-blank";
+      service = {
+        storage.bboltPath = "   ";
+      };
+    }
+    {
+      name = "storage-archive-dir-in-store";
+      service = {
+        storage.archive.dir = userOverrideFile;
+      };
+    }
+    {
+      name = "storage-archive-min-age-invalid";
+      service = {
+        storage.archive.minAge = "-5h";
+      };
+    }
+    {
+      name = "storage-archive-max-age-invalid";
+      service = {
+        storage.archive.maxAge = "30w";
+      };
+    }
+    {
+      name = "storage-archive-sweep-interval-zero";
+      service = {
+        storage.archive.sweepInterval = "0s";
+      };
+    }
+    {
+      name = "storage-archive-target-ratio-out-of-range";
+      service = {
+        storage.archive.targetRatio = 1.0;
+      };
+    }
+    {
+      name = "storage-archive-compact-ratio-out-of-range";
+      service = {
+        storage.archive.compactMinReclaimRatio = 1.5;
+      };
+    }
+    {
+      name = "storage-archive-rule-empty";
+      service = {
+        storage.archive.rules = [ { } ];
+      };
+    }
+    {
+      name = "storage-archive-rule-blank-match-session";
+      service = {
+        storage.archive.rules = [
+          {
+            matchSession = "   ";
+          }
+        ];
+      };
+    }
+    {
+      name = "storage-archive-rule-invalid-when-age";
+      service = {
+        storage.archive.rules = [
+          {
+            whenAge = "bogus";
+          }
+        ];
+      };
+    }
   ];
 
   assertInvalidCases =
@@ -1124,6 +1198,41 @@ let
         }
       ];
 
+      goStorageEval = evalWith module stubOption [
+        {
+          services.agentelegraph = {
+            enable = true;
+            storage = {
+              bboltPath = "/var/lib/agentelegraph/broker.bbolt";
+              autoMigrateSqlite = true;
+              archive = {
+                enabled = true;
+                dir = "/var/lib/agentelegraph/archive";
+                includeInQueries = true;
+                minAge = "12h";
+                maxAge = "14d";
+                maxActiveBytes = 33554432;
+                maxActiveMessages = 25000;
+                targetRatio = 0.75;
+                mode = "any";
+                sweepInterval = "30m";
+                compactAfterArchive = true;
+                compactMinReclaimRatio = 0.2;
+                rules = [
+                  {
+                    matchSession = "ci-*";
+                    matchThread = "build-*";
+                    whenAge = "3d";
+                    whenCount = 5000;
+                    whenSizeBytes = 1048576;
+                  }
+                ];
+              };
+            };
+          };
+        }
+      ];
+
       basePackages = getPackages baseEval.config;
       baseArgs = getProgramArguments baseEval.config;
       resolvedPackage = baseEval.config.services.agentelegraph.package;
@@ -1138,6 +1247,10 @@ let
       relayArgs = getProgramArguments relayEval.config;
       relaySystemConfigIdx = indexOf "--system-config" relayArgs;
       relaySystemConfigArg = builtins.elemAt relayArgs (relaySystemConfigIdx + 1);
+
+      goStorageArgs = getProgramArguments goStorageEval.config;
+      goStorageSystemConfigIdx = indexOf "--system-config" goStorageArgs;
+      goStorageSystemConfigArg = builtins.elemAt goStorageArgs (goStorageSystemConfigIdx + 1);
 
       resolvedDemoCommand =
         fullEval.config.services.agentelegraph.plugins.multiplexer.plugins.demo.command;
@@ -1178,6 +1291,12 @@ let
     assert lib.assertMsg (
       getPackages explicitCommandEval.config == [ resolvedPackage ]
     ) "${name} explicit command without package must not add extra packages";
+    assert lib.assertMsg (builtins.all (a: a.assertion)
+      goStorageEval.config.assertions
+    ) "${name} valid storage and storage.archive config must satisfy all assertions";
+    assert lib.assertMsg (
+      goStorageSystemConfigIdx != null && builtins.hasContext goStorageSystemConfigArg
+    ) "${name} storage --system-config argument must preserve Nix string context";
     assert assertInlineSecretsRejected name module stubOption;
     assert assertInvalidCases name module stubOption;
     pkgs.runCommand "check-${name}" { } ''
@@ -1223,6 +1342,36 @@ let
       ! grep --quiet "trustedRelay" ${lib.escapeShellArg systemConfigArg}
       ! grep --quiet "relayForNodes" ${lib.escapeShellArg systemConfigArg}
       ! grep --quiet "_isExternalPlugin" ${lib.escapeShellArg systemConfigArg}
+      ! grep --quiet "^storage:" ${lib.escapeShellArg systemConfigArg}
+
+      grep --quiet "bbolt_path: /var/lib/agentelegraph/broker.bbolt" ${lib.escapeShellArg goStorageSystemConfigArg}
+      grep --quiet "auto_migrate_sqlite: true" ${lib.escapeShellArg goStorageSystemConfigArg}
+      grep --quiet "dir: /var/lib/agentelegraph/archive" ${lib.escapeShellArg goStorageSystemConfigArg}
+      grep --quiet "include_in_queries: true" ${lib.escapeShellArg goStorageSystemConfigArg}
+      grep --quiet "min_age: 12h" ${lib.escapeShellArg goStorageSystemConfigArg}
+      grep --quiet "max_age: 14d" ${lib.escapeShellArg goStorageSystemConfigArg}
+      grep --quiet "max_active_bytes: 33554432" ${lib.escapeShellArg goStorageSystemConfigArg}
+      grep --quiet "max_active_messages: 25000" ${lib.escapeShellArg goStorageSystemConfigArg}
+      grep --quiet "target_ratio: 0.75" ${lib.escapeShellArg goStorageSystemConfigArg}
+      grep --quiet "sweep_interval: 30m" ${lib.escapeShellArg goStorageSystemConfigArg}
+      grep --quiet "compact_after_archive: true" ${lib.escapeShellArg goStorageSystemConfigArg}
+      grep --quiet "compact_min_reclaim_ratio: 0.2" ${lib.escapeShellArg goStorageSystemConfigArg}
+      grep --quiet "match_session: ci-\*" ${lib.escapeShellArg goStorageSystemConfigArg}
+      grep --quiet "match_thread: build-\*" ${lib.escapeShellArg goStorageSystemConfigArg}
+      grep --quiet "when_age: 3d" ${lib.escapeShellArg goStorageSystemConfigArg}
+      grep --quiet "when_count: 5000" ${lib.escapeShellArg goStorageSystemConfigArg}
+      grep --quiet "when_size_bytes: 1048576" ${lib.escapeShellArg goStorageSystemConfigArg}
+      ! grep --quiet "bboltPath" ${lib.escapeShellArg goStorageSystemConfigArg}
+      ! grep --quiet "autoMigrateSqlite" ${lib.escapeShellArg goStorageSystemConfigArg}
+      ! grep --quiet "includeInQueries" ${lib.escapeShellArg goStorageSystemConfigArg}
+      ! grep --quiet "sweepInterval" ${lib.escapeShellArg goStorageSystemConfigArg}
+      ! grep --quiet "compactAfterArchive" ${lib.escapeShellArg goStorageSystemConfigArg}
+      ! grep --quiet "compactMinReclaimRatio" ${lib.escapeShellArg goStorageSystemConfigArg}
+      ${lib.optionalString (goPackage != null) ''
+        HOME="$TMPDIR" XDG_CONFIG_HOME="$TMPDIR/xdg" \
+          ${lib.getExe goPackage} config check \
+          --system-config ${lib.escapeShellArg goStorageSystemConfigArg}
+      ''}
 
       HOME="$TMPDIR" XDG_CONFIG_HOME="$TMPDIR/xdg" \
         ${lib.getExe resolvedPackage} config check \
@@ -1368,6 +1517,30 @@ let
                 };
               };
             };
+            storage = {
+              bboltPath = "/var/lib/agentelegraph/broker.bbolt";
+              autoMigrateSqlite = true;
+              archive = {
+                enabled = true;
+                dir = "/var/lib/agentelegraph/archive";
+                includeInQueries = true;
+                minAge = "24h";
+                maxAge = "30d";
+                maxActiveBytes = 67108864;
+                maxActiveMessages = 50000;
+                targetRatio = 0.8;
+                mode = "all";
+                sweepInterval = "1h";
+                compactAfterArchive = true;
+                compactMinReclaimRatio = 0.25;
+                rules = [
+                  {
+                    matchSession = "bot-*";
+                    whenAge = "7d";
+                  }
+                ];
+              };
+            };
           };
         }
       ];
@@ -1490,6 +1663,7 @@ let
       ! grep --quiet "tailscale:" ${lib.escapeShellArg "${fullSystemConfigFile}"}
       ! grep --quiet "event_log:" ${lib.escapeShellArg "${fullSystemConfigFile}"}
       ! grep --quiet "leaf_url:" ${lib.escapeShellArg "${fullSystemConfigFile}"}
+      ! grep --quiet "^storage:" ${lib.escapeShellArg "${fullSystemConfigFile}"}
 
       grep --quiet "leaf_port: 7423" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
       grep --quiet "store_dir: /var/lib/agentelegraph/nats" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
@@ -1500,11 +1674,25 @@ let
       grep --quiet "durability: sync_file" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
       grep --quiet "max_size_mb: 32" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
       grep --quiet "stream: AG_EVENTS" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
+      grep --quiet "bbolt_path: /var/lib/agentelegraph/broker.bbolt" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
+      grep --quiet "auto_migrate_sqlite: true" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
+      grep --quiet "dir: /var/lib/agentelegraph/archive" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
+      grep --quiet "include_in_queries: true" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
+      grep --quiet "mode: all" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
+      grep --quiet "sweep_interval: 1h" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
+      grep --quiet "compact_after_archive: true" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
+      grep --quiet "compact_min_reclaim_ratio: 0.25" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
+      grep --quiet "match_session: bot-\*" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
       ! grep --quiet "leafPort" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
       ! grep --quiet "leafUrl" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
       ! grep --quiet "authKeyFile" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
       ! grep --quiet "eventLog" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
       ! grep --quiet "maxSizeMb" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
+      ! grep --quiet "bboltPath" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
+      ! grep --quiet "autoMigrateSqlite" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
+      ! grep --quiet "sweepInterval" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
+      ! grep --quiet "compactAfterArchive" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
+      ! grep --quiet "compactMinReclaimRatio" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
       ! grep --quiet "/nix/store" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
       ${lib.optionalString (goPackage != null) ''
         HOME="$TMPDIR" XDG_CONFIG_HOME="$TMPDIR/xdg" \

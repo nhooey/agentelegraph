@@ -148,6 +148,16 @@ let
 
   isValidStreamName = value: builtins.isString value && builtins.match "[A-Za-z0-9_-]+" value != null;
 
+  isValidRetentionDuration =
+    value:
+    builtins.isString value
+    && (
+      value == "0" || builtins.match "\\+?([0-9]+(\\.[0-9]+)?(ns|us|µs|μs|ms|s|m|h|d))+" value != null
+    );
+
+  isPositiveRetentionDuration =
+    value: isValidRetentionDuration value && builtins.match ".*[1-9].*" value != null;
+
   isValidOrigin =
     raw:
     hasNoWhitespaceOrControl raw
@@ -641,6 +651,115 @@ let
       grant_capability = tailscale.grantCapability;
     };
 
+  archiveRuleSubmodule = types.submodule {
+    options = {
+      matchSession = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Optional glob pattern matched against message from_session or to_session.";
+      };
+
+      matchThread = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Optional glob pattern matched against message thread_id.";
+      };
+
+      whenAge = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Optional minimum message age duration (supports d day suffix and Go duration units).";
+      };
+
+      whenCount = mkOption {
+        type = types.nullOr types.ints.positive;
+        default = null;
+        description = "Optional active message count threshold (>= 1).";
+      };
+
+      whenSizeBytes = mkOption {
+        type = types.nullOr types.ints.positive;
+        default = null;
+        description = "Optional active storage size threshold in bytes (>= 1).";
+      };
+    };
+  };
+
+  renderStorageArchiveRule =
+    rule:
+    optionalAttrs ((rule.matchSession or null) != null) {
+      match_session = rule.matchSession;
+    }
+    // optionalAttrs ((rule.matchThread or null) != null) {
+      match_thread = rule.matchThread;
+    }
+    // optionalAttrs ((rule.whenAge or null) != null) {
+      when_age = rule.whenAge;
+    }
+    // optionalAttrs ((rule.whenCount or null) != null) {
+      when_count = rule.whenCount;
+    }
+    // optionalAttrs ((rule.whenSizeBytes or null) != null) {
+      when_size_bytes = rule.whenSizeBytes;
+    };
+
+  renderStorageArchive =
+    archive:
+    optionalAttrs ((archive.enabled or null) != null) {
+      inherit (archive) enabled;
+    }
+    // optionalAttrs ((archive.dir or null) != null) {
+      dir = toString archive.dir;
+    }
+    // optionalAttrs ((archive.includeInQueries or null) != null) {
+      include_in_queries = archive.includeInQueries;
+    }
+    // optionalAttrs ((archive.minAge or null) != null) {
+      min_age = archive.minAge;
+    }
+    // optionalAttrs ((archive.maxAge or null) != null) {
+      max_age = archive.maxAge;
+    }
+    // optionalAttrs ((archive.maxActiveBytes or null) != null) {
+      max_active_bytes = archive.maxActiveBytes;
+    }
+    // optionalAttrs ((archive.maxActiveMessages or null) != null) {
+      max_active_messages = archive.maxActiveMessages;
+    }
+    // optionalAttrs ((archive.targetRatio or null) != null) {
+      target_ratio = archive.targetRatio;
+    }
+    // optionalAttrs ((archive.mode or null) != null) {
+      inherit (archive) mode;
+    }
+    // optionalAttrs ((archive.rules or [ ]) != [ ]) {
+      rules = map renderStorageArchiveRule archive.rules;
+    }
+    // optionalAttrs ((archive.sweepInterval or null) != null) {
+      sweep_interval = archive.sweepInterval;
+    }
+    // optionalAttrs ((archive.compactAfterArchive or null) != null) {
+      compact_after_archive = archive.compactAfterArchive;
+    }
+    // optionalAttrs ((archive.compactMinReclaimRatio or null) != null) {
+      compact_min_reclaim_ratio = archive.compactMinReclaimRatio;
+    };
+
+  renderStorage =
+    storage:
+    let
+      renderedArchive = renderStorageArchive (storage.archive or { });
+    in
+    optionalAttrs ((storage.bboltPath or null) != null) {
+      bbolt_path = toString storage.bboltPath;
+    }
+    // optionalAttrs ((storage.autoMigrateSqlite or null) != null) {
+      auto_migrate_sqlite = storage.autoMigrateSqlite;
+    }
+    // optionalAttrs (renderedArchive != { }) {
+      archive = renderedArchive;
+    };
+
   renderEventLogFileSink =
     sink:
     optionalAttrs ((sink.enabled or null) != null) {
@@ -1093,6 +1212,80 @@ let
       message = "services.agentelegraph.tailscale.grantCapability must be non-empty and contain no whitespace or control characters.";
     };
 
+  mkStorageAssertions =
+    storage:
+    let
+      archive = storage.archive or { };
+    in
+    optional ((storage.bboltPath or null) != null) {
+      assertion = isNonEmptyStr (toString storage.bboltPath);
+      message = "services.agentelegraph.storage.bboltPath must not be empty.";
+    }
+    ++ optional ((storage.bboltPath or null) != null) {
+      assertion = !(isStorePathStr storage.bboltPath);
+      message = "services.agentelegraph.storage.bboltPath must reference a writable runtime file outside ${builtins.storeDir}.";
+    }
+    ++ optional ((archive.dir or null) != null) {
+      assertion = isNonEmptyStr (toString archive.dir);
+      message = "services.agentelegraph.storage.archive.dir must not be empty.";
+    }
+    ++ optional ((archive.dir or null) != null) {
+      assertion = !(isStorePathStr archive.dir);
+      message = "services.agentelegraph.storage.archive.dir must reference a writable runtime directory outside ${builtins.storeDir}.";
+    }
+    ++ optional ((archive.minAge or null) != null) {
+      assertion = isValidRetentionDuration archive.minAge;
+      message = "services.agentelegraph.storage.archive.minAge must be a valid non-negative duration (e.g. \"24h\", \"7d\").";
+    }
+    ++ optional ((archive.maxAge or null) != null) {
+      assertion = isValidRetentionDuration archive.maxAge;
+      message = "services.agentelegraph.storage.archive.maxAge must be a valid non-negative duration (e.g. \"30d\", \"720h\").";
+    }
+    ++ optional ((archive.sweepInterval or null) != null) {
+      assertion = isPositiveRetentionDuration archive.sweepInterval;
+      message = "services.agentelegraph.storage.archive.sweepInterval must be a positive duration (e.g. \"1h\", \"15m\").";
+    }
+    ++ optional ((archive.targetRatio or null) != null) {
+      assertion = archive.targetRatio > 0 && archive.targetRatio < 1;
+      message = "services.agentelegraph.storage.archive.targetRatio must be strictly between 0 and 1 (0 < targetRatio < 1).";
+    }
+    ++ optional ((archive.compactMinReclaimRatio or null) != null) {
+      assertion = archive.compactMinReclaimRatio >= 0 && archive.compactMinReclaimRatio <= 1;
+      message = "services.agentelegraph.storage.archive.compactMinReclaimRatio must be between 0 and 1 inclusive (0 <= ratio <= 1).";
+    }
+    ++ concatLists (
+      imap0 (
+        idx: rule:
+        let
+          optionPath = "services.agentelegraph.storage.archive.rules[${toString idx}]";
+          hasConditionOrMatcher =
+            (rule.matchSession or null) != null
+            || (rule.matchThread or null) != null
+            || (rule.whenAge or null) != null
+            || (rule.whenCount or null) != null
+            || (rule.whenSizeBytes or null) != null;
+        in
+        [
+          {
+            assertion = hasConditionOrMatcher;
+            message = "${optionPath} must specify at least one condition or matcher.";
+          }
+        ]
+        ++ optional ((rule.matchSession or null) != null) {
+          assertion = isNonEmptyStr rule.matchSession;
+          message = "${optionPath}.matchSession must not be empty.";
+        }
+        ++ optional ((rule.matchThread or null) != null) {
+          assertion = isNonEmptyStr rule.matchThread;
+          message = "${optionPath}.matchThread must not be empty.";
+        }
+        ++ optional ((rule.whenAge or null) != null) {
+          assertion = isValidRetentionDuration rule.whenAge;
+          message = "${optionPath}.whenAge must be a valid non-negative duration (e.g. \"7d\", \"24h\").";
+        }
+      ) (archive.rules or [ ])
+    );
+
   mkEventLogAssertions =
     eventLog:
     let
@@ -1126,6 +1319,7 @@ let
       renderedFederation = renderFederation (cfg.federation or { });
       renderedTailscale = renderTailscale (cfg.tailscale or { });
       renderedEventLog = renderEventLog (cfg.eventLog or { });
+      renderedStorage = renderStorage (cfg.storage or { });
     in
     optionalAttrs (renderedServer != { }) { server = renderedServer; }
     // optionalAttrs (renderedPlugins != { }) { plugins = renderedPlugins; }
@@ -1136,7 +1330,8 @@ let
     // optionalAttrs (renderedNode != { }) { node = renderedNode; }
     // optionalAttrs (renderedFederation != { }) { federation = renderedFederation; }
     // optionalAttrs (renderedTailscale != { }) { tailscale = renderedTailscale; }
-    // optionalAttrs (renderedEventLog != { }) { event_log = renderedEventLog; };
+    // optionalAttrs (renderedEventLog != { }) { event_log = renderedEventLog; }
+    // optionalAttrs (renderedStorage != { }) { storage = renderedStorage; };
 
   mkSystemConfigFile =
     cfg:
@@ -1164,7 +1359,8 @@ let
     ++ mkPolicyAssertions (cfg.policy or { })
     ++ mkNodeAndFederationAssertions (cfg.node or { }) (cfg.federation or { })
     ++ mkTailscaleAssertions (cfg.tailscale or { })
-    ++ mkEventLogAssertions (cfg.eventLog or { });
+    ++ mkEventLogAssertions (cfg.eventLog or { })
+    ++ mkStorageAssertions (cfg.storage or { });
 
   mkProgramArguments =
     cfg:
@@ -1502,6 +1698,117 @@ in
       };
       default = { };
       description = "Opt-in embedded userspace Tailscale networking (tsnet) settings serialized into --system-config when enabled or configured.";
+    };
+
+    storage = mkOption {
+      type = types.submodule {
+        options = {
+          bboltPath = mkOption {
+            type = types.nullOr (types.either types.path types.str);
+            default = null;
+            description = "Writable runtime path to the primary bbolt embedded key-value database file (must not reside in the Nix store).";
+          };
+
+          autoMigrateSqlite = mkOption {
+            type = types.nullOr types.bool;
+            default = null;
+            description = "Opt-in flag to automatically migrate an existing legacy SQLite database into bbolt on daemon startup.";
+          };
+
+          archive = mkOption {
+            type = types.submodule {
+              options = {
+                enabled = mkOption {
+                  type = types.nullOr types.bool;
+                  default = null;
+                  description = "Master toggle for automatic background archival of terminal messages.";
+                };
+
+                dir = mkOption {
+                  type = types.nullOr (types.either types.path types.str);
+                  default = null;
+                  description = "Writable runtime directory where monthly compressed archive partitions and sidecar manifests are stored (must not reside in the Nix store).";
+                };
+
+                includeInQueries = mkOption {
+                  type = types.nullOr types.bool;
+                  default = null;
+                  description = "Include archived messages when serving message history and query requests.";
+                };
+
+                minAge = mkOption {
+                  type = types.nullOr types.str;
+                  default = null;
+                  description = "Minimum age safety floor before any terminal message becomes eligible for archival (e.g. \"24h\").";
+                };
+
+                maxAge = mkOption {
+                  type = types.nullOr types.str;
+                  default = null;
+                  description = "Maximum age before terminal messages trigger time-based archival (supports d day suffix, e.g. \"30d\").";
+                };
+
+                maxActiveBytes = mkOption {
+                  type = types.nullOr types.ints.unsigned;
+                  default = null;
+                  description = "Active database size watermark in bytes before size-based archival triggers (0 disables).";
+                };
+
+                maxActiveMessages = mkOption {
+                  type = types.nullOr types.ints.unsigned;
+                  default = null;
+                  description = "Active message count watermark before count-based archival triggers (0 disables).";
+                };
+
+                targetRatio = mkOption {
+                  type = types.nullOr types.number;
+                  default = null;
+                  description = "Target fraction of watermarks to drain down to during an archive sweep (0 < targetRatio < 1).";
+                };
+
+                mode = mkOption {
+                  type = types.nullOr (
+                    types.enum [
+                      "any"
+                      "all"
+                    ]
+                  );
+                  default = null;
+                  description = "Trigger combination mode (any archives on age or watermark pressure; all requires both).";
+                };
+
+                rules = mkOption {
+                  type = types.listOf archiveRuleSubmodule;
+                  default = [ ];
+                  description = "Optional ordered retention rules evaluated top-to-bottom against eligible terminal messages.";
+                };
+
+                sweepInterval = mkOption {
+                  type = types.nullOr types.str;
+                  default = null;
+                  description = "Positive interval between periodic background archive sweeps (e.g. \"1h\").";
+                };
+
+                compactAfterArchive = mkOption {
+                  type = types.nullOr types.bool;
+                  default = null;
+                  description = "Compact the active bbolt database after an archive sweep when reclaimable space meets the threshold.";
+                };
+
+                compactMinReclaimRatio = mkOption {
+                  type = types.nullOr types.number;
+                  default = null;
+                  description = "Minimum fraction of active database size reclaimed before triggering post-archive compaction (0 <= ratio <= 1).";
+                };
+              };
+            };
+            default = { };
+            description = "Automatic archival and retention policy settings for terminal messages.";
+          };
+        };
+      };
+      default = { };
+      description = "bbolt active storage and tiered monthly archive settings serialized into --system-config when configured.";
     };
 
     eventLog = mkOption {

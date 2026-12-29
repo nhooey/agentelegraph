@@ -36,6 +36,13 @@ LOCAL_BASE_URL = f"http://127.0.0.1:{FEDERATION_PORT}"
 SECRETS_DIR = "/run/agentelegraph-secrets"
 AGNES_WAKE_MARKER = "/var/lib/agentelegraph/agnes-woke"
 BROKER_DB_RELPATH = Path("var/lib/agentelegraph/broker.sqlite3")
+BROKER_BBOLT_RELPATHS = (
+    Path("var/lib/agentelegraph/broker.bbolt"),
+    Path("var/lib/agentelegraph/.local/share/agentelegraph/broker.bbolt"),
+    BROKER_DB_RELPATH,
+)
+NATS_STORE_RELPATH = Path("var/lib/agentelegraph/nats")
+BBOLT_META_MAGIC = 0xED0CDAED
 NFT_ASYM_TABLE = "chaos_asym"
 NFT_ASYM_CHAIN = "forward"
 
@@ -1501,6 +1508,46 @@ def scenario_4_asymmetric_nft_drop_and_netem_dedup(
         )
 
 
+def is_bbolt_header(header_bytes: bytes) -> bool:
+    """Return True when `header_bytes` carries bbolt's meta magic `0xED0CDAED` at offset 16."""
+    return (
+        len(header_bytes) >= 20
+        and int.from_bytes(header_bytes[16:20], "little") == BBOLT_META_MAGIC
+    )
+
+
+def assert_bbolt_and_nats_storage(machine: NspawnMachine) -> None:
+    """Verify `machine` has a valid `0600` bbolt database and non-empty NATS JetStream storage."""
+    existing_db = next(
+        (
+            candidate
+            for rel in BROKER_BBOLT_RELPATHS
+            if (candidate := machine.state_dir / rel).is_file()
+        ),
+        None,
+    )
+    assert existing_db is not None, (
+        f"{machine.name}: expected bbolt database under {machine.state_dir}"
+    )
+    st = existing_db.stat()
+    assert st.st_size > 0, f"{machine.name}: bbolt file {existing_db} is empty"
+    assert (st.st_mode & 0o777) == 0o600, (
+        f"{machine.name}: expected mode 0600 on {existing_db}, got {oct(st.st_mode & 0o777)}"
+    )
+    with existing_db.open("rb") as handle:
+        header = handle.read(64)
+    assert is_bbolt_header(header), (
+        f"{machine.name}: {existing_db} does not have bbolt meta magic 0xED0CDAED"
+    )
+    nats_dir = machine.state_dir / NATS_STORE_RELPATH
+    assert nats_dir.is_dir(), (
+        f"{machine.name}: expected embedded NATS JetStream store directory at {nats_dir}"
+    )
+    assert any(nats_dir.rglob("*")), (
+        f"{machine.name}: embedded NATS JetStream store directory {nats_dir} is empty"
+    )
+
+
 def scenario_5_sigkill_crash_idempotency(
     relay: NspawnMachine,
     laptop1: NspawnMachine,
@@ -1508,7 +1555,11 @@ def scenario_5_sigkill_crash_idempotency(
     hank_secret: str,
     agnes_secret: str,
 ) -> None:
-    """Scenario 5: `SIGKILL` all three brokers mid-transfer and verify WAL SQLite recovery."""
+    """Scenario 5: `SIGKILL` all three brokers mid-transfer and verify durable storage recovery.
+
+    Verifies WAL SQLite recovery under `transport == "http"` and `bbolt` + embedded NATS
+    JetStream FileStorage recovery under `transport == "nats"`.
+    """
     expected_bodies = (
         "s5-msg-0-ingested",
         "s5-msg-1-relayed",
@@ -1605,6 +1656,9 @@ def scenario_5_sigkill_crash_idempotency(
 
             # Crash all three brokers abruptly with `SIGKILL` while state spans all three stores.
             all_nodes = (laptop1, relay, laptop2)
+            if TRANSPORT == "nats":
+                for node in all_nodes:
+                    assert_bbolt_and_nats_storage(node)
             old_pids = MappingProxyType(
                 {
                     node.name: node.get_unit_property(
@@ -1632,6 +1686,8 @@ def scenario_5_sigkill_crash_idempotency(
                     functools.partial(has_fresh_pid, node, old_pids[node.name]),
                 )
                 wait_for_healthz(node)
+                if TRANSPORT == "nats":
+                    assert_bbolt_and_nats_storage(node)
 
     # Connectivity restored: wait for all 5 messages to reach `laptop2` with zero loss or dupes.
     wait_for(

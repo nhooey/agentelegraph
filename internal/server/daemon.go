@@ -329,12 +329,23 @@ func RunDaemonWithOptions(ctx context.Context, cfg config.AppConfig, opts Daemon
 			_ = svc.Shutdown(context.Background())
 			return fmt.Errorf("parse archive sweep_interval: %w", err)
 		}
+		var sweeperNow func() time.Time
+		if opts.Clock != nil {
+			clk := opts.Clock
+			sweeperNow = func() time.Time {
+				if ts, clkErr := clk.NowMs(); clkErr == nil {
+					return time.UnixMilli(ts.Int64()).UTC()
+				}
+				return time.Now().UTC()
+			}
+		}
 		archiveSweeper, err := archive.NewSweeper(archive.SweeperOptions{
 			Store:                  activeStore,
 			ArchiveDir:             archiveDir,
 			Policy:                 policy,
 			CompactAfterArchive:    cfg.Storage.Archive.CompactAfterArchive,
 			CompactMinReclaimRatio: cfg.Storage.Archive.CompactMinReclaimRatio,
+			Now:                    sweeperNow,
 		})
 		if err != nil {
 			_ = svc.Shutdown(context.Background())
