@@ -16,7 +16,7 @@ let
     inherit pkgs craneLib craneBuild;
   };
   goChecks = import ./go.nix {
-    inherit pkgs goBuild;
+    inherit pkgs goBuild agentelegraph;
   };
   shellChecks = import ./shell.nix {
     inherit

@@ -1,0 +1,18 @@
+server:
+  host: "127.0.0.1"
+  port: __PORT__
+  mcp_path: "/mcp"
+
+storage:
+  db_path: "__DB_PATH__"
+
+messages:
+  default_ack_timeout_seconds: 1
+  redeliver_on_ack_timeout: true
+  max_delivery_attempts: 2
+  default_unread_alert_after_seconds: 1
+  unread_alert_poll_interval_ms: 100
+
+display:
+  outbound_unread_footer: true
+  outbound_unread_min_age_seconds: 0

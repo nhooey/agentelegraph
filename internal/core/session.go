@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"maps"
 	"math"
 	"strings"
@@ -175,6 +176,25 @@ func ParseClientVendor(raw string) (ClientVendor, error) {
 // String returns the canonical vendor label.
 func (v ClientVendor) String() string {
 	return v.label
+}
+
+// MarshalJSON encodes ClientVendor as a JSON string.
+func (v ClientVendor) MarshalJSON() ([]byte, error) {
+	return json.Marshal(v.label)
+}
+
+// UnmarshalJSON decodes and canonicalizes a JSON string as ClientVendor.
+func (v *ClientVendor) UnmarshalJSON(data []byte) error {
+	var raw string
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	parsed, err := ParseClientVendor(raw)
+	if err != nil {
+		return err
+	}
+	*v = parsed
+	return nil
 }
 
 // RegisterMode controls how a session handles inbound messages.
@@ -404,18 +424,18 @@ func saturatingAddUint64(a, b uint64) uint64 {
 
 // SessionRecord holds registered agent session metadata.
 type SessionRecord struct {
-	SessionID             SessionId
-	Vendor                ClientVendor
-	Workspace             string
-	Description           *string
-	ConversationID        *string
-	Metadata              map[string]string
-	SupportsClaudeChannel bool
-	Mode                  RegisterMode
-	RegisteredAt          TimestampMs
-	LastSeenAt            TimestampMs
-	ExitedAt              *TimestampMs
-	SessionEpoch          uint64
+	SessionID             SessionId         `json:"session_id"`
+	Vendor                ClientVendor      `json:"vendor"`
+	Workspace             string            `json:"workspace"`
+	Description           *string           `json:"description"`
+	ConversationID        *string           `json:"conversation_id,omitempty"`
+	Metadata              map[string]string `json:"metadata,omitempty"`
+	SupportsClaudeChannel bool              `json:"supports_claude_channel"`
+	Mode                  RegisterMode      `json:"mode"`
+	RegisteredAt          TimestampMs       `json:"registered_at"`
+	LastSeenAt            TimestampMs       `json:"last_seen_at"`
+	ExitedAt              *TimestampMs      `json:"exited_at,omitempty"`
+	SessionEpoch          uint64            `json:"session_epoch"`
 }
 
 // Clone returns a deep copy of SessionRecord.
@@ -430,17 +450,17 @@ func (s SessionRecord) Clone() SessionRecord {
 
 // PeerSummary is a summary row returned by ListSessions.
 type PeerSummary struct {
-	SessionID             SessionId
-	Vendor                ClientVendor
-	Workspace             string
-	Description           *string
-	ConversationID        *string
-	Metadata              map[string]string
-	SupportsClaudeChannel bool
-	Mode                  RegisterMode
-	RegisteredAt          TimestampMs
-	LastSeenAt            TimestampMs
-	UnreadCount           int
+	SessionID             SessionId         `json:"session_id"`
+	Vendor                ClientVendor      `json:"vendor"`
+	Workspace             string            `json:"workspace"`
+	Description           *string           `json:"description"`
+	ConversationID        *string           `json:"conversation_id,omitempty"`
+	Metadata              map[string]string `json:"metadata,omitempty"`
+	SupportsClaudeChannel bool              `json:"supports_claude_channel"`
+	Mode                  RegisterMode      `json:"mode"`
+	RegisteredAt          TimestampMs       `json:"registered_at"`
+	LastSeenAt            TimestampMs       `json:"last_seen_at"`
+	UnreadCount           int               `json:"unread_count"`
 }
 
 // RegisterInput is the pure input to BrokerState.Register.

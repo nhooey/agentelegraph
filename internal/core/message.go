@@ -1,6 +1,9 @@
 package core
 
-import "math"
+import (
+	"encoding/json"
+	"math"
+)
 
 const (
 	// DefaultHistoryLimit is the default maximum number of messages returned by MessageHistory.
@@ -37,6 +40,111 @@ type MessageRecord struct {
 	OriginNode               *NodeId
 	OriginMessageID          *MessageId
 	EnvelopeID               *EnvelopeId
+}
+
+type messageRecordWire struct {
+	ID                       MessageId         `json:"id"`
+	FromSession              SessionId         `json:"from_session"`
+	ToSession                SessionId         `json:"to_session"`
+	ThreadID                 *string           `json:"thread_id,omitempty"`
+	IdempotencyKey           *IdempotencyKey   `json:"idempotency_key,omitempty"`
+	Body                     string            `json:"body"`
+	Metadata                 map[string]string `json:"metadata,omitempty"`
+	State                    DeliveryState     `json:"state"`
+	CreatedAt                TimestampMs       `json:"created_at"`
+	DeliveredAt              *TimestampMs      `json:"delivered_at,omitempty"`
+	RevokedAt                *TimestampMs      `json:"revoked_at,omitempty"`
+	AckState                 AckState          `json:"ack_state"`
+	AckUpdatedAtMs           *TimestampMs      `json:"ack_updated_at_ms,omitempty"`
+	AckNote                  *string           `json:"ack_note,omitempty"`
+	RequireAck               bool              `json:"require_ack"`
+	AckTimeoutSeconds        *uint64           `json:"ack_timeout_seconds,omitempty"`
+	AckDeadlineAtMs          *TimestampMs      `json:"ack_deadline_at_ms,omitempty"`
+	DeliveryAttempts         uint32            `json:"delivery_attempts"`
+	AckExpired               bool              `json:"ack_expired"`
+	UnreadAlertAt            *TimestampMs      `json:"unread_alert_at,omitempty"`
+	UnreadAlertSentAt        *TimestampMs      `json:"unread_alert_sent_at,omitempty"`
+	AckExpiryAlertSentAt     *TimestampMs      `json:"ack_expiry_alert_sent_at,omitempty"`
+	UnreadSurfacedAt         *TimestampMs      `json:"unread_surfaced_at,omitempty"`
+	UnreadResolvedNotifiedAt *TimestampMs      `json:"unread_resolved_notified_at,omitempty"`
+	OriginNode               *NodeId           `json:"origin_node,omitempty"`
+	OriginMessageID          *MessageId        `json:"origin_message_id,omitempty"`
+	EnvelopeID               *EnvelopeId       `json:"envelope_id,omitempty"`
+}
+
+// MarshalJSON serializes MessageRecord with snake_case keys and flattened delivery state/timestamps
+// matching the canonical wire schema.
+func (m MessageRecord) MarshalJSON() ([]byte, error) {
+	wire := messageRecordWire{
+		ID:                       m.ID,
+		FromSession:              m.FromSession,
+		ToSession:                m.ToSession,
+		ThreadID:                 m.ThreadID,
+		IdempotencyKey:           m.IdempotencyKey,
+		Body:                     m.Body,
+		Metadata:                 m.Metadata,
+		State:                    m.Status.State(),
+		CreatedAt:                m.CreatedAt,
+		DeliveredAt:              m.Status.DeliveredAt(),
+		RevokedAt:                m.Status.RevokedAt(),
+		AckState:                 m.AckState,
+		AckUpdatedAtMs:           m.AckUpdatedAtMs,
+		AckNote:                  m.AckNote,
+		RequireAck:               m.RequireAck,
+		AckTimeoutSeconds:        m.AckTimeoutSeconds,
+		AckDeadlineAtMs:          m.AckDeadlineAtMs,
+		DeliveryAttempts:         m.DeliveryAttempts,
+		AckExpired:               m.AckExpired,
+		UnreadAlertAt:            m.UnreadAlertAt,
+		UnreadAlertSentAt:        m.UnreadAlertSentAt,
+		AckExpiryAlertSentAt:     m.AckExpiryAlertSentAt,
+		UnreadSurfacedAt:         m.UnreadSurfacedAt,
+		UnreadResolvedNotifiedAt: m.UnreadResolvedNotifiedAt,
+		OriginNode:               m.OriginNode,
+		OriginMessageID:          m.OriginMessageID,
+		EnvelopeID:               m.EnvelopeID,
+	}
+	return json.Marshal(wire)
+}
+
+// UnmarshalJSON decodes a canonical wire MessageRecord JSON object.
+func (m *MessageRecord) UnmarshalJSON(data []byte) error {
+	var wire messageRecordWire
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	status, err := DeliveryStatusFromParts(wire.State, wire.DeliveredAt, wire.RevokedAt)
+	if err != nil {
+		return err
+	}
+	*m = MessageRecord{
+		ID:                       wire.ID,
+		FromSession:              wire.FromSession,
+		ToSession:                wire.ToSession,
+		ThreadID:                 wire.ThreadID,
+		IdempotencyKey:           wire.IdempotencyKey,
+		Body:                     wire.Body,
+		Metadata:                 wire.Metadata,
+		Status:                   status,
+		CreatedAt:                wire.CreatedAt,
+		AckState:                 wire.AckState,
+		AckUpdatedAtMs:           wire.AckUpdatedAtMs,
+		AckNote:                  wire.AckNote,
+		RequireAck:               wire.RequireAck,
+		AckTimeoutSeconds:        wire.AckTimeoutSeconds,
+		AckDeadlineAtMs:          wire.AckDeadlineAtMs,
+		DeliveryAttempts:         wire.DeliveryAttempts,
+		AckExpired:               wire.AckExpired,
+		UnreadAlertAt:            wire.UnreadAlertAt,
+		UnreadAlertSentAt:        wire.UnreadAlertSentAt,
+		AckExpiryAlertSentAt:     wire.AckExpiryAlertSentAt,
+		UnreadSurfacedAt:         wire.UnreadSurfacedAt,
+		UnreadResolvedNotifiedAt: wire.UnreadResolvedNotifiedAt,
+		OriginNode:               wire.OriginNode,
+		OriginMessageID:          wire.OriginMessageID,
+		EnvelopeID:               wire.EnvelopeID,
+	}
+	return nil
 }
 
 // Clone returns a deep copy of MessageRecord.

@@ -20,6 +20,8 @@ let
       ../schemas
       ../skills/agentelegraph/SKILL.md
       ../plugins
+      ../tests/conformance
+      ../tests/fixtures/launch
       ../nix/modules/launchd-agent.plist.in
     ];
   };
