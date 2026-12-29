@@ -245,6 +245,7 @@ type queryCLIOptions struct {
 	Sort           string
 	Limit          *int
 	NoBody         bool
+	IncludeArchive *bool
 	SessionID      string
 	SessionSecret  string
 	Verbose        bool
@@ -435,13 +436,14 @@ func buildDomainQuery(opts queryCLIOptions) (query.Query, error) {
 
 	includeBody := !opts.NoBody
 	q := query.Query{
-		View:        opts.View,
-		Sessions:    sessSel,
-		Messages:    msgFilter,
-		GroupBy:     groupByPtr,
-		Sort:        sortPtr,
-		Limit:       opts.Limit,
-		IncludeBody: &includeBody,
+		View:           opts.View,
+		Sessions:       sessSel,
+		Messages:       msgFilter,
+		GroupBy:        groupByPtr,
+		Sort:           sortPtr,
+		Limit:          opts.Limit,
+		IncludeBody:    &includeBody,
+		IncludeArchive: opts.IncludeArchive,
 	}
 	if err := q.Validate(); err != nil {
 		return query.Query{}, err
@@ -533,6 +535,10 @@ func newQueryCmd() *cobra.Command {
 				v := filter.Limit
 				limitPtr = &v
 			}
+			includeArchivePtr, err := filter.EffectiveIncludeArchive(cmd.Flags())
+			if err != nil {
+				return err
+			}
 			return runQueryCLI(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), &brokerArgs, queryCLIOptions{
 				View:           view,
 				From:           from,
@@ -559,6 +565,7 @@ func newQueryCmd() *cobra.Command {
 				Sort:           filter.Sort,
 				Limit:          limitPtr,
 				NoBody:         filter.NoBody,
+				IncludeArchive: includeArchivePtr,
 				SessionID:      auth.SessionID,
 				SessionSecret:  auth.SessionSecret,
 				Verbose:        verbose,
@@ -569,6 +576,7 @@ func newQueryCmd() *cobra.Command {
 	brokerArgs.AddFlags(cmd.Flags())
 	filter.AddFlags(cmd.Flags())
 	auth.AddFlags(cmd.Flags())
+	cmd.MarkFlagsMutuallyExclusive("include-archive", "no-archive")
 	cmd.Flags().StringVar(&from, "from", "", "Filter messages/threads by sender session ID or `*`/`?` glob")
 	cmd.Flags().StringVar(&session, "session", "", "Filter sessions by session ID or `*`/`?` glob")
 	cmd.Flags().StringVar(&conversationID, "conversation-id", "", "Filter sessions by harness conversation ID or `*`/`?` glob")
@@ -607,26 +615,31 @@ func newUnreadCmd() *cobra.Command {
 				v := filter.Limit
 				limitPtr = &v
 			}
+			includeArchivePtr, err := filter.EffectiveIncludeArchive(cmd.Flags())
+			if err != nil {
+				return err
+			}
 			return runQueryCLI(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), &brokerArgs, queryCLIOptions{
-				View:          query.QueryViewMessages,
-				From:          from,
-				To:            filter.To,
-				Thread:        filter.Thread,
-				State:         []string{"pending"},
-				Status:        filter.Status,
-				SenderStatus:  filter.SenderStatus,
-				AckState:      filter.AckState,
-				AckExpired:    ackExpPtr,
-				MinAge:        filter.MinAge,
-				MaxAge:        filter.MaxAge,
-				CreatedAfter:  filter.CreatedAfter,
-				CreatedBefore: filter.CreatedBefore,
-				Sort:          filter.Sort,
-				Limit:         limitPtr,
-				NoBody:        !includeBody,
-				SessionID:     auth.SessionID,
-				SessionSecret: auth.SessionSecret,
-				JSON:          auth.JSON,
+				View:           query.QueryViewMessages,
+				From:           from,
+				To:             filter.To,
+				Thread:         filter.Thread,
+				State:          []string{"pending"},
+				Status:         filter.Status,
+				SenderStatus:   filter.SenderStatus,
+				AckState:       filter.AckState,
+				AckExpired:     ackExpPtr,
+				MinAge:         filter.MinAge,
+				MaxAge:         filter.MaxAge,
+				CreatedAfter:   filter.CreatedAfter,
+				CreatedBefore:  filter.CreatedBefore,
+				Sort:           filter.Sort,
+				Limit:          limitPtr,
+				NoBody:         !includeBody,
+				IncludeArchive: includeArchivePtr,
+				SessionID:      auth.SessionID,
+				SessionSecret:  auth.SessionSecret,
+				JSON:           auth.JSON,
 			})
 		},
 	}
@@ -636,6 +649,7 @@ func newUnreadCmd() *cobra.Command {
 	cmd.Flags().StringVar(&from, "from", "", "Filter pending messages by sender session ID or `*`/`?` glob")
 	cmd.Flags().BoolVar(&includeBody, "include-body", false, "Include message bodies (requires caller session credentials)")
 	cmd.MarkFlagsMutuallyExclusive("include-body", "no-body")
+	cmd.MarkFlagsMutuallyExclusive("include-archive", "no-archive")
 	return cmd
 }
 
@@ -1574,6 +1588,11 @@ func newMessagesCmd() *cobra.Command {
 				filter.MinAge != "" || filter.MaxAge != "" || filter.CreatedAfter != "" ||
 				filter.CreatedBefore != "" || filter.Sort != "" || filter.NoBody
 
+			includeArchivePtr, err := filter.EffectiveIncludeArchive(cmd.Flags())
+			if err != nil {
+				return err
+			}
+
 			if usesUniformQuery {
 				fromFilter := from
 				callerSID := sessionID
@@ -1597,27 +1616,28 @@ func newMessagesCmd() *cobra.Command {
 					sincePtr = &v
 				}
 				return runQueryCLI(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), &brokerArgs, queryCLIOptions{
-					View:          query.QueryViewMessages,
-					From:          fromFilter,
-					To:            filter.To,
-					Peer:          peer,
-					Thread:        filter.Thread,
-					SinceID:       sincePtr,
-					State:         state,
-					Status:        filter.Status,
-					SenderStatus:  filter.SenderStatus,
-					AckState:      filter.AckState,
-					AckExpired:    ackExpPtr,
-					MinAge:        filter.MinAge,
-					MaxAge:        filter.MaxAge,
-					CreatedAfter:  filter.CreatedAfter,
-					CreatedBefore: filter.CreatedBefore,
-					Sort:          filter.Sort,
-					Limit:         limitPtr,
-					NoBody:        filter.NoBody,
-					SessionID:     callerSID,
-					SessionSecret: secret,
-					JSON:          jsonOut,
+					View:           query.QueryViewMessages,
+					From:           fromFilter,
+					To:             filter.To,
+					Peer:           peer,
+					Thread:         filter.Thread,
+					SinceID:        sincePtr,
+					State:          state,
+					Status:         filter.Status,
+					SenderStatus:   filter.SenderStatus,
+					AckState:       filter.AckState,
+					AckExpired:     ackExpPtr,
+					MinAge:         filter.MinAge,
+					MaxAge:         filter.MaxAge,
+					CreatedAfter:   filter.CreatedAfter,
+					CreatedBefore:  filter.CreatedBefore,
+					Sort:           filter.Sort,
+					Limit:          limitPtr,
+					NoBody:         filter.NoBody,
+					IncludeArchive: includeArchivePtr,
+					SessionID:      callerSID,
+					SessionSecret:  secret,
+					JSON:           jsonOut,
 				})
 			}
 
@@ -1661,11 +1681,12 @@ func newMessagesCmd() *cobra.Command {
 			}
 			includeBody := true
 			q := query.Query{
-				View:        query.QueryViewMessages,
-				Messages:    msgFilter,
-				Sort:        &sortOrder,
-				Limit:       limitPtr,
-				IncludeBody: &includeBody,
+				View:           query.QueryViewMessages,
+				Messages:       msgFilter,
+				Sort:           &sortOrder,
+				Limit:          limitPtr,
+				IncludeBody:    &includeBody,
+				IncludeArchive: includeArchivePtr,
 			}
 			if err := q.Validate(); err != nil {
 				return fmt.Errorf("messages error: %w", err)
@@ -1709,6 +1730,7 @@ func newMessagesCmd() *cobra.Command {
 	cmd.Flags().StringVar(&secret, "session-secret", "", "Alias for --secret")
 	_ = cmd.Flags().MarkHidden("session-secret")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Output raw JSON from /messages or POST /query")
+	cmd.MarkFlagsMutuallyExclusive("include-archive", "no-archive")
 	return cmd
 }
 
