@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: approved
 needs:
   - active-bbolt-store-and-sqlite-migration-goal
   - retention-policy-and-archive-engine-goal
@@ -20,14 +20,6 @@ Confine `modernc.org/sqlite` strictly to a one-time `broker.sqlite3` (`0001`–`
 | Handing off months of broker history to an external audit database and reclaiming local disk space requires custom ad-hoc scripts | `agentelegraph archive {status,run,export,purge}` streams idempotent CloudEvents 1.0 or canonical JSONL records with original UUIDv7 `id` and RFC 3339ns UTC `time` and safely deletes exported partitions while the daemon degrades cleanly to active state |
 
 **Scope:** Storage engine replacement and tiered archival · Targets `nhooey/agentelegraph` (`internal/storage/bbolt/`, `internal/storage/migrate/`, `internal/storage/archive/`, `internal/storage/tiered/`, `internal/core/retention/`, `internal/core/query/`, `config/go-extensions.{yaml,schema.yaml}`, `cmd/agentelegraph/`, `nix/modules/`, `tests/nspawn/`, and `docs/`) · Hard constraints: `CGO_ENABLED=0` single binary, `BrokerStore` interface parity with `InMemoryStore`, `0o700`/`0o600` file permissions, zero external consumer coupling, zero data loss across `SIGKILL` or mid-archive crashes, and graceful degradation when archive files are absent.
-
-## Decisions needed
-
-| Decision | Recommended default | Blocks | Details in `_1-decisions.md` |
-| --- | --- | --- | --- |
-| `bbolt` value serialization codec | Deterministic stdlib `encoding/json` (`v1` envelope) | `active-bbolt-store-and-sqlite-migration-goal` | [Active store record codec: JSON vs. CBOR or msgpack](_1-decisions.md#active-store-record-codec-json-vs-cbor-or-msgpack) |
-| User-defined retention rule expressiveness | Pure declarative rule list (`min_age`, `max_age`, size/count watermarks, `mode: "any" \| "all"`, optional `rules`) validated at config load | `retention-policy-and-archive-engine-goal` | [Retention policy rules: declarative rule list vs. expression engine](_1-decisions.md#retention-policy-rules-declarative-rule-list-vs-expression-engine) |
-| Sealed archive partition on-disk format | `zstd`-compressed canonical NDJSON (`archive/YYYY-MM.ndjson.zst`) with companion `YYYY-MM.meta.json` manifest | `retention-policy-and-archive-engine-goal` | [Archive on-disk format: zstd NDJSON vs. read-only bbolt partitions](_1-decisions.md#archive-on-disk-format-zstd-ndjson-vs-read-only-bbolt-partitions) |
 
 ## Desired state
 
@@ -82,4 +74,4 @@ flowchart LR
 | 03 Transparent querying and archive CLI | `internal/storage/tiered/` merged read path (`include_archive`, partition pruning, immutability, graceful deletion) and `agentelegraph archive {status,run,export,purge}` | [03 Transparent querying and archive CLI](03%20Transparent%20querying%20and%20archive%20CLI/_0-overview.md) |
 | 04 Plan 18 integration and SQLite retirement | Go daemon wiring, Nix module `storage.archive` options, `federation-nspawn-go` `bbolt` chaos parity, docs, and retiring runtime `internal/storage/sqlite/` | [04 Plan 18 integration and SQLite retirement](04%20Plan%2018%20integration%20and%20SQLite%20retirement/_0-overview.md) |
 
-- **Settled ADRs, open design trade-offs, and reuse-ladder verification:** [`_1-decisions.md`](_1-decisions.md)
+- **Settled ADRs, alternatives considered, and reuse-ladder verification:** [`_1-decisions.md`](_1-decisions.md)

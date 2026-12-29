@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: approved
 needs:
   - bbolt-active-store-and-codec
   - retention-policy-config-and-pure-evaluator
@@ -10,7 +10,7 @@ touches:
   - internal/storage/archive/manifest.go
   - internal/storage/archive/sweeper.go
   - internal/storage/archive/archive_test.go
-observed-commit: 6209446
+observed-commit: 681c256
 ---
 
 # Partitioned archive writer and compaction sweeper

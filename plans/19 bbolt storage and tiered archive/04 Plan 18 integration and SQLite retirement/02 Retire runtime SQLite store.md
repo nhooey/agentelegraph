@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: approved
 needs:
   - rapid-differential-crash-and-compaction-suite
   - daemon-wiring-and-nspawn-chaos-bbolt-parity

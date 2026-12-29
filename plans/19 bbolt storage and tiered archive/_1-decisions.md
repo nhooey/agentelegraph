@@ -8,9 +8,9 @@ Every non-trivial Go sub-capability was live-verified against official package r
 | --- | --- | --- | --- |
 | Embedded ACID key-value active store and compaction | 4 | `go.etcd.io/bbolt` `v1.4.4` (MIT) | `bbolt.Open(path, 0o600, opts)`, `(*bbolt.DB).Update`, `(*bbolt.DB).View`, `(*bbolt.Tx).CreateBucketIfNotExists`, `(*bbolt.Tx).Bucket`, `(*bbolt.Bucket).Cursor`, `bbolt.Compact(dst, src, txMaxSize)`, `(*bbolt.Tx).WriteTo(w io.Writer)` |
 | Streaming Zstandard compression for sealed monthly archives | 4 | `github.com/klauspost/compress/zstd` `v1.18.7` (BSD-3-Clause) | `zstd.NewWriter(w, zstd.WithEncoderLevel(...))`, `(*zstd.Encoder).Write`, `(*zstd.Encoder).Close`, `zstd.NewReader(r, zstd.WithDecoderLowmem(true))`, `(*zstd.Decoder).Read`, `(*zstd.Decoder).Close` |
-| Active record serialization (recommended default) | 1 | Go standard library `encoding/json` | `json.Marshal`, `json.Unmarshal` over versioned Go persistence DTOs |
+| Active record serialization (selected) | 1 | Go standard library `encoding/json` | `json.Marshal`, `json.Unmarshal` over versioned Go persistence DTOs |
 | Alternative binary record serialization (evaluated) | 4 | `github.com/fxamacker/cbor/v2` `v2.10` (MIT) / `github.com/vmihailenco/msgpack/v5` `v5.4.1` (BSD-2-Clause) | `cbor.EncOptions{Sort: cbor.SortCoreDeterministic}.EncMode()`, `cbor.Marshal`, `cbor.Unmarshal` / `msgpack.Marshal`, `msgpack.Unmarshal` |
-| Retention rule validation and glob matching (recommended default) | 2 / 4 | Existing `github.com/santhosh-tekuri/jsonschema/v6` `v6.0.3` (Apache-2.0) + `github.com/gobwas/glob` `v1.1.0` (MIT) | `(*jsonschema.Schema).Validate`, `glob.Compile(pattern)`, `(*glob.Pattern).Match` |
+| Retention rule validation and glob matching (selected) | 2 / 4 | Existing `github.com/santhosh-tekuri/jsonschema/v6` `v6.0.3` (Apache-2.0) + `github.com/gobwas/glob` `v1.1.0` (MIT) | `(*jsonschema.Schema).Validate`, `glob.Compile(pattern)`, `(*glob.Pattern).Match` |
 | Alternative user-defined expression engines (evaluated) | 4 | `github.com/expr-lang/expr` `v1.17.7` (MIT) / `github.com/google/cel-go` `v0.31.0` (Apache-2.0 / BSD-3-Clause) | `expr.Compile(code, expr.Env(env), expr.AsBool())`, `expr.Run(program, env)` / `cel.NewEnv`, `(*cel.Env).Compile`, `(*cel.Env).Program` |
 | One-time legacy `broker.sqlite3` (`0001`–`0017`) upgrade reader | 2 / 4 | Existing `modernc.org/sqlite` `v1.64.0` (BSD-3-Clause) confined to `internal/storage/migrate/` | `database/sql.Open("sqlite", "file:...?mode=ro&_pragma=busy_timeout(5000)")`, `(*sql.DB).Query` |
 | CloudEvents 1.0 export envelope and UUIDv7 generation | 2 | Existing `internal/eventlog` (`github.com/google/uuid` `v1.6.0`, BSD-3-Clause) | `eventlog.NewBuilder`, `(*eventlog.Builder).Build`, `eventlog.Envelope.MarshalNDJSON`, `eventlog.NewUUIDv7At`, `eventlog.FormatTimestamp` |
@@ -39,8 +39,7 @@ Every non-trivial Go sub-capability was live-verified against official package r
 
 ## Active store record codec: JSON vs. CBOR or msgpack
 
-- **Status:** Open (blocks `active-bbolt-store-and-sqlite-migration-goal`).
-- **Recommended default:** Deterministic stdlib `encoding/json` inside a versioned persistence wrapper (`format_version: 1` stored in the `meta` bucket).
+- **Decision:** Use deterministic stdlib `encoding/json` inside a versioned `v1` persistence envelope (`format_version: 1` stored in the `meta` bucket).
 - **Drivers:** Zero additional third-party dependencies, deterministic key ordering for Go structs and sorted maps, instant human inspectability for debugging/recovery (`bbolt` dump tools), and negligible encode/decode overhead at broker message rates (sub-millisecond per mutation; full reload of 50,000 messages takes `< 150 ms`).
 
 ### Alternatives Considered
@@ -50,8 +49,7 @@ Every non-trivial Go sub-capability was live-verified against official package r
 
 ## Retention policy rules: declarative rule list vs. expression engine
 
-- **Status:** Open (blocks `retention-policy-and-archive-engine-goal`).
-- **Recommended default:** Pure declarative `storage.archive` thresholds (`min_age`, `max_age`, `max_active_bytes`, `max_active_messages`, `target_ratio`, `mode: "any" | "all"`) plus an optional ordered `rules:` list (`[{when_age, when_size_bytes, when_count, match_session, match_thread}]`) validated strictly at config load against `config/go-extensions.schema.yaml` using existing `santhosh-tekuri/jsonschema/v6` (`v6.0.3`) and `gobwas/glob` (`v1.1.0`).
+- **Decision:** Use the schema-validated declarative rule list (`storage.archive` thresholds `min_age`, `max_age`, `max_active_bytes`, `max_active_messages`, `target_ratio`, `mode: "any" | "all"` plus an optional ordered `rules:` list `[{when_age, when_size_bytes, when_count, match_session, match_thread}]`) validated strictly at config load against `config/go-extensions.schema.yaml` using `santhosh-tekuri/jsonschema/v6` (`v6.0.3`) and `gobwas/glob` (`v1.1.0`).
 - **Drivers:** Zero new dependencies, guaranteed linear-time non-Turing-complete evaluation, zero risk of expression DoS or runtime type errors, instant fail-fast validation on daemon startup, and full expressiveness for every practical agent-broker policy (global age/size/count watermarks plus per-session or per-thread retention overrides).
 
 ### Alternatives Considered
@@ -62,8 +60,7 @@ Every non-trivial Go sub-capability was live-verified against official package r
 
 ## Archive on-disk format: zstd NDJSON vs. read-only bbolt partitions
 
-- **Status:** Open (blocks `retention-policy-and-archive-engine-goal`).
-- **Recommended default:** Sealed monthly `zstd`-compressed canonical NDJSON partitions (`archive/YYYY-MM.ndjson.zst` via `github.com/klauspost/compress/zstd` `v1.18.7`) paired with a companion `archive/YYYY-MM.meta.json` summary manifest, stored with `0o700` directory and `0o600` file permissions.
+- **Decision:** Use sealed monthly `zstd`-compressed canonical NDJSON partitions (`archive/YYYY-MM.ndjson.zst` via `github.com/klauspost/compress/zstd` `v1.18.7`) paired with companion `archive/YYYY-MM.meta.json` summary manifests, stored with `0o700` directory and `0o600` file permissions.
 - **Drivers:** Achieves 5–10x compression on agent text payloads (far smaller than uncompressed B+ tree pages), streams directly into `agentelegraph archive export` and external audit pipelines with zero format translation, supports `O(1)` time-range and ID-range partition pruning via `YYYY-MM.meta.json`, and keeps every archived record self-describing with original UUIDv7 `id` and RFC 3339ns UTC `time`.
 
 ### Alternatives Considered

@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: approved
 needs:
   - bbolt-active-store-and-codec
   - one-time-sqlite-to-bbolt-migration
