@@ -1,5 +1,6 @@
 ---
-state: approved
+state: dropped
+superseded-by: 19 bbolt storage and tiered archive/rapid-differential-crash-and-compaction-suite
 needs:
   - pure-go-sqlite-store-and-0001-0017-migration-parity
 touches:

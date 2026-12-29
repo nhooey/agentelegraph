@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - active-bbolt-store-and-sqlite-migration-goal
   - retention-policy-and-archive-engine-goal

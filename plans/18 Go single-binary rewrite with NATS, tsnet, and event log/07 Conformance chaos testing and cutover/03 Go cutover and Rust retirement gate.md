@@ -1,7 +1,7 @@
 ---
 state: proposed
 needs:
-  - rapid-property-based-differential-test-suite
+  - 19 bbolt storage and tiered archive/rapid-differential-crash-and-compaction-suite
   - live-mux-agent-and-nspawn-chaos-integration-parity
 ---
 

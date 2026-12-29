@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - daemon-wiring-and-nspawn-chaos-bbolt-parity
   - retire-runtime-sqlite-store

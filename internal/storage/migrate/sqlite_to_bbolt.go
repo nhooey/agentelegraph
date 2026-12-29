@@ -24,15 +24,17 @@ import (
 	"github.com/nhooey/agentelegraph/internal/core"
 	"github.com/nhooey/agentelegraph/internal/storage"
 	"github.com/nhooey/agentelegraph/internal/storage/bbolt"
-	"github.com/nhooey/agentelegraph/internal/storage/sqlite"
 )
+
+// LatestSchemaVersion is the highest legacy SQLite schema version supported by the importer.
+const LatestSchemaVersion int64 = 17
 
 const (
 	sqliteDriverName           = "sqlite"
 	defaultSqliteBusyTimeoutMs = 5000
 	defaultBboltVerifyTimeout  = 5 * time.Second
 	supportedMinSchemaVersion  = 0
-	supportedMaxSchemaVersion  = sqlite.LatestSchemaVersion
+	supportedMaxSchemaVersion  = LatestSchemaVersion
 )
 
 // ErrDestinationExists is returned when the target bbolt file already exists and Force is false.

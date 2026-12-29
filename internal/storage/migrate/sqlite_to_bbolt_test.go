@@ -17,7 +17,6 @@ import (
 	"github.com/nhooey/agentelegraph/internal/core/query"
 	"github.com/nhooey/agentelegraph/internal/storage"
 	"github.com/nhooey/agentelegraph/internal/storage/bbolt"
-	"github.com/nhooey/agentelegraph/internal/storage/sqlite"
 )
 
 func mustSessionID(t *testing.T, raw string) core.SessionId {
@@ -100,6 +99,7 @@ func fileSHA256(t *testing.T, path string) [32]byte {
 
 type fixtureInfo struct {
 	srcPath        string
+	refStore       *storage.InMemoryStore
 	alice          core.SessionId
 	bob            core.SessionId
 	carol          core.SessionId
@@ -117,10 +117,7 @@ func buildPopulatedSqliteFixture(t *testing.T, dir string) fixtureInfo {
 	t.Helper()
 
 	srcPath := filepath.Join(dir, "broker.sqlite3")
-	store, err := sqlite.Open(srcPath, 5000, config.SqliteSynchronousFull)
-	if err != nil {
-		t.Fatalf("sqlite.Open: %v", err)
-	}
+	store := storage.NewInMemoryStore()
 
 	alice := mustSessionID(t, "alice-session")
 	bob := mustSessionID(t, "bob-session")
@@ -212,13 +209,14 @@ func buildPopulatedSqliteFixture(t *testing.T, dir string) fixtureInfo {
 	if _, err := store.DrainUnread(alice, t2, core.RedeliveryPolicy{}); err != nil {
 		t.Fatalf("DrainUnread alice: %v", err)
 	}
-	if _, err := store.AckMessage(core.AckMessageInput{
+	ackRes, err := store.AckMessage(core.AckMessageInput{
 		CallerSession: alice,
 		MessageID:     msgAck.Message.ID,
 		Status:        core.AckStatusStarted,
 		Note:          strPtr("working on it"),
 		Now:           t3,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("AckMessage: %v", err)
 	}
 
@@ -275,11 +273,12 @@ func buildPopulatedSqliteFixture(t *testing.T, dir string) fixtureInfo {
 	}); err != nil {
 		t.Fatalf("IngestFederatedMessage: %v", err)
 	}
-	if _, err := store.ApplyFederatedDeliveryReceipt(storage.ApplyFederatedDeliveryReceiptInput{
+	fedInReceipt, err := store.ApplyFederatedDeliveryReceipt(storage.ApplyFederatedDeliveryReceiptInput{
 		OriginNode:  originNode,
 		EnvelopeID:  inboundEnv,
 		DeliveredAt: t4,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("ApplyFederatedDeliveryReceipt: %v", err)
 	}
 
@@ -306,16 +305,101 @@ func buildPopulatedSqliteFixture(t *testing.T, dir string) fixtureInfo {
 	// Advance sqlite_sequence ahead of max(id) to verify monotonic next_message_id preservation
 	// even when higher message IDs were previously pruned.
 	const bumpedSeq int64 = 25
-	if _, err := store.DB().Exec("UPDATE sqlite_sequence SET seq = ? WHERE name = 'messages'", bumpedSeq); err != nil {
-		t.Fatalf("bump sqlite_sequence: %v", err)
-	}
 
-	if err := store.Close(); err != nil {
-		t.Fatalf("close fixture sqlite store: %v", err)
+	// Mirror the exact InMemoryStore state into a schema-v17 SQLite fixture database.
+	if err := SeedLegacySqliteDB(srcPath, func(db *sql.DB) error {
+		if _, err := db.Exec(`
+			INSERT INTO sessions (
+				session_id, vendor, workspace, description, conversation_id, metadata_json,
+				supports_claude_channel, mode, registered_at_ms, last_seen_at_ms, exited_at_ms,
+				session_epoch, session_secret
+			) VALUES
+				(?, 'claude', '/workspace/alpha', 'Alice primary', 'conv-alice-1', '{"role":"lead","team":"core"}', 1, 'listen', ?, ?, NULL, ?, ?),
+				(?, 'codex', '/workspace/beta', 'Bob worker', NULL, '{"role":"worker"}', 0, 'on-demand', ?, ?, NULL, ?, ?),
+				(?, 'opencode', '/workspace/gamma', NULL, NULL, '{}', 0, 'send-only', ?, ?, ?, 1, ?)
+		`,
+			alice.String(), t0.Int64(), t3.Int64(), regAlice.Session.SessionEpoch, regAlice.SessionSecret.Expose(),
+			bob.String(), t0.Int64(), t1.Int64(), regBob.Session.SessionEpoch, regBob.SessionSecret.Expose(),
+			carol.String(), t0.Int64(), t1.Int64(), t1.Int64(), carolSecret.Expose(),
+		); err != nil {
+			return err
+		}
+
+		var ackDeadlineMs any
+		if ackRes.AckDeadlineAtMs != nil {
+			ackDeadlineMs = ackRes.AckDeadlineAtMs.Int64()
+		}
+		var fedInDeadlineMs any
+		if fedInReceipt.Message.AckDeadlineAtMs != nil {
+			fedInDeadlineMs = fedInReceipt.Message.AckDeadlineAtMs.Int64()
+		}
+		if _, err := db.Exec(`
+			INSERT INTO messages (
+				id, from_session, to_session, thread_id, idempotency_key, body, metadata_json,
+				delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
+				ack_state, ack_updated_at_ms, ack_note, require_ack, ack_timeout_seconds, ack_deadline_at_ms,
+				delivery_attempts, unread_alert_at_ms, unread_alert_sent_at_ms, ack_expiry_alert_sent_at_ms,
+				unread_surfaced_at_ms, unread_resolved_notified_at_ms,
+				origin_node, origin_message_id, envelope_id
+			) VALUES
+				(1, ?, ?, 'thread-alpha', 'idem-pending-1', 'pending body with metadata', '{"priority":"high"}',
+				 'pending', ?, NULL, NULL,
+				 'unacked', NULL, NULL, 0, NULL, NULL,
+				 0, ?, NULL, NULL, ?, NULL,
+				 NULL, NULL, NULL),
+				(2, ?, ?, 'thread-ack', NULL, 'please acknowledge this task', '{}',
+				 'delivered', ?, ?, NULL,
+				 'started', ?, 'working on it', 1, 120, ?,
+				 1, NULL, NULL, NULL, NULL, NULL,
+				 NULL, NULL, NULL),
+				(3, ?, ?, 'thread-revoked', NULL, 'retract this message', '{}',
+				 'revoked', ?, NULL, ?,
+				 'unacked', NULL, NULL, 0, NULL, NULL,
+				 0, NULL, NULL, NULL, NULL, NULL,
+				 NULL, NULL, NULL),
+				(4, ?, 'remote-peer', 'fed-out', NULL, 'queued outbound federated payload', '{"hop":"relay-1"}',
+				 'queued_for_peer', ?, NULL, NULL,
+				 'unacked', NULL, NULL, 1, 90, NULL,
+				 0, NULL, NULL, NULL, NULL, NULL,
+				 ?, NULL, ?),
+				(5, 'remote-sender', ?, 'fed-in', NULL, 'inbound federated payload', '{}',
+				 'delivered', ?, ?, NULL,
+				 'unacked', NULL, NULL, 1, 60, ?,
+				 1, NULL, NULL, NULL, NULL, NULL,
+				 ?, 42, ?)
+		`,
+			alice.String(), bob.String(), t1.Int64(), unreadAlertAt.Int64(), t2.Int64(),
+			bob.String(), alice.String(), t1.Int64(), t2.Int64(), t3.Int64(), ackDeadlineMs,
+			alice.String(), bob.String(), t1.Int64(), t2.Int64(),
+			alice.String(), t2.Int64(), originNode.String(), outboundEnv.String(),
+			bob.String(), t3.Int64(), t4.Int64(), fedInDeadlineMs, originNode.String(), inboundEnv.String(),
+		); err != nil {
+			return err
+		}
+
+		if _, err := db.Exec(`
+			INSERT INTO mcp_sessions (mcp_session_id, initialize_params_json, bound_session_id, session_epoch, updated_at_ms)
+			VALUES
+				('mcp-alice-1', '{"protocolVersion":"2025-03-26","clientInfo":{"name":"claude"}}', ?, ?, ?),
+				('mcp-detached-1', '{"protocolVersion":"2025-03-26","clientInfo":{"name":"probe"}}', NULL, ?, ?)
+		`,
+			alice.String(), regAlice.Session.SessionEpoch, t3.Int64(),
+			core.DefaultSessionEpoch, t2.Int64(),
+		); err != nil {
+			return err
+		}
+
+		if _, err := db.Exec("UPDATE sqlite_sequence SET seq = ? WHERE name = 'messages'", bumpedSeq); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("SeedLegacySqliteDB: %v", err)
 	}
 
 	return fixtureInfo{
 		srcPath:        srcPath,
+		refStore:       store,
 		alice:          alice,
 		bob:            bob,
 		carol:          carol,
@@ -335,64 +419,57 @@ func TestMigrateSqliteToBboltFullParity(t *testing.T) {
 	fx := buildPopulatedSqliteFixture(t, dir)
 	dstPath := filepath.Join(dir, "nested", "broker.bbolt")
 
-	// Capture baseline BrokerStore query outputs from SQLite before closing it.
-	sqliteStore, err := sqlite.Open(fx.srcPath, 5000, config.SqliteSynchronousFull)
-	if err != nil {
-		t.Fatalf("reopen sqlite fixture: %v", err)
-	}
+	// Capture baseline BrokerStore query outputs from the reference InMemoryStore.
+	refStore := fx.refStore
 
 	const ttl uint64 = 3600
-	wantSessions, err := sqliteStore.ListSessions(fx.now, ttl)
+	wantSessions, err := refStore.ListSessions(fx.now, ttl)
 	if err != nil {
-		t.Fatalf("sqlite ListSessions: %v", err)
+		t.Fatalf("refStore ListSessions: %v", err)
 	}
-	wantAliceMsgs, err := sqliteStore.ListMessages(core.MessageHistoryQuery{
+	wantAliceMsgs, err := refStore.ListMessages(core.MessageHistoryQuery{
 		CallerSession: fx.alice,
 		Limit:         100,
 	})
 	if err != nil {
-		t.Fatalf("sqlite ListMessages(alice): %v", err)
+		t.Fatalf("refStore ListMessages(alice): %v", err)
 	}
-	wantBobMsgs, err := sqliteStore.ListMessages(core.MessageHistoryQuery{
+	wantBobMsgs, err := refStore.ListMessages(core.MessageHistoryQuery{
 		CallerSession: fx.bob,
 		Limit:         100,
 	})
 	if err != nil {
-		t.Fatalf("sqlite ListMessages(bob): %v", err)
+		t.Fatalf("refStore ListMessages(bob): %v", err)
 	}
 	qCtx := query.StorageQueryContext{
 		Now:               fx.now,
 		DefaultTTLSeconds: ttl,
 		CallerSession:     &fx.alice,
 	}
-	wantQueryMsgs, err := sqliteStore.Query(query.Query{
+	wantQueryMsgs, err := refStore.Query(query.Query{
 		View:        query.QueryViewMessages,
 		IncludeBody: boolPtr(true),
 	}, qCtx)
 	if err != nil {
-		t.Fatalf("sqlite Query(messages): %v", err)
+		t.Fatalf("refStore Query(messages): %v", err)
 	}
-	wantQuerySessions, err := sqliteStore.Query(query.Query{
+	wantQuerySessions, err := refStore.Query(query.Query{
 		View: query.QueryViewSessions,
 	}, qCtx)
 	if err != nil {
-		t.Fatalf("sqlite Query(sessions): %v", err)
+		t.Fatalf("refStore Query(sessions): %v", err)
 	}
-	wantMcpAlice, err := sqliteStore.LoadMcpSession("mcp-alice-1")
+	wantMcpAlice, err := refStore.LoadMcpSession("mcp-alice-1")
 	if err != nil {
-		t.Fatalf("sqlite LoadMcpSession(alice): %v", err)
+		t.Fatalf("refStore LoadMcpSession(alice): %v", err)
 	}
-	wantMcpDetached, err := sqliteStore.LoadMcpSession("mcp-detached-1")
+	wantMcpDetached, err := refStore.LoadMcpSession("mcp-detached-1")
 	if err != nil {
-		t.Fatalf("sqlite LoadMcpSession(detached): %v", err)
+		t.Fatalf("refStore LoadMcpSession(detached): %v", err)
 	}
-	wantBoundCount, err := sqliteStore.CountMcpSessionsForBinding(fx.alice, wantMcpAlice.SessionEpoch)
+	wantBoundCount, err := refStore.CountMcpSessionsForBinding(fx.alice, wantMcpAlice.SessionEpoch)
 	if err != nil {
-		t.Fatalf("sqlite CountMcpSessionsForBinding: %v", err)
-	}
-
-	if err := sqliteStore.Close(); err != nil {
-		t.Fatalf("close sqlite store: %v", err)
+		t.Fatalf("refStore CountMcpSessionsForBinding: %v", err)
 	}
 
 	srcHashBefore := fileSHA256(t, fx.srcPath)
@@ -405,8 +482,8 @@ func TestMigrateSqliteToBboltFullParity(t *testing.T) {
 		t.Fatalf("MigrateSqliteToBbolt: %v", err)
 	}
 
-	if summary.SchemaVersion != sqlite.LatestSchemaVersion {
-		t.Fatalf("expected schema_version %d, got %d", sqlite.LatestSchemaVersion, summary.SchemaVersion)
+	if summary.SchemaVersion != LatestSchemaVersion {
+		t.Fatalf("expected schema_version %d, got %d", LatestSchemaVersion, summary.SchemaVersion)
 	}
 	if summary.Sessions != 3 || summary.SessionSecrets != 3 {
 		t.Fatalf("unexpected session counts: %+v", summary)
