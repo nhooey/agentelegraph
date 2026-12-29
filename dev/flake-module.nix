@@ -84,6 +84,13 @@
           federation-nspawn = import ./tests/federation-nspawn.nix {
             inherit pkgs agentelegraph;
             nixosModule = self.nixosModules.agentelegraph;
+            transport = "http";
+          };
+          federation-nspawn-go = import ./tests/federation-nspawn.nix {
+            inherit pkgs;
+            agentelegraph = self.packages.${system}.agentelegraph-go;
+            nixosModule = self.nixosModules.agentelegraph;
+            transport = "nats";
           };
         };
       };

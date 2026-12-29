@@ -111,6 +111,43 @@ let
       && (if hasPrefix "[" authority then validIpv6Authority else validHostAuthority)
     );
 
+  isValidLeafUrl =
+    raw:
+    hasNoWhitespaceOrControl raw
+    && (
+      let
+        schemeMatch = builtins.match "(nats|tls)://(.*)" raw;
+        rest = if schemeMatch == null then "" else builtins.elemAt schemeMatch 1;
+        hasForbiddenChars =
+          hasInfix "/" rest || hasInfix "?" rest || hasInfix "#" rest || hasInfix "\\" rest;
+        hasUserinfo = hasInfix "@" rest;
+        ipv6Match = builtins.match "([0-9A-Fa-f:.]+)]:([0-9]+)" (lib.removePrefix "[" rest);
+        hostPortMatch = builtins.match "([A-Za-z0-9.-]+):([0-9]+)" rest;
+        validIpv6Authority =
+          ipv6Match != null
+          && hasInfix ":" (builtins.elemAt ipv6Match 0)
+          && isValidPortStr (builtins.elemAt ipv6Match 1);
+        validHostAuthority =
+          !(hasInfix "[" rest)
+          && !(hasInfix "]" rest)
+          && hostPortMatch != null
+          && (
+            let
+              host = builtins.elemAt hostPortMatch 0;
+              portCapture = builtins.elemAt hostPortMatch 1;
+            in
+            builtins.match "[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?" host != null && isValidPortStr portCapture
+          );
+      in
+      schemeMatch != null
+      && !hasForbiddenChars
+      && rest != ""
+      && !hasUserinfo
+      && (if hasPrefix "[" rest then validIpv6Authority else validHostAuthority)
+    );
+
+  isValidStreamName = value: builtins.isString value && builtins.match "[A-Za-z0-9_-]+" value != null;
+
   isValidOrigin =
     raw:
     hasNoWhitespaceOrControl raw
@@ -301,6 +338,12 @@ let
       url = mkOption {
         type = types.str;
         description = "Base http:// or https:// endpoint URL of the remote peer broker (no embedded credentials, query, or fragment).";
+      };
+
+      leafUrl = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Optional explicit NATS Leaf Node dial URL (nats://host:port or tls://host:port; no embedded credentials, path, query, or fragment).";
       };
 
       secretEnv = mkOption {
@@ -498,6 +541,9 @@ let
     {
       inherit (peer) url;
     }
+    // optionalAttrs ((peer.leafUrl or null) != null) {
+      leaf_url = peer.leafUrl;
+    }
     // optionalAttrs (peer.secretEnv != null) {
       secret_env = peer.secretEnv;
     }
@@ -514,8 +560,26 @@ let
       relay_for_nodes = peer.relayForNodes;
     };
 
+  renderFederationNats =
+    nats:
+    optionalAttrs ((nats.leafPort or null) != null) {
+      leaf_port = nats.leafPort;
+    }
+    // optionalAttrs ((nats.storeDir or null) != null) {
+      store_dir = toString nats.storeDir;
+    }
+    // optionalAttrs ((nats.maxBytes or null) != null) {
+      max_bytes = nats.maxBytes;
+    }
+    // optionalAttrs ((nats.dupWindowSeconds or null) != null) {
+      dup_window_seconds = nats.dupWindowSeconds;
+    };
+
   renderFederation =
     federation:
+    let
+      renderedNats = renderFederationNats (federation.nats or { });
+    in
     optionalAttrs (federation.mode != null) {
       inherit (federation) mode;
     }
@@ -539,6 +603,106 @@ let
     }
     // optionalAttrs (federation.relayPullIntervalSeconds != null) {
       relay_pull_interval_seconds = federation.relayPullIntervalSeconds;
+    }
+    // optionalAttrs (renderedNats != { }) {
+      nats = renderedNats;
+    };
+
+  renderTailscale =
+    tailscale:
+    optionalAttrs (tailscale.enabled or false) {
+      enabled = true;
+    }
+    // optionalAttrs ((tailscale.hostname or null) != null) {
+      inherit (tailscale) hostname;
+    }
+    // optionalAttrs ((tailscale.stateDir or null) != null) {
+      state_dir = toString tailscale.stateDir;
+    }
+    // optionalAttrs ((tailscale.authKeyEnv or null) != null) {
+      auth_key_env = tailscale.authKeyEnv;
+    }
+    // optionalAttrs ((tailscale.authKeyFile or null) != null) {
+      auth_key_file = toString tailscale.authKeyFile;
+    }
+    // optionalAttrs ((tailscale.ephemeral or null) != null) {
+      inherit (tailscale) ephemeral;
+    }
+    // optionalAttrs ((tailscale.controlUrl or null) != null) {
+      control_url = tailscale.controlUrl;
+    }
+    // optionalAttrs ((tailscale.serveHttp or null) != null) {
+      serve_http = tailscale.serveHttp;
+    }
+    // optionalAttrs ((tailscale.serveTls or null) != null) {
+      serve_tls = tailscale.serveTls;
+    }
+    // optionalAttrs ((tailscale.grantCapability or null) != null) {
+      grant_capability = tailscale.grantCapability;
+    };
+
+  renderEventLogFileSink =
+    sink:
+    optionalAttrs ((sink.enabled or null) != null) {
+      inherit (sink) enabled;
+    }
+    // optionalAttrs ((sink.path or null) != null) {
+      path = toString sink.path;
+    }
+    // optionalAttrs ((sink.maxSizeMb or null) != null) {
+      max_size_mb = sink.maxSizeMb;
+    }
+    // optionalAttrs ((sink.maxBackups or null) != null) {
+      max_backups = sink.maxBackups;
+    }
+    // optionalAttrs ((sink.maxAgeDays or null) != null) {
+      max_age_days = sink.maxAgeDays;
+    };
+
+  renderEventLogStdoutSink =
+    sink:
+    optionalAttrs ((sink.enabled or null) != null) {
+      inherit (sink) enabled;
+    };
+
+  renderEventLogNatsSink =
+    sink:
+    optionalAttrs ((sink.enabled or null) != null) {
+      inherit (sink) enabled;
+    }
+    // optionalAttrs ((sink.stream or null) != null) {
+      inherit (sink) stream;
+    }
+    // optionalAttrs ((sink.maxAgeHours or null) != null) {
+      max_age_hours = sink.maxAgeHours;
+    }
+    // optionalAttrs ((sink.maxBytes or null) != null) {
+      max_bytes = sink.maxBytes;
+    };
+
+  renderEventLog =
+    eventLog:
+    let
+      sinks = eventLog.sinks or { };
+      renderedFile = renderEventLogFileSink (sinks.file or { });
+      renderedStdout = renderEventLogStdoutSink (sinks.stdout or { });
+      renderedNats = renderEventLogNatsSink (sinks.nats or { });
+      renderedSinks =
+        optionalAttrs (renderedFile != { }) { file = renderedFile; }
+        // optionalAttrs (renderedStdout != { }) { stdout = renderedStdout; }
+        // optionalAttrs (renderedNats != { }) { nats = renderedNats; };
+    in
+    optionalAttrs (eventLog.enabled or false) {
+      enabled = true;
+    }
+    // optionalAttrs ((eventLog.includeBody or null) != null) {
+      include_body = eventLog.includeBody;
+    }
+    // optionalAttrs ((eventLog.durability or null) != null) {
+      inherit (eventLog) durability;
+    }
+    // optionalAttrs (renderedSinks != { }) {
+      sinks = renderedSinks;
     };
 
   displayOptionKeyMap = {
@@ -779,6 +943,10 @@ let
         message = "${optionPath}.relayForNodes is only allowed when `trustedRelay = true`.";
       }
     ]
+    ++ optional ((peer.leafUrl or null) != null) {
+      assertion = isValidLeafUrl peer.leafUrl;
+      message = "${optionPath}.leafUrl must be a valid nats://host:port or tls://host:port URL without embedded credentials, path, query string, or fragment.";
+    }
     ++ mkSecretSourceAssertions {
       inherit optionPath;
       envField = "secretEnv";
@@ -850,6 +1018,14 @@ let
       assertion = federation.relayPullIntervalSeconds <= maxFederationRelayPullIntervalSeconds;
       message = "services.agentelegraph.federation.relayPullIntervalSeconds must be <= ${toString maxFederationRelayPullIntervalSeconds}.";
     }
+    ++ optional (((federation.nats or { }).storeDir or null) != null) {
+      assertion = isNonEmptyStr (toString federation.nats.storeDir);
+      message = "services.agentelegraph.federation.nats.storeDir must not be empty.";
+    }
+    ++ optional (((federation.nats or { }).storeDir or null) != null) {
+      assertion = !(isStorePathStr federation.nats.storeDir);
+      message = "services.agentelegraph.federation.nats.storeDir must reference a writable runtime directory outside ${builtins.storeDir}.";
+    }
     ++ concatLists (mapAttrsToList (mkFederationPeerAssertions localNodeId peers) peers)
     ++ concatLists (
       optional ((federation.defaultRelay or null) != null) (mkRelayAliasAssertions {
@@ -886,6 +1062,57 @@ let
       ]) policy.grants
     );
 
+  mkTailscaleAssertions =
+    tailscale:
+    optional ((tailscale.hostname or null) != null) {
+      assertion = hasNoWhitespaceOrControl tailscale.hostname;
+      message = "services.agentelegraph.tailscale.hostname must be non-empty and contain no whitespace or control characters.";
+    }
+    ++ optional ((tailscale.stateDir or null) != null) {
+      assertion = isNonEmptyStr (toString tailscale.stateDir);
+      message = "services.agentelegraph.tailscale.stateDir must not be empty.";
+    }
+    ++ optional ((tailscale.stateDir or null) != null) {
+      assertion = !(isStorePathStr tailscale.stateDir);
+      message = "services.agentelegraph.tailscale.stateDir must reference a writable runtime directory outside ${builtins.storeDir}.";
+    }
+    ++ mkSecretSourceAssertions {
+      optionPath = "services.agentelegraph.tailscale";
+      envField = "authKeyEnv";
+      fileField = "authKeyFile";
+      envValue = tailscale.authKeyEnv or null;
+      fileValue = tailscale.authKeyFile or null;
+      required = false;
+    }
+    ++ optional ((tailscale.controlUrl or null) != null) {
+      assertion = isValidPeerUrl tailscale.controlUrl;
+      message = "services.agentelegraph.tailscale.controlUrl must be a valid http:// or https:// base URL without embedded credentials, query string, or fragment.";
+    }
+    ++ optional ((tailscale.grantCapability or null) != null) {
+      assertion = hasNoWhitespaceOrControl tailscale.grantCapability;
+      message = "services.agentelegraph.tailscale.grantCapability must be non-empty and contain no whitespace or control characters.";
+    };
+
+  mkEventLogAssertions =
+    eventLog:
+    let
+      sinks = eventLog.sinks or { };
+      fileSink = sinks.file or { };
+      natsSink = sinks.nats or { };
+    in
+    optional ((fileSink.path or null) != null) {
+      assertion = isNonEmptyStr (toString fileSink.path);
+      message = "services.agentelegraph.eventLog.sinks.file.path must not be empty.";
+    }
+    ++ optional ((fileSink.path or null) != null) {
+      assertion = !(isStorePathStr fileSink.path);
+      message = "services.agentelegraph.eventLog.sinks.file.path must reference a writable runtime file outside ${builtins.storeDir}.";
+    }
+    ++ optional ((natsSink.stream or null) != null) {
+      assertion = isValidStreamName natsSink.stream;
+      message = "services.agentelegraph.eventLog.sinks.nats.stream must be non-empty and contain only ASCII alphanumeric characters, '-', or '_'.";
+    };
+
   mkSystemConfigAttrs =
     cfg:
     let
@@ -897,6 +1124,8 @@ let
       renderedDisplay = renderDisplay (cfg.display or { });
       renderedNode = renderNode (cfg.node or { });
       renderedFederation = renderFederation (cfg.federation or { });
+      renderedTailscale = renderTailscale (cfg.tailscale or { });
+      renderedEventLog = renderEventLog (cfg.eventLog or { });
     in
     optionalAttrs (renderedServer != { }) { server = renderedServer; }
     // optionalAttrs (renderedPlugins != { }) { plugins = renderedPlugins; }
@@ -905,7 +1134,9 @@ let
     // optionalAttrs (renderedPolicy != { }) { policy = renderedPolicy; }
     // optionalAttrs (renderedDisplay != { }) { display = renderedDisplay; }
     // optionalAttrs (renderedNode != { }) { node = renderedNode; }
-    // optionalAttrs (renderedFederation != { }) { federation = renderedFederation; };
+    // optionalAttrs (renderedFederation != { }) { federation = renderedFederation; }
+    // optionalAttrs (renderedTailscale != { }) { tailscale = renderedTailscale; }
+    // optionalAttrs (renderedEventLog != { }) { event_log = renderedEventLog; };
 
   mkSystemConfigFile =
     cfg:
@@ -931,7 +1162,9 @@ let
     ++ mkServerAssertions (cfg.server or { })
     ++ mkMessagesAssertions (cfg.messages or { })
     ++ mkPolicyAssertions (cfg.policy or { })
-    ++ mkNodeAndFederationAssertions (cfg.node or { }) (cfg.federation or { });
+    ++ mkNodeAndFederationAssertions (cfg.node or { }) (cfg.federation or { })
+    ++ mkTailscaleAssertions (cfg.tailscale or { })
+    ++ mkEventLogAssertions (cfg.eventLog or { });
 
   mkProgramArguments =
     cfg:
@@ -1165,10 +1398,233 @@ in
             default = null;
             description = "Periodic interval in seconds between outbound relay pull sweeps against configured relays (1..=86400).";
           };
+
+          nats = mkOption {
+            type = types.submodule {
+              options = {
+                leafPort = mkOption {
+                  type = types.nullOr types.port;
+                  default = null;
+                  description = "TCP port for incoming embedded NATS Leaf Node connections (1..=65535; default 7422).";
+                };
+
+                storeDir = mkOption {
+                  type = types.nullOr (types.either types.path types.str);
+                  default = null;
+                  description = "Writable runtime directory for embedded NATS JetStream durable storage (must not reside in the Nix store).";
+                };
+
+                maxBytes = mkOption {
+                  type = types.nullOr types.ints.positive;
+                  default = null;
+                  description = "Maximum total bytes retained by federation JetStream streams (>= 1).";
+                };
+
+                dupWindowSeconds = mkOption {
+                  type = types.nullOr types.ints.positive;
+                  default = null;
+                  description = "JetStream MsgID deduplication window in seconds (>= 1).";
+                };
+              };
+            };
+            default = { };
+            description = "Embedded NATS JetStream Leaf Node federation transport settings serialized into --system-config when set.";
+          };
         };
       };
       default = { };
       description = "Multi-machine store-and-forward federation settings serialized into --system-config.";
+    };
+
+    tailscale = mkOption {
+      type = types.submodule {
+        options = {
+          enabled = mkOption {
+            type = types.bool;
+            default = false;
+            description = "Enable opt-in embedded userspace Tailscale networking via tsnet (zero initialization or network contact when false).";
+          };
+
+          hostname = mkOption {
+            type = types.nullOr types.str;
+            default = null;
+            description = "Tailnet node hostname presented to the coordination server.";
+          };
+
+          stateDir = mkOption {
+            type = types.nullOr (types.either types.path types.str);
+            default = null;
+            description = "Writable runtime directory for tsnet persistent state (must not reside in the Nix store).";
+          };
+
+          authKeyEnv = mkOption {
+            type = types.nullOr types.str;
+            default = null;
+            description = "Optional environment variable name holding a Tailscale auth key (mutually exclusive with authKeyFile).";
+          };
+
+          authKeyFile = mkOption {
+            type = types.nullOr (types.either types.path types.str);
+            default = null;
+            description = "Optional runtime file path containing a Tailscale auth key (mutually exclusive with authKeyEnv; must not reside in the Nix store).";
+          };
+
+          ephemeral = mkOption {
+            type = types.nullOr types.bool;
+            default = null;
+            description = "Register as an ephemeral Tailscale node.";
+          };
+
+          controlUrl = mkOption {
+            type = types.nullOr types.str;
+            default = null;
+            description = "Optional custom Tailscale coordination server base URL (http:// or https://, no embedded credentials, query, or fragment).";
+          };
+
+          serveHttp = mkOption {
+            type = types.nullOr types.bool;
+            default = null;
+            description = "Serve HTTP/MCP over the tailnet via tsnet.Server.Listen.";
+          };
+
+          serveTls = mkOption {
+            type = types.nullOr types.bool;
+            default = null;
+            description = "Serve HTTPS/MCP over the tailnet via tsnet.Server.ListenTLS.";
+          };
+
+          grantCapability = mkOption {
+            type = types.nullOr types.str;
+            default = null;
+            description = "Optional Tailscale Grants capability key required in PeerCapMap for tailnet callers.";
+          };
+        };
+      };
+      default = { };
+      description = "Opt-in embedded userspace Tailscale networking (tsnet) settings serialized into --system-config when enabled or configured.";
+    };
+
+    eventLog = mkOption {
+      type = types.submodule {
+        options = {
+          enabled = mkOption {
+            type = types.bool;
+            default = false;
+            description = "Enable emitting downstream-agnostic CloudEvents 1.0 append-only domain event records.";
+          };
+
+          includeBody = mkOption {
+            type = types.nullOr types.bool;
+            default = null;
+            description = "Opt-in flag to include raw message bodies in emitted events (false emits only body_bytes and body_sha256).";
+          };
+
+          durability = mkOption {
+            type = types.nullOr (
+              types.enum [
+                "best_effort"
+                "sync_file"
+              ]
+            );
+            default = null;
+            description = "Write durability policy for the append-only event log (best_effort or sync_file).";
+          };
+
+          sinks = mkOption {
+            type = types.submodule {
+              options = {
+                file = mkOption {
+                  type = types.submodule {
+                    options = {
+                      enabled = mkOption {
+                        type = types.nullOr types.bool;
+                        default = null;
+                        description = "Enable writing CloudEvents 1.0 NDJSON lines to a rotating 0o600 local file.";
+                      };
+
+                      path = mkOption {
+                        type = types.nullOr (types.either types.path types.str);
+                        default = null;
+                        description = "Writable runtime path to the rotating NDJSON event log file (must not reside in the Nix store).";
+                      };
+
+                      maxSizeMb = mkOption {
+                        type = types.nullOr types.ints.positive;
+                        default = null;
+                        description = "Maximum file size in megabytes before rotation (>= 1).";
+                      };
+
+                      maxBackups = mkOption {
+                        type = types.nullOr types.ints.unsigned;
+                        default = null;
+                        description = "Maximum number of rotated backup files to retain (0 keeps no backups).";
+                      };
+
+                      maxAgeDays = mkOption {
+                        type = types.nullOr types.ints.unsigned;
+                        default = null;
+                        description = "Maximum age in days to retain rotated backup files (0 disables age-based pruning).";
+                      };
+                    };
+                  };
+                  default = { };
+                  description = "Rotating NDJSON file sink settings.";
+                };
+
+                stdout = mkOption {
+                  type = types.submodule {
+                    options = {
+                      enabled = mkOption {
+                        type = types.nullOr types.bool;
+                        default = null;
+                        description = "Enable emitting single-line CloudEvents 1.0 NDJSON records to stdout.";
+                      };
+                    };
+                  };
+                  default = { };
+                  description = "Single-line NDJSON stdout sink settings.";
+                };
+
+                nats = mkOption {
+                  type = types.submodule {
+                    options = {
+                      enabled = mkOption {
+                        type = types.nullOr types.bool;
+                        default = null;
+                        description = "Enable publishing CloudEvents 1.0 records to the local embedded JetStream stream.";
+                      };
+
+                      stream = mkOption {
+                        type = types.nullOr types.str;
+                        default = null;
+                        description = "Local JetStream stream name for append-only domain events (ASCII alphanumeric, '-', or '_').";
+                      };
+
+                      maxAgeHours = mkOption {
+                        type = types.nullOr types.ints.positive;
+                        default = null;
+                        description = "Maximum retention age in hours for events in the local JetStream stream (>= 1).";
+                      };
+
+                      maxBytes = mkOption {
+                        type = types.nullOr types.ints.positive;
+                        default = null;
+                        description = "Maximum retention size in bytes for events in the local JetStream stream (>= 1).";
+                      };
+                    };
+                  };
+                  default = { };
+                  description = "Local embedded JetStream event stream sink settings.";
+                };
+              };
+            };
+            default = { };
+            description = "Independent zero-coupling event log output sinks.";
+          };
+        };
+      };
+      default = { };
+      description = "Downstream-agnostic CloudEvents 1.0 append-only event log settings serialized into --system-config when enabled or configured.";
     };
 
     plugins = mkOption {

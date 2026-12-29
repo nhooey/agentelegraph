@@ -31,6 +31,7 @@ let
       homeManagerModule
       darwinModule
       ;
+    goPackage = goBuild.package;
   };
   harnessPermissionsCheck = import ./harness-permissions.nix {
     inherit pkgs harnessPermissions;

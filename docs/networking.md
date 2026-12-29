@@ -175,6 +175,7 @@ Run the full six-scenario chaos suite natively on Linux (or from macOS via a Lin
 
 ```bash
 nix build .#legacyPackages.aarch64-linux.tests.federation-nspawn --no-link --print-build-logs
+nix build .#legacyPackages.aarch64-linux.tests.federation-nspawn-go --no-link --print-build-logs
 ```
 
 On `x86_64-linux` hosts or builders, substitute `x86_64-linux` for `aarch64-linux`.
@@ -183,5 +184,52 @@ On `x86_64-linux` hosts or builders, substitute `x86_64-linux` for `aarch64-linu
 - **Hard partition (`ip link down`) and guaranteed local `revoke`:** Drops container `veth` links, verifies `queued_for_peer` and `caller_awareness`, cancels one message locally before handoff, restores connectivity, and confirms only the non-revoked message arrives.
 - **Disjoint laptop sleep windows via `relay`:** Alternates `laptop1-eth1` and `laptop2-eth1` links with zero simultaneous uptime to verify relay custody, pull drain, and buffered reverse `delivery_receipt` and `ack` convergence.
 - **Asymmetric `nft bridge` drop and `tc netem` loss/delay:** Injects `tc netem delay 100ms loss 20%` and dual-stack `nft bridge` (`ether type { ip, ip6 }`) response drops after destination commit to verify exact once-only deduplication under retries.
-- **`SIGKILL` crash idempotency:** Kills all three `agentelegraph.service` daemons mid-transfer, restarts them, and verifies WAL SQLite outbox recovery with zero message loss or duplicates.
-- **Rogue-node spoofing and destination policy denial:** Submits forged `origin_node`, `_broker`, reserved `agentelegraph.*` metadata, invalid tokens, and unauthorized senders directly to `laptop2`, asserting `401`/`403` rejections, zero rows written, and single-attempt dead-lettering without retry loops.
+- **`SIGKILL` crash idempotency:** Kills all three `agentelegraph.service` daemons mid-transfer, restarts them, and verifies durable recovery with zero message loss or duplicates.
+- **Rogue-node spoofing and destination policy denial:** Submits forged `origin_node`, `_broker`, reserved `agentelegraph.*` metadata, invalid tokens, and unauthorized senders against `laptop2`, asserting fail-closed rejections, zero rows written, and single-attempt dead-lettering without retry loops.
+
+## Embedded NATS Leaf Nodes (Go broker)
+
+`agentelegraph-go` replaces the HTTP outbox worker with an embedded in-process NATS JetStream server (`nats-server/v2`) using Leaf Nodes when `federation.mode` is `peer` or `relay` (or when the local `event_log.sinks.nats` sink is enabled).
+When both `federation.mode: disabled` and `event_log.sinks.nats.enabled: false` hold, the embedded NATS server does not start, opens zero sockets, and creates zero JetStream directories.
+
+| Setting | Purpose | Default |
+| --- | --- | --- |
+| `federation.nats.leaf_port` | TCP port accepting inbound NATS Leaf Node connections (`1..=65535`). | `7422` |
+| `federation.nats.store_dir` | `0700` runtime directory holding JetStream `FileStorage` streams (`FED_OUT`, `FED_RELAY`, and optional `AG_EVENTS`). | `~/.local/share/agentelegraph/nats` |
+| `federation.nats.max_bytes` | Maximum retained bytes per federation JetStream stream (`>= 1`). | `268435456` |
+| `federation.nats.dup_window_seconds` | JetStream `MsgID` deduplication window in seconds (`>= 1`). | `120` |
+| `federation.peers.<node>.leaf_url` | Optional explicit `nats://host:port` or `tls://host:port` dial URL (no embedded credentials, path, query, or fragment); derived from `url` host + `leaf_port` when omitted. | `null` |
+
+- **Subject-prefix ACLs:** Each configured peer authenticates with its `secret_env` or `secret_file` credential and may publish only under `ag.fed.<peer_node>.>` (plus allow-listed `relay_for_nodes` exclusively for `trusted_relay: true` peers), while `ag.events.>` stays strictly local.
+- **Read-only status endpoint:** `GET /federation/status` reports embedded NATS liveness, JetStream stream counts (`fed_out_messages`, `fed_relay_messages`), and per-peer connectivity and dead-letter counters without exposing peer secrets.
+- **NixOS firewall:** Enabling `services.agentelegraph.openFirewall = true` opens both `services.agentelegraph.port` and, when federation is enabled, `services.agentelegraph.federation.nats.leafPort`.
+
+## Opt-in embedded `tsnet` and Tailscale Grants
+
+`agentelegraph-go` supports opt-in userspace Tailscale networking via embedded `tsnet` (`tailscale.enabled: true`) without requiring `CAP_NET_ADMIN`, `/dev/net/tun`, or root privileges.
+When `tailscale.enabled` is `false` (the default), zero `tsnet` state is initialized and zero network contact is made with any Tailscale control plane.
+
+```yaml
+tailscale:
+  enabled: true
+  hostname: "broker-node"
+  state_dir: "/var/lib/agentelegraph/tsnet"
+  auth_key_file: "/run/agentelegraph-secrets/ts-auth.key"
+  serve_tls: true
+  grant_capability: "example.com/cap/agentelegraph"
+```
+
+- **Runtime-only auth keys:** Supply Tailscale auth keys exclusively through `tailscale.auth_key_env` or `tailscale.auth_key_file` outside `/nix/store` (never inline YAML).
+- **Tailscale Grants enforcement:** Setting `tailscale.grant_capability` requires tailnet callers on HTTP/MCP and NATS Leaf Node listeners to carry that capability in Tailscale `PeerCapMap`, rejecting unauthorized tailnet nodes fail-closed.
+- **Systemd hardening:** On NixOS, `services.agentelegraph.tailscale.enabled = true` appends `"AF_NETLINK"` to `RestrictAddressFamilies` (required by `tsnet` interface monitoring) while keeping `AF_NETLINK` blocked when disabled and preserving `CapabilityBoundingSet = ""` and `PrivateDevices = true`.
+
+## Append-only CloudEvents 1.0 event-log sinks
+
+`agentelegraph-go` can emit downstream-agnostic [CloudEvents 1.0](https://cloudevents.io/) records for broker lifecycle, message delivery, acknowledgment, policy denial, and federation transitions through three independent sinks.
+By default, `event_log.enabled` is `false` and `event_log.include_body` is `false` (emitting `body_bytes` and `body_sha256` without raw message bodies unless explicitly opted in).
+
+| Sink | Configuration | Behavior |
+| --- | --- | --- |
+| Rotating file | `event_log.sinks.file` (`enabled`, `path`, `max_size_mb`, `max_backups`, `max_age_days`) | Appends single-line CloudEvents 1.0 NDJSON records to a `0600` rotating file (`best_effort` buffered or `sync_file` synchronous flush). |
+| Standard output | `event_log.sinks.stdout.enabled` | Streams single-line CloudEvents 1.0 NDJSON records to stdout for log shippers or external pipelines. |
+| Embedded JetStream | `event_log.sinks.nats` (`enabled`, `stream`, `max_age_hours`, `max_bytes`) | Publishes CloudEvents 1.0 records into the local JetStream stream (`AG_EVENTS` by default) for independent local consumers without coupling the broker to any specific downstream store. |

@@ -318,3 +318,40 @@ func TestValidateConfigDirectRejectsInvalidArchivePolicy(t *testing.T) {
 		t.Fatalf("expected ValidateConfig to reject min_age > max_age")
 	}
 }
+
+func TestDBPathFlagOverridesDefaultBboltPath(t *testing.T) {
+	customPath := "/tmp/isolated-broker.db"
+	eff, err := config.LoadConfig(nil, nil, config.FlagOverrides{DBPath: &customPath})
+	if err != nil {
+		t.Fatalf("LoadConfig with --db-path: %v", err)
+	}
+	if eff.Config.Storage.BboltPath != customPath {
+		t.Fatalf("expected --db-path to override default bbolt_path to %q, got %q", customPath, eff.Config.Storage.BboltPath)
+	}
+
+	// Explicit user storage.bbolt_path must take precedence over --db-path.
+	explicitYAML := &config.NamedYAML{
+		Label: "explicit-bbolt",
+		YAML:  "storage:\n  bbolt_path: \"/tmp/explicit.bbolt\"\n",
+	}
+	effExplicit, err := config.LoadConfig(explicitYAML, nil, config.FlagOverrides{DBPath: &customPath})
+	if err != nil {
+		t.Fatalf("LoadConfig with explicit bbolt_path: %v", err)
+	}
+	if effExplicit.Config.Storage.BboltPath != "/tmp/explicit.bbolt" {
+		t.Fatalf("expected explicit bbolt_path preserved, got %q", effExplicit.Config.Storage.BboltPath)
+	}
+
+	// auto_migrate_sqlite: true must not overwrite bbolt_path with the SQLite source path.
+	autoMigYAML := &config.NamedYAML{
+		Label: "auto-migrate",
+		YAML:  "storage:\n  auto_migrate_sqlite: true\n",
+	}
+	effMig, err := config.LoadConfig(autoMigYAML, nil, config.FlagOverrides{DBPath: &customPath})
+	if err != nil {
+		t.Fatalf("LoadConfig with auto_migrate_sqlite: %v", err)
+	}
+	if effMig.Config.Storage.BboltPath != "~/.local/share/agentelegraph/broker.bbolt" {
+		t.Fatalf("expected default bbolt_path preserved when auto_migrate_sqlite=true, got %q", effMig.Config.Storage.BboltPath)
+	}
+}
