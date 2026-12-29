@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: approved
 needs:
   - transparent-archive-query-merging-and-immutability
 touches:

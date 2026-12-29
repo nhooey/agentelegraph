@@ -1,11 +1,11 @@
 ---
-state: proposed
+state: approved
 touches:
   - go.mod
   - go.sum
   - internal/storage/bbolt/
   - internal/storage/contract_test.go
-observed-commit: 6209446
+observed-commit: 681c256
 ---
 
 # Bbolt active store and codec
