@@ -42,6 +42,7 @@ const (
 	ErrCodeUnknownTargetSession    ErrorCode = "unknown_target_session"
 	ErrCodeUnknownMessage          ErrorCode = "unknown_message"
 	ErrCodeMessageNotRevocable     ErrorCode = "message_not_revocable"
+	ErrCodeArchivedReadOnly        ErrorCode = "archived_read_only"
 	ErrCodeUnauthorizedSession     ErrorCode = "unauthorized_session"
 	ErrCodePolicyDenied            ErrorCode = "policy_denied"
 	ErrCodeInvalidFederationState  ErrorCode = "invalid_federation_state"
