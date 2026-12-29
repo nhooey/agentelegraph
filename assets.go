@@ -38,3 +38,14 @@ var EventSchemasFS embed.FS
 //
 //go:embed skills/agentelegraph/SKILL.md
 var SkillMD []byte
+
+// LaunchdPlistIn holds the standalone macOS launchd plist template from nix/modules/launchd-agent.plist.in.
+//
+//go:embed nix/modules/launchd-agent.plist.in
+var LaunchdPlistIn []byte
+
+// PluginsFS embeds the tracked harness plugin manifests, MCP configs, hooks, sidecars,
+// and OpenCode plugin script verbatim from plugins/.
+//
+//go:embed all:plugins/antigravity all:plugins/claude all:plugins/codex all:plugins/grok plugins/opencode/agentelegraph.ts
+var PluginsFS embed.FS

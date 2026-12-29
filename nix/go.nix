@@ -19,6 +19,8 @@ let
       ../migrations
       ../schemas
       ../skills/agentelegraph/SKILL.md
+      ../plugins
+      ../nix/modules/launchd-agent.plist.in
     ];
   };
 
@@ -27,7 +29,7 @@ let
     version = "0.3.0";
     inherit src;
     subPackages = [ "cmd/agentelegraph" ];
-    vendorHash = "sha256-4bGSykY+iptRNxp5ZW571f6XroWySIMIiN9AsJTjHDo=";
+    vendorHash = "sha256-GQgRDdLqvxsfD+s+0z21GTTCGvpYjPzuSZJe55KzqgM=";
     env.CGO_ENABLED = 0;
     flags = [ "-trimpath" ];
     ldflags = [
