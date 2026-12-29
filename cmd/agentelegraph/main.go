@@ -18,9 +18,14 @@ func main() {
 }
 
 func run(args []string) error {
-	if len(args) > 0 && (args[0] == "--version" || args[0] == "-V" || args[0] == "version") {
-		fmt.Printf("agentelegraph %s\n", version)
-		return nil
+	if len(args) > 0 {
+		switch args[0] {
+		case "--version", "-V", "version":
+			fmt.Printf("agentelegraph %s\n", version)
+			return nil
+		case "migrate-sqlite":
+			return runMigrateSqlite(args[1:], os.Stdout)
+		}
 	}
 	if _, err := config.LoadShippedDefaults(); err != nil {
 		return fmt.Errorf("validate shipped defaults: %w", err)
