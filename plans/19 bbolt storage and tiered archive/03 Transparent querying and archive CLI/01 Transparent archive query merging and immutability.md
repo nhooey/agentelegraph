@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - partitioned-archive-writer-and-compaction-sweeper
 touches:

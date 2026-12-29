@@ -464,13 +464,14 @@ func (f MessageFilter) Validate() error {
 
 // Query is a uniform typed read query spanning sessions, messages, threads, and summary aggregations.
 type Query struct {
-	View        QueryView        `json:"view"`
-	Sessions    *SessionSelector `json:"sessions,omitempty"`
-	Messages    *MessageFilter   `json:"messages,omitempty"`
-	GroupBy     *SummaryGroupBy  `json:"group_by,omitempty"`
-	Sort        *QuerySort       `json:"sort,omitempty"`
-	Limit       *int             `json:"limit,omitempty"`
-	IncludeBody *bool            `json:"include_body,omitempty"`
+	View           QueryView        `json:"view"`
+	Sessions       *SessionSelector `json:"sessions,omitempty"`
+	Messages       *MessageFilter   `json:"messages,omitempty"`
+	GroupBy        *SummaryGroupBy  `json:"group_by,omitempty"`
+	Sort           *QuerySort       `json:"sort,omitempty"`
+	Limit          *int             `json:"limit,omitempty"`
+	IncludeBody    *bool            `json:"include_body,omitempty"`
+	IncludeArchive *bool            `json:"include_archive,omitempty"`
 }
 
 // SessionsQuery builds a QueryViewSessions query with the supplied selector.
