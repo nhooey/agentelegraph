@@ -811,6 +811,42 @@ func (r QueryResponse) MarshalJSON() ([]byte, error) {
 	})
 }
 
+// UnmarshalJSON decodes {"view": "<view>", "items": [...]} into the matching typed slice.
+func (r *QueryResponse) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		View  QueryView       `json:"view"`
+		Items json.RawMessage `json:"items"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	out := QueryResponse{View: wire.View}
+	if len(wire.Items) > 0 && string(wire.Items) != "null" {
+		switch wire.View {
+		case QueryViewSessions:
+			if err := json.Unmarshal(wire.Items, &out.Sessions); err != nil {
+				return fmt.Errorf("decode sessions items: %w", err)
+			}
+		case QueryViewMessages:
+			if err := json.Unmarshal(wire.Items, &out.Messages); err != nil {
+				return fmt.Errorf("decode messages items: %w", err)
+			}
+		case QueryViewThreads:
+			if err := json.Unmarshal(wire.Items, &out.Threads); err != nil {
+				return fmt.Errorf("decode threads items: %w", err)
+			}
+		case QueryViewSummary:
+			if err := json.Unmarshal(wire.Items, &out.Summary); err != nil {
+				return fmt.Errorf("decode summary items: %w", err)
+			}
+		default:
+			return fmt.Errorf("unknown query response view %q", wire.View)
+		}
+	}
+	*r = out
+	return nil
+}
+
 func cloneStringPtr(p *string) *string {
 	if p == nil {
 		return nil

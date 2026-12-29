@@ -180,17 +180,17 @@ func (b *BrokerURLArgs) ToFlagOverrides() config.FlagOverrides {
 
 // MessageFilterArgs holds shared message/query filter flags flattened across `query`, `unread`, and `messages`.
 type MessageFilterArgs struct {
-	To            string
-	Thread        string
-	Status        []string
-	SenderStatus  []string
-	AckState      []string
-	AckExpired    bool
-	AckExpiredSet bool
-	MinAge        string
-	MaxAge        string
-	CreatedAfter  string
-	CreatedBefore string
+	To             string
+	Thread         string
+	Status         []string
+	SenderStatus   []string
+	AckState       []string
+	AckExpired     bool
+	AckExpiredSet  bool
+	MinAge         string
+	MaxAge         string
+	CreatedAfter   string
+	CreatedBefore  string
 	Sort           string
 	Limit          int
 	LimitSet       bool

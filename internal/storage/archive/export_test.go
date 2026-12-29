@@ -19,7 +19,7 @@ import (
 	"github.com/nhooey/agentelegraph/internal/storage/bbolt"
 )
 
-func seedArchivePartitions(t *testing.T) (string, []core.MessageRecord, string) {
+func seedArchivePartitions(t *testing.T) (string, string) {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "archive")
 	w := archive.NewWriter(dir)
@@ -105,11 +105,11 @@ func seedArchivePartitions(t *testing.T) (string, []core.MessageRecord, string) 
 	if _, err := w.SealMessages(msgs); err != nil {
 		t.Fatalf("SealMessages: %v", err)
 	}
-	return dir, msgs, secretCanary
+	return dir, secretCanary
 }
 
 func TestExportCloudEventsSchemaValidationIdempotencyAndRedaction(t *testing.T) {
-	dir, _, secretCanary := seedArchivePartitions(t)
+	dir, secretCanary := seedArchivePartitions(t)
 	catalog, err := eventlog.LoadEmbeddedSchemaCatalog()
 	if err != nil {
 		t.Fatalf("LoadEmbeddedSchemaCatalog: %v", err)
@@ -210,7 +210,7 @@ func TestExportCloudEventsSchemaValidationIdempotencyAndRedaction(t *testing.T) 
 }
 
 func TestExportJSONLRedactionTimeWindowAndFilePermissions(t *testing.T) {
-	dir, _, _ := seedArchivePartitions(t)
+	dir, _ := seedArchivePartitions(t)
 
 	after := time.Date(2026, 1, 10, 0, 0, 0, 0, time.UTC)
 	before := time.Date(2026, 2, 15, 0, 0, 0, 0, time.UTC)
@@ -289,7 +289,7 @@ func TestExportJSONLRedactionTimeWindowAndFilePermissions(t *testing.T) {
 }
 
 func TestPurgePartitionsSafetyGuards(t *testing.T) {
-	dir, _, _ := seedArchivePartitions(t)
+	dir, _ := seedArchivePartitions(t)
 
 	// Neither All nor Before -> error.
 	if _, err := archive.PurgePartitions(dir, archive.PurgeOptions{}); err == nil {
