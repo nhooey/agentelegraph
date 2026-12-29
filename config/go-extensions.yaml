@@ -2,6 +2,40 @@
 # Keys introduced by later Go rewrite domains live here while Rust remains active
 # so shared config/defaults.yaml stays valid under Rust's deny_unknown_fields.
 
+storage:
+  # Path to the primary bbolt embedded key-value database file.
+  bbolt_path: "~/.local/share/agentelegraph/broker.bbolt"
+  # Opt-in flag to automatically migrate an existing SQLite database into bbolt on startup.
+  auto_migrate_sqlite: false
+  # Automatic archival and retention policy for terminal messages.
+  archive:
+    # Master toggle for automatic background archival of terminal messages.
+    enabled: true
+    # Directory where monthly compressed archive partitions and sidecar manifests are stored.
+    dir: "~/.local/share/agentelegraph/archive"
+    # Include archived messages when serving message history and query requests.
+    include_in_queries: true
+    # Minimum age safety floor before any terminal message becomes eligible for archival.
+    min_age: "24h"
+    # Maximum age before terminal messages trigger time-based archival (supports `d` day suffix).
+    max_age: "30d"
+    # Active database size watermark in bytes before size-based archival triggers (64 MiB).
+    max_active_bytes: 67108864
+    # Active message count watermark before count-based archival triggers.
+    max_active_messages: 50000
+    # Target fraction of watermarks to drain down to during an archive sweep (0 < target_ratio < 1).
+    target_ratio: 0.8
+    # Trigger combination mode (`any` archives on age or watermark pressure; `all` requires both).
+    mode: "any"
+    # Interval between periodic background archive sweeps.
+    sweep_interval: "1h"
+    # Compact the active bbolt database after an archive sweep when reclaimed ratio meets the threshold.
+    compact_after_archive: true
+    # Minimum fraction of active database size reclaimed before triggering post-archive compaction (0..=1).
+    compact_min_reclaim_ratio: 0.25
+    # Optional ordered retention rules evaluated top-to-bottom against message metadata.
+    rules: []
+
 event_log:
   # Master toggle for emitting append-only CloudEvents 1.0 domain event records.
   enabled: false

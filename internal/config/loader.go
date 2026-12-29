@@ -71,7 +71,9 @@ func mergedSchema() (*jsonschema.Schema, error) {
 }
 
 // mergeSchemaDocs merges Go coexistence schema properties and $defs onto config/schema.yaml
-// without mutating either input map.
+// without mutating either input map. When both schemas define the same $defs.<Name> object,
+// their `properties` maps are deep-merged so base fields and `additionalProperties: false`
+// are preserved.
 func mergeSchemaDocs(base, ext map[string]any) map[string]any {
 	out := deepCopyMap(base)
 	if extProps, ok := ext["properties"].(map[string]any); ok {
@@ -90,9 +92,34 @@ func mergeSchemaDocs(base, ext map[string]any) map[string]any {
 			baseDefs = map[string]any{}
 		}
 		for k, v := range extDefs {
+			extDef, extIsMap := v.(map[string]any)
+			baseDef, baseIsMap := baseDefs[k].(map[string]any)
+			if extIsMap && baseIsMap {
+				baseDefs[k] = mergeSchemaDef(baseDef, extDef)
+				continue
+			}
 			baseDefs[k] = deepCopyAny(v)
 		}
 		out["$defs"] = baseDefs
+	}
+	return out
+}
+
+func mergeSchemaDef(baseDef, extDef map[string]any) map[string]any {
+	out := deepCopyMap(baseDef)
+	for k, v := range extDef {
+		if k == "properties" {
+			extProps, extIsMap := v.(map[string]any)
+			baseProps, baseIsMap := out["properties"].(map[string]any)
+			if extIsMap && baseIsMap {
+				for pk, pv := range extProps {
+					baseProps[pk] = deepCopyAny(pv)
+				}
+				out["properties"] = baseProps
+				continue
+			}
+		}
+		out[k] = deepCopyAny(v)
 	}
 	return out
 }
@@ -440,6 +467,9 @@ func decodeAppConfig(merged map[string]any) (AppConfig, error) {
 	}
 	if cfg.Plugins.Multiplexer.Plugins == nil {
 		cfg.Plugins.Multiplexer.Plugins = map[string]MultiplexerPluginConfig{}
+	}
+	if cfg.Storage.Archive.Rules == nil {
+		cfg.Storage.Archive.Rules = []ArchiveRetentionRuleConfig{}
 	}
 
 	// Hydrate StorageBackendConfig.SqliteOptions vs RawOptions from merged map.
