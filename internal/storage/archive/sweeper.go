@@ -84,20 +84,22 @@ func NewSweeper(opts SweeperOptions) (*Sweeper, error) {
 	}, nil
 }
 
-// Sweep executes one strict two-phase archival cycle:
-//   - Plan eligible terminal messages using the pure retention.Policy.
-//   - Phase 1: seal and fsync all affected monthly partitions + manifests on disk.
-//   - Phase 2: delete only the sealed MessageId keys from BboltStore atomically.
-//   - Phase 3: run BboltStore.Compact when enabled and reclaimed ratio meets threshold.
-func (s *Sweeper) Sweep() (SweepResult, error) {
+// DryRun evaluates the retention policy against the active store without writing
+// archive files, deleting messages from BboltStore, or running bbolt.Compact.
+func (s *Sweeper) DryRun() (SweepResult, error) {
+	result, _, err := s.planSweep()
+	return result, err
+}
+
+func (s *Sweeper) planSweep() (SweepResult, uint64, error) {
 	nowMs, err := core.NewTimestampMs(s.now().UTC().UnixMilli())
 	if err != nil {
-		return SweepResult{}, fmt.Errorf("current timestamp: %w", err)
+		return SweepResult{}, 0, fmt.Errorf("current timestamp: %w", err)
 	}
 
 	fileSizeBefore, err := s.store.FileSize()
 	if err != nil {
-		return SweepResult{}, err
+		return SweepResult{}, 0, err
 	}
 
 	snapshot := s.store.State()
@@ -130,7 +132,22 @@ func (s *Sweeper) Sweep() (SweepResult, error) {
 		Plan:              plan,
 		ActiveBytesBefore: fileSizeBefore,
 		ActiveBytesAfter:  fileSizeBefore,
+		ReclaimRatio:      computeReclaimRatio(plan.ReclaimedBytes, totalPayloadBytes, fileSizeBefore),
 	}
+	return result, totalPayloadBytes, nil
+}
+
+// Sweep executes one strict two-phase archival cycle:
+//   - Plan eligible terminal messages using the pure retention.Policy.
+//   - Phase 1: seal and fsync all affected monthly partitions + manifests on disk.
+//   - Phase 2: delete only the sealed MessageId keys from BboltStore atomically.
+//   - Phase 3: run BboltStore.Compact when enabled and reclaimed ratio meets threshold.
+func (s *Sweeper) Sweep() (SweepResult, error) {
+	result, totalPayloadBytes, err := s.planSweep()
+	if err != nil {
+		return SweepResult{}, err
+	}
+	plan := result.Plan
 	if len(plan.Selected) == 0 {
 		return result, nil
 	}
@@ -164,7 +181,7 @@ func (s *Sweeper) Sweep() (SweepResult, error) {
 	}
 	result.DeletedCount = deletedCount
 
-	reclaimRatio := computeReclaimRatio(plan.ReclaimedBytes, totalPayloadBytes, fileSizeBefore)
+	reclaimRatio := computeReclaimRatio(plan.ReclaimedBytes, totalPayloadBytes, result.ActiveBytesBefore)
 	result.ReclaimRatio = reclaimRatio
 
 	// Phase 3: trigger bbolt.Compact when enabled and reclaimed ratio meets threshold.

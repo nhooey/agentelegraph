@@ -191,11 +191,13 @@ type MessageFilterArgs struct {
 	MaxAge        string
 	CreatedAfter  string
 	CreatedBefore string
-	Sort          string
-	Limit         int
-	LimitSet      bool
-	NoBody        bool
-	flags         *pflag.FlagSet
+	Sort           string
+	Limit          int
+	LimitSet       bool
+	NoBody         bool
+	IncludeArchive bool
+	NoArchive      bool
+	flags          *pflag.FlagSet
 }
 
 // AddFlags binds MessageFilterArgs onto fs.
@@ -214,6 +216,30 @@ func (m *MessageFilterArgs) AddFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&m.Sort, "sort", "", "Explicit deterministic sort order for returned rows")
 	fs.IntVar(&m.Limit, "limit", 0, "Maximum number of rows returned (1..=1000, default 100)")
 	fs.BoolVar(&m.NoBody, "no-body", false, "Omit message bodies on messages views so queries run metadata-only")
+	fs.BoolVar(&m.IncludeArchive, "include-archive", false, "Include sealed monthly archive partitions in query results")
+	fs.BoolVar(&m.NoArchive, "no-archive", false, "Exclude sealed monthly archive partitions from query results")
+}
+
+// EffectiveIncludeArchive resolves the tri-state --include-archive / --no-archive override.
+// Returns nil when neither flag was passed so the broker's storage.archive.include_in_queries default applies.
+func (m *MessageFilterArgs) EffectiveIncludeArchive(fs *pflag.FlagSet) (*bool, error) {
+	if fs == nil {
+		return nil, nil
+	}
+	incChanged := fs.Changed("include-archive")
+	noChanged := fs.Changed("no-archive")
+	if incChanged && noChanged {
+		return nil, fmt.Errorf("--include-archive and --no-archive cannot be combined")
+	}
+	if incChanged {
+		v := m.IncludeArchive
+		return &v, nil
+	}
+	if noChanged && m.NoArchive {
+		v := false
+		return &v, nil
+	}
+	return nil, nil
 }
 
 // QueryAuthArgs holds shared caller credential and JSON flags flattened across `query` and `unread`.

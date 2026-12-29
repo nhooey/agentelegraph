@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - transparent-archive-query-merging-and-immutability
   - archive-status-run-export-and-purge-cli
