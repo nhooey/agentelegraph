@@ -54,7 +54,7 @@ func (s *BrokerService) RegisterWithAwarenessMode(
 	if err != nil {
 		return query.CommandEnvelope[RegisterResponse]{}, wrapError(err)
 	}
-	if err := core.ValidateLocalSessionId(sessionID, false); err != nil {
+	if err := core.ValidateLocalSessionId(sessionID, s.federationEnabled()); err != nil {
 		return query.CommandEnvelope[RegisterResponse]{}, wrapError(err)
 	}
 	vendor, err := core.ParseClientVendor(params.Vendor)

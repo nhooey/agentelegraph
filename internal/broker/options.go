@@ -81,6 +81,7 @@ type BrokerOptions struct {
 	WakeExecutor                WakeExecutor
 	WakeEndpoint                *WakeEndpoint
 	ShutdownContext             context.Context
+	Federation                  FederationTransport
 }
 
 // DefaultBrokerOptions returns BrokerOptions populated with production defaults.

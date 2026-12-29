@@ -337,3 +337,171 @@ event_log:
 		})
 	}
 }
+
+func TestFederationNATSConfigOverlayAndLeafURL(t *testing.T) {
+	effDefaults, err := config.LoadShippedDefaults()
+	if err != nil {
+		t.Fatalf("LoadShippedDefaults: %v", err)
+	}
+	natsDef := effDefaults.Config.Federation.NATS
+	if natsDef.LeafPort != 7422 || natsDef.MaxBytes != 268435456 || natsDef.DupWindowSeconds != 120 || natsDef.StoreDir == "" {
+		t.Fatalf("unexpected default federation.nats: %+v", natsDef)
+	}
+	if got := config.OverriddenInertFederationKeys(effDefaults.Config.Federation); len(got) != 0 {
+		t.Fatalf("expected zero overridden inert keys on defaults, got %v", got)
+	}
+
+	validYAML := `
+node:
+  id: laptop-a
+federation:
+  mode: peer
+  max_concurrent_peers: 16
+  relay_pull_interval_seconds: 60
+  nats:
+    leaf_port: 7522
+    store_dir: "/tmp/agentelegraph-nats-a"
+    max_bytes: 134217728
+    dup_window_seconds: 300
+  peers:
+    laptop-b:
+      url: "https://laptop-b.tailnet:7337"
+      secret_env: PEER_B_SECRET
+    laptop-c:
+      url: "http://[fd7a:115c:a1e0::1]:7337"
+      secret_env: PEER_C_SECRET
+    relay-1:
+      url: "https://relay-1.tailnet:7337"
+      leaf_url: "tls://relay-1.tailnet:7422"
+      secret_env: RELAY_SECRET
+      trusted_relay: true
+      relay_for_nodes: ["laptop-b"]
+`
+	eff, err := config.LoadConfig(&config.NamedYAML{Label: "test", YAML: validYAML}, nil, config.FlagOverrides{})
+	if err != nil {
+		t.Fatalf("valid federation.nats config failed: %v", err)
+	}
+	if eff.Config.Federation.NATS.LeafPort != 7522 {
+		t.Fatalf("expected leaf_port 7522, got %d", eff.Config.Federation.NATS.LeafPort)
+	}
+
+	// Deterministic fallback from url hostname + federation.nats.leaf_port.
+	gotB, err := config.ResolvePeerLeafURL(eff.Config.Federation.Peers["laptop-b"], eff.Config.Federation.NATS.LeafPort)
+	if err != nil || gotB != "nats://laptop-b.tailnet:7522" {
+		t.Fatalf("ResolvePeerLeafURL(laptop-b) = (%q, %v), want nats://laptop-b.tailnet:7522", gotB, err)
+	}
+	gotC, err := config.ResolvePeerLeafURL(eff.Config.Federation.Peers["laptop-c"], eff.Config.Federation.NATS.LeafPort)
+	if err != nil || gotC != "nats://[fd7a:115c:a1e0::1]:7522" {
+		t.Fatalf("ResolvePeerLeafURL(laptop-c) = (%q, %v), want nats://[fd7a:115c:a1e0::1]:7522", gotC, err)
+	}
+	gotRelay, err := config.ResolvePeerLeafURL(eff.Config.Federation.Peers["relay-1"], eff.Config.Federation.NATS.LeafPort)
+	if err != nil || gotRelay != "tls://relay-1.tailnet:7422" {
+		t.Fatalf("ResolvePeerLeafURL(relay-1) = (%q, %v), want tls://relay-1.tailnet:7422", gotRelay, err)
+	}
+
+	inert := config.OverriddenInertFederationKeys(eff.Config.Federation)
+	if len(inert) != 2 || inert[0] != "federation.max_concurrent_peers" || inert[1] != "federation.relay_pull_interval_seconds" {
+		t.Fatalf("unexpected overridden inert keys: %v", inert)
+	}
+
+	invalidCases := []struct {
+		name      string
+		yaml      string
+		forbidSub string
+	}{
+		{
+			name: "leaf_url with embedded credentials",
+			yaml: `
+node:
+  id: laptop-a
+federation:
+  mode: peer
+  peers:
+    laptop-b:
+      url: "https://laptop-b.tailnet:7337"
+      leaf_url: "nats://user:fixture-pass@laptop-b.tailnet:7422"
+      secret_env: PEER_B_SECRET
+`,
+			forbidSub: "fixture-pass",
+		},
+		{
+			name: "leaf_url with query string",
+			yaml: `
+node:
+  id: laptop-a
+federation:
+  mode: peer
+  peers:
+    laptop-b:
+      url: "https://laptop-b.tailnet:7337"
+      leaf_url: "nats://laptop-b.tailnet:7422?foo=bar"
+      secret_env: PEER_B_SECRET
+`,
+		},
+		{
+			name: "leaf_url with fragment",
+			yaml: `
+node:
+  id: laptop-a
+federation:
+  mode: peer
+  peers:
+    laptop-b:
+      url: "https://laptop-b.tailnet:7337"
+      leaf_url: "nats://laptop-b.tailnet:7422#frag"
+      secret_env: PEER_B_SECRET
+`,
+		},
+		{
+			name: "leaf_url with http scheme",
+			yaml: `
+node:
+  id: laptop-a
+federation:
+  mode: peer
+  peers:
+    laptop-b:
+      url: "https://laptop-b.tailnet:7337"
+      leaf_url: "http://laptop-b.tailnet:7422"
+      secret_env: PEER_B_SECRET
+`,
+		},
+		{
+			name: "leaf_url missing port",
+			yaml: `
+node:
+  id: laptop-a
+federation:
+  mode: peer
+  peers:
+    laptop-b:
+      url: "https://laptop-b.tailnet:7337"
+      leaf_url: "nats://laptop-b.tailnet"
+      secret_env: PEER_B_SECRET
+`,
+		},
+		{
+			name: "unknown federation.nats key",
+			yaml: "federation:\n  nats:\n    bogus: 1\n",
+		},
+		{
+			name: "zero federation.nats.leaf_port",
+			yaml: "federation:\n  nats:\n    leaf_port: 0\n",
+		},
+		{
+			name: "zero federation.nats.dup_window_seconds",
+			yaml: "federation:\n  nats:\n    dup_window_seconds: 0\n",
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := config.LoadConfig(&config.NamedYAML{Label: "test", YAML: tc.yaml}, nil, config.FlagOverrides{})
+			if err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+			if tc.forbidSub != "" && strings.Contains(err.Error(), tc.forbidSub) {
+				t.Fatalf("error %q leaked forbidden secret %q", err.Error(), tc.forbidSub)
+			}
+		})
+	}
+}

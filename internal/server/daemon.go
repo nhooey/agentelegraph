@@ -17,6 +17,7 @@ import (
 	"github.com/nhooey/agentelegraph/internal/config"
 	"github.com/nhooey/agentelegraph/internal/core"
 	"github.com/nhooey/agentelegraph/internal/eventlog"
+	"github.com/nhooey/agentelegraph/internal/natsfed"
 	"github.com/nhooey/agentelegraph/internal/storage/archive"
 	"github.com/nhooey/agentelegraph/internal/storage/bbolt"
 	"github.com/nhooey/agentelegraph/internal/storage/migrate"
@@ -63,6 +64,13 @@ func RunDaemonWithOptions(ctx context.Context, cfg config.AppConfig, opts Daemon
 		logger = slog.Default()
 	}
 	homeDir, _ := os.UserHomeDir()
+
+	if inertKeys := config.OverriddenInertFederationKeys(cfg.Federation); len(inertKeys) > 0 {
+		logger.Warn(
+			"Plan 17 HTTP-outbox federation tuning keys are inert under embedded NATS Leaf Node federation",
+			"keys", inertKeys,
+		)
+	}
 
 	// 1. Optional one-shot SQLite-to-bbolt auto-migration when configured.
 	migRes, err := migrate.AutoMigrateIfNeeded(cfg.Storage)
@@ -115,8 +123,38 @@ func RunDaemonWithOptions(ctx context.Context, cfg config.AppConfig, opts Daemon
 		return fmt.Errorf("initialize tiered store: %w", err)
 	}
 
-	// 3. Build CloudEvents event-log dispatcher (file + stdout + optional extension sinks).
-	dispatcher, err := buildEventDispatcher(cfg.EventLog, opts.ExtraEventSinks, logger)
+	// 3. Initialize embedded NATS JetStream Leaf Node federation engine (only when federation or NATS event_log sink is enabled).
+	fedEngine, err := natsfed.New(natsfed.EngineOptions{
+		Config:  cfg,
+		HomeDir: homeDir,
+		Logger:  logger,
+	})
+	if err != nil {
+		return fmt.Errorf("initialize embedded NATS federation engine: %w", err)
+	}
+	defer func() {
+		if closeErr := fedEngine.Close(context.Background()); closeErr != nil {
+			logger.Warn("failed to close embedded NATS federation engine", "error", closeErr)
+		}
+	}()
+
+	extraSinks := make([]eventlog.Sink, 0, len(opts.ExtraEventSinks)+1)
+	if cfg.EventLog.Enabled && cfg.EventLog.Sinks.NATS.Enabled && fedEngine.JetStream() != nil {
+		natsSink, sinkErr := eventlog.NewNATSSink(ctx, eventlog.NATSSinkOptions{
+			JS:       fedEngine.JetStream(),
+			Stream:   cfg.EventLog.Sinks.NATS.Stream,
+			MaxAge:   time.Duration(cfg.EventLog.Sinks.NATS.MaxAgeHours) * time.Hour,
+			MaxBytes: int64(cfg.EventLog.Sinks.NATS.MaxBytes),
+		})
+		if sinkErr != nil {
+			return fmt.Errorf("initialize event log NATS sink: %w", sinkErr)
+		}
+		extraSinks = append(extraSinks, natsSink)
+	}
+	extraSinks = append(extraSinks, opts.ExtraEventSinks...)
+
+	// 4. Build CloudEvents event-log dispatcher (file + stdout + embedded NATS AG_EVENTS + optional extension sinks).
+	dispatcher, err := buildEventDispatcher(cfg.EventLog, extraSinks, logger)
 	if err != nil {
 		return fmt.Errorf("initialize event log dispatcher: %w", err)
 	}
@@ -150,6 +188,7 @@ func RunDaemonWithOptions(ctx context.Context, cfg config.AppConfig, opts Daemon
 	brokerOpts.EventDispatcher = dispatcher
 	brokerOpts.EventLogIncludeBody = cfg.EventLog.IncludeBody
 	brokerOpts.WakeEndpoint = wakeEndpoint
+	brokerOpts.Federation = fedEngine
 	if opts.Clock != nil {
 		brokerOpts.Clock = opts.Clock
 	}
@@ -208,6 +247,15 @@ func RunDaemonWithOptions(ctx context.Context, cfg config.AppConfig, opts Daemon
 						)
 					}
 				})
+			},
+		})
+	}
+	if cfg.Federation.Mode != config.FederationModeDisabled {
+		bgTasks = append(bgTasks, BackgroundTask{
+			Name: "nats-federation",
+			Run: func(taskCtx context.Context) {
+				fedEngine.Start(taskCtx, svc)
+				<-taskCtx.Done()
 			},
 		})
 	}

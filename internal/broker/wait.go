@@ -245,6 +245,7 @@ func (s *BrokerService) waitInner(
 			s.hub.NotifyDelivery(sessionID)
 			for _, msg := range drained {
 				s.emitDeliveredEvent(ctx, msg)
+				s.maybePublishFederatedDeliveryReceipt(ctx, msg)
 			}
 			outcome = WaitOutcome{Kind: WaitOutcomeDelivered, Messages: drained}
 			break

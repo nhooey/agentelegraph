@@ -16,22 +16,25 @@ const (
 	// DefaultSystemConfigPath is the default path checked for optional system configuration.
 	DefaultSystemConfigPath = "/etc/agentelegraph/config.yaml"
 
-	DefaultFederationMaxConcurrentPeers        = 8
-	MaxFederationConcurrentPeers               = 256
-	DefaultFederationRequestTimeoutMs   uint64 = 10_000
-	MaxFederationRequestTimeoutMs       uint64 = 300_000
-	DefaultFederationInitialBackoffMs   uint64 = 500
-	DefaultFederationMaxBackoffMs       uint64 = 30_000
-	MaxFederationBackoffMs              uint64 = 3_600_000
-	DefaultFederationRelayPullInterval  uint64 = 30
-	MaxFederationRelayPullInterval      uint64 = 86_400
-	DefaultWakeCooldownSeconds          uint64 = 30
-	MaxWakeCooldownSeconds              uint64 = 86_400
-	DefaultWakeTimeoutSeconds           uint64 = 300
-	MaxWakeTimeoutSeconds               uint64 = 86_400
-	MinUnreadAlertPollIntervalMs        uint64 = 100
-	DefaultStoragePluginTimeoutMs       uint64 = 5000
-	DefaultMultiplexerPluginTimeoutMs   uint64 = 1000
+	DefaultFederationMaxConcurrentPeers          = 8
+	MaxFederationConcurrentPeers                 = 256
+	DefaultFederationRequestTimeoutMs     uint64 = 10_000
+	MaxFederationRequestTimeoutMs         uint64 = 300_000
+	DefaultFederationInitialBackoffMs     uint64 = 500
+	DefaultFederationMaxBackoffMs         uint64 = 30_000
+	MaxFederationBackoffMs                uint64 = 3_600_000
+	DefaultFederationRelayPullInterval    uint64 = 30
+	MaxFederationRelayPullInterval        uint64 = 86_400
+	DefaultFederationNATSLeafPort         uint16 = 7422
+	DefaultFederationNATSMaxBytes         uint64 = 268_435_456
+	DefaultFederationNATSDupWindowSeconds uint64 = 120
+	DefaultWakeCooldownSeconds            uint64 = 30
+	MaxWakeCooldownSeconds                uint64 = 86_400
+	DefaultWakeTimeoutSeconds             uint64 = 300
+	MaxWakeTimeoutSeconds                 uint64 = 86_400
+	MinUnreadAlertPollIntervalMs          uint64 = 100
+	DefaultStoragePluginTimeoutMs         uint64 = 5000
+	DefaultMultiplexerPluginTimeoutMs     uint64 = 1000
 )
 
 // AppConfig is the validated runtime configuration for agentelegraph.
@@ -335,6 +338,7 @@ const (
 // FederationPeerConfig configures a remote peer under federation.peers.<node_id>.
 type FederationPeerConfig struct {
 	URL           string   `yaml:"url" json:"url"`
+	LeafURL       *string  `yaml:"leaf_url,omitempty" json:"leaf_url,omitempty"`
 	SecretEnv     *string  `yaml:"secret_env,omitempty" json:"secret_env,omitempty"`
 	SecretFile    *string  `yaml:"secret_file,omitempty" json:"secret_file,omitempty"`
 	Via           *string  `yaml:"via,omitempty" json:"via,omitempty"`
@@ -347,6 +351,14 @@ func (p FederationPeerConfig) SecretSource() (SecretSource, error) {
 	return SecretSourceFromRequiredPair(p.SecretEnv, p.SecretFile)
 }
 
+// FederationNATSConfig configures the embedded NATS JetStream Leaf Node transport under `federation.nats`.
+type FederationNATSConfig struct {
+	LeafPort         uint16 `yaml:"leaf_port" json:"leaf_port"`
+	StoreDir         string `yaml:"store_dir" json:"store_dir"`
+	MaxBytes         uint64 `yaml:"max_bytes" json:"max_bytes"`
+	DupWindowSeconds uint64 `yaml:"dup_window_seconds" json:"dup_window_seconds"`
+}
+
 // FederationConfig configures multi-machine store-and-forward federation under `federation`.
 type FederationConfig struct {
 	Mode                     FederationMode                  `yaml:"mode" json:"mode"`
@@ -357,6 +369,7 @@ type FederationConfig struct {
 	InitialBackoffMs         uint64                          `yaml:"initial_backoff_ms" json:"initial_backoff_ms"`
 	MaxBackoffMs             uint64                          `yaml:"max_backoff_ms" json:"max_backoff_ms"`
 	RelayPullIntervalSeconds uint64                          `yaml:"relay_pull_interval_seconds" json:"relay_pull_interval_seconds"`
+	NATS                     FederationNATSConfig            `yaml:"nats" json:"nats"`
 }
 
 // EventLogDurability configures write durability for the append-only event log.

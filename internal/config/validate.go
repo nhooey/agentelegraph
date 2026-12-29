@@ -3,9 +3,11 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -421,6 +423,9 @@ func validateFederationConfig(node NodeConfig, fed FederationConfig) error {
 	if fed.MaxBackoffMs < fed.InitialBackoffMs {
 		return invalidValue("federation.max_backoff_ms", fmt.Sprintf("%d", fed.MaxBackoffMs), "must be >= federation.initial_backoff_ms")
 	}
+	if err := validateFederationNATSConfig(fed.NATS); err != nil {
+		return err
+	}
 
 	for _, rawPeerID := range sortedKeys(fed.Peers) {
 		peer := fed.Peers[rawPeerID]
@@ -434,6 +439,11 @@ func validateFederationConfig(node NodeConfig, fed FederationConfig) error {
 		}
 		if err := validatePeerURL(prefix+".url", peer.URL); err != nil {
 			return err
+		}
+		if peer.LeafURL != nil {
+			if err := validatePeerLeafURL(prefix+".leaf_url", *peer.LeafURL); err != nil {
+				return err
+			}
 		}
 		if err := validateSecretSourcePair(prefix, rawPeerID, "secret_env", "secret_file", true, peer.SecretEnv, peer.SecretFile); err != nil {
 			return err
@@ -558,6 +568,119 @@ func validatePeerURL(key, raw string) error {
 		return invalidValue(key, redactParsedURL(raw, parsed), "base peer URL must not include a fragment")
 	}
 	return nil
+}
+
+func validateFederationNATSConfig(natsCfg FederationNATSConfig) error {
+	if natsCfg.LeafPort == 0 {
+		return invalidValue("federation.nats.leaf_port", "0", "must be in 1..=65535")
+	}
+	if strings.TrimSpace(natsCfg.StoreDir) == "" {
+		return invalidValue("federation.nats.store_dir", natsCfg.StoreDir, "must not be empty")
+	}
+	if strings.ContainsRune(natsCfg.StoreDir, 0) {
+		return invalidValue("federation.nats.store_dir", strings.ReplaceAll(natsCfg.StoreDir, "\x00", `\0`), "must not contain NUL bytes")
+	}
+	if natsCfg.MaxBytes == 0 {
+		return invalidValue("federation.nats.max_bytes", "0", "must be >= 1")
+	}
+	if natsCfg.DupWindowSeconds == 0 {
+		return invalidValue("federation.nats.dup_window_seconds", "0", "must be >= 1")
+	}
+	return nil
+}
+
+func validatePeerLeafURL(key, raw string) error {
+	if strings.TrimSpace(raw) == "" {
+		return invalidValue(key, "", "must not be empty")
+	}
+	if hasWhitespaceOrControl(raw) {
+		return invalidValue(key, redactRawURLUserinfo(raw), "must not contain whitespace or control characters")
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return &ConfigError{
+			Key:    key,
+			Value:  redactRawURLUserinfo(raw),
+			Reason: fmt.Sprintf("must be a valid nats://host:port or tls://host:port URL (%v)", err),
+			Cause:  err,
+		}
+	}
+	if parsed.Scheme != "nats" && parsed.Scheme != "tls" {
+		return invalidValue(key, redactParsedURL(raw, parsed), fmt.Sprintf("unsupported leaf_url scheme %q; must use nats or tls", parsed.Scheme))
+	}
+	_, rest, ok := strings.Cut(raw, "://")
+	if !ok || strings.HasPrefix(rest, "/") || strings.HasPrefix(rest, `\`) || parsed.Host == "" {
+		return invalidValue(key, redactParsedURL(raw, parsed), "must include a non-empty host:port")
+	}
+	if parsed.User != nil {
+		return invalidValue(key, redactParsedURL(raw, parsed), "must not contain embedded username or password credentials (use secret_env or secret_file instead)")
+	}
+	if parsed.RawQuery != "" || strings.Contains(raw, "?") {
+		return invalidValue(key, redactParsedURL(raw, parsed), "leaf_url must not include a query string")
+	}
+	if parsed.Fragment != "" || strings.Contains(raw, "#") {
+		return invalidValue(key, redactParsedURL(raw, parsed), "leaf_url must not include a fragment")
+	}
+	if parsed.Path != "" {
+		return invalidValue(key, redactParsedURL(raw, parsed), "leaf_url must not include a path")
+	}
+	host, portStr, err := net.SplitHostPort(parsed.Host)
+	if err != nil || strings.TrimSpace(host) == "" || portStr == "" {
+		return invalidValue(key, redactParsedURL(raw, parsed), "must include an explicit host and port (nats://host:port or tls://host:port)")
+	}
+	port, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil || port == 0 {
+		return invalidValue(key, redactParsedURL(raw, parsed), "port must be in 1..=65535")
+	}
+	return nil
+}
+
+// ResolvePeerLeafURL returns peer.LeafURL when explicitly set, or deterministically derives
+// `nats://<url-hostname>:<defaultLeafPort>` from peer.URL paired with federation.nats.leaf_port.
+func ResolvePeerLeafURL(peer FederationPeerConfig, defaultLeafPort uint16) (string, error) {
+	if peer.LeafURL != nil && strings.TrimSpace(*peer.LeafURL) != "" {
+		if err := validatePeerLeafURL("leaf_url", *peer.LeafURL); err != nil {
+			return "", err
+		}
+		return *peer.LeafURL, nil
+	}
+	if defaultLeafPort == 0 {
+		defaultLeafPort = DefaultFederationNATSLeafPort
+	}
+	if err := validatePeerURL("url", peer.URL); err != nil {
+		return "", err
+	}
+	parsed, err := url.Parse(peer.URL)
+	if err != nil {
+		return "", err
+	}
+	hostname := parsed.Hostname()
+	if hostname == "" {
+		return "", invalidValue("url", peer.URL, "must include a non-empty hostname")
+	}
+	return "nats://" + net.JoinHostPort(hostname, strconv.Itoa(int(defaultLeafPort))), nil
+}
+
+// OverriddenInertFederationKeys returns the sorted list of Plan 17 HTTP-outbox tuning keys
+// that were overridden from their shipped defaults (inert under embedded NATS Leaf Node federation).
+func OverriddenInertFederationKeys(fed FederationConfig) []string {
+	var overridden []string
+	if fed.MaxConcurrentPeers != 0 && fed.MaxConcurrentPeers != DefaultFederationMaxConcurrentPeers {
+		overridden = append(overridden, "federation.max_concurrent_peers")
+	}
+	if fed.RequestTimeoutMs != 0 && fed.RequestTimeoutMs != DefaultFederationRequestTimeoutMs {
+		overridden = append(overridden, "federation.request_timeout_ms")
+	}
+	if fed.InitialBackoffMs != 0 && fed.InitialBackoffMs != DefaultFederationInitialBackoffMs {
+		overridden = append(overridden, "federation.initial_backoff_ms")
+	}
+	if fed.MaxBackoffMs != 0 && fed.MaxBackoffMs != DefaultFederationMaxBackoffMs {
+		overridden = append(overridden, "federation.max_backoff_ms")
+	}
+	if fed.RelayPullIntervalSeconds != 0 && fed.RelayPullIntervalSeconds != DefaultFederationRelayPullInterval {
+		overridden = append(overridden, "federation.relay_pull_interval_seconds")
+	}
+	return overridden
 }
 
 func redactParsedURL(raw string, u *url.URL) string {

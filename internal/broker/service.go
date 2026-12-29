@@ -39,6 +39,10 @@ type BrokerService struct {
 	eventDispatcher eventlog.EventDispatcher
 	eventBuilder    *eventlog.Builder
 
+	localNode  *core.NodeId
+	fedMu      sync.RWMutex
+	federation FederationTransport
+
 	mcpToolsListedCount atomic.Uint64
 
 	shutdownCtx    context.Context
@@ -155,6 +159,13 @@ func NewBrokerService(store storage.BrokerStore, opts BrokerOptions) *BrokerServ
 		},
 	})
 
+	var parsedLocalNode *core.NodeId
+	if opts.NodeID != "" {
+		if n, err := core.ParseNodeId(opts.NodeID); err == nil {
+			parsedLocalNode = &n
+		}
+	}
+
 	svc := &BrokerService{
 		store:                       store,
 		hub:                         NewWakeupHub(),
@@ -169,6 +180,8 @@ func NewBrokerService(store storage.BrokerStore, opts BrokerOptions) *BrokerServ
 		antigravityUserMarkdownSafe: opts.AntigravityUserMarkdownSafe,
 		eventDispatcher:             opts.EventDispatcher,
 		eventBuilder:                eventBuilder,
+		localNode:                   parsedLocalNode,
+		federation:                  opts.Federation,
 		shutdownCtx:                 shutdownCtx,
 		shutdownCancel:              shutdownCancel,
 	}
