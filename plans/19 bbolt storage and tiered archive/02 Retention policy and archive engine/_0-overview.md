@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - retention-policy-config-and-pure-evaluator
   - partitioned-archive-writer-and-compaction-sweeper
