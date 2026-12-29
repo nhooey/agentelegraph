@@ -29,7 +29,7 @@ let
     version = "0.3.0";
     inherit src;
     subPackages = [ "cmd/agentelegraph" ];
-    vendorHash = "sha256-GQgRDdLqvxsfD+s+0z21GTTCGvpYjPzuSZJe55KzqgM=";
+    vendorHash = "sha256-vzDFSyYQSGk6qxalLIjRH+tkVUoqrz6FhxAV6sNLy6k=";
     env.CGO_ENABLED = 0;
     flags = [ "-trimpath" ];
     ldflags = [

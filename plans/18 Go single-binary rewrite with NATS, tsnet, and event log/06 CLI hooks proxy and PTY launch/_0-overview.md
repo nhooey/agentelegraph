@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - native-cli-subcommands-and-fast-harness-hooks
   - reconnect-mcp-proxy-pty-launch-and-push-bridge
