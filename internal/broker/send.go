@@ -3,6 +3,7 @@ package broker
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"time"
@@ -64,13 +65,14 @@ const (
 type resolvedSendTarget struct {
 	kind          sendTargetKind
 	toSession     core.SessionId
+	remoteNode    *core.NodeId
 	filter        query.SessionSelector
 	minRecipients int
 	maxRecipients int
 	dryRun        bool
 }
 
-func resolveSendTarget(params SendMessageParams) (resolvedSendTarget, error) {
+func resolveSendTarget(params SendMessageParams, localNode *core.NodeId) (resolvedSendTarget, error) {
 	hasSingle := nonBlank(params.ToSession)
 	hasFilter := params.ToFilter != nil
 
@@ -98,6 +100,18 @@ func resolveSendTarget(params SendMessageParams) (resolvedSendTarget, error) {
 				Kind:    ErrKindInvalidSendTarget,
 				Message: "`min_recipients` and `max_recipients` are only supported with `to_filter`",
 			}
+		}
+		if strings.Contains(*params.ToSession, "@") {
+			addr, err := core.ParsePeerAddress(*params.ToSession)
+			if err != nil {
+				return resolvedSendTarget{}, wrapError(err)
+			}
+			addr = addr.NormalizeForLocalNode(localNode)
+			return resolvedSendTarget{
+				kind:       sendTargetSingle,
+				toSession:  addr.Session(),
+				remoteNode: addr.Node(),
+			}, nil
 		}
 		toID, err := core.ParseSessionId(*params.ToSession)
 		if err != nil {
@@ -203,7 +217,7 @@ func (s *BrokerService) sendInner(
 		return query.CommandEnvelope[SendMessageResponse]{}, err
 	}
 
-	target, err := resolveSendTarget(params)
+	target, err := resolveSendTarget(params, s.localNodeID())
 	if err != nil {
 		return query.CommandEnvelope[SendMessageResponse]{}, err
 	}
@@ -272,6 +286,25 @@ func (s *BrokerService) sendInner(
 	)
 
 	if target.kind == sendTargetSingle {
+		if target.remoteNode != nil {
+			return s.sendFederatedMessage(
+				ctx,
+				fromSession,
+				target.toSession,
+				*target.remoteNode,
+				params.ThreadID,
+				idempotencyKey,
+				params.Body,
+				params.Metadata,
+				requireAck,
+				ackTimeoutSeconds,
+				unreadAlertAt,
+				waitReplyDuration,
+				now,
+				mcpSessionID,
+				preserveReplyBody,
+			)
+		}
 		return s.sendSingleMessage(
 			ctx,
 			fromSession,
@@ -470,41 +503,9 @@ func (s *BrokerService) sendSingleMessage(
 
 	s.storeMu.Lock()
 	// Cold-start seeding for configured permanent identities with wake_command.
-	if rec, err := s.store.GetSession(toSession); err == nil && rec == nil {
-		if identity, ok := s.staticIdentities[toSession]; ok && identity.Wake != nil {
-			dormantWS := "/"
-			if identity.Wake.WorkingDir != nil {
-				ws := strings.TrimSpace(*identity.Wake.WorkingDir)
-				if ws != "" && !strings.HasPrefix(ws, "/nix/store") {
-					dormantWS = ws
-				}
-			}
-			staticVendor, _ := core.ParseClientVendor("static")
-			seedPolicy := identity.DormantSeedPolicy()
-			sec := identity.Secret
-			if _, regErr := s.store.Register(core.RegisterInput{
-				SessionID:             toSession,
-				Vendor:                staticVendor,
-				Workspace:             dormantWS,
-				Description:           cloneStrPtr(identity.Description),
-				Metadata:              map[string]string{},
-				SupportsClaudeChannel: false,
-				Mode:                  core.RegisterModeOnDemand,
-				ProvidedSecret:        &sec,
-				GeneratedSecret:       sec,
-				HasActiveListener:     false,
-				SessionTTLSeconds:     s.sessionsConfig.TTLSeconds,
-				StaticIdentity:        &seedPolicy,
-				Now:                   now,
-			}); regErr != nil {
-				s.storeMu.Unlock()
-				return query.CommandEnvelope[SendMessageResponse]{}, wrapError(regErr)
-			}
-			if _, exitErr := s.store.MarkSessionExited(toSession, now); exitErr != nil {
-				s.storeMu.Unlock()
-				return query.CommandEnvelope[SendMessageResponse]{}, wrapError(exitErr)
-			}
-		}
+	if err := s.seedDormantStaticIdentityLocked(toSession, now); err != nil {
+		s.storeMu.Unlock()
+		return query.CommandEnvelope[SendMessageResponse]{}, wrapError(err)
 	}
 
 	stored, err := s.store.SendMessage(core.SendMessageInput{
@@ -743,6 +744,7 @@ func (s *BrokerService) awaitScopedReply(
 		if claimed != nil {
 			s.hub.NotifyDelivery(claimed.ToSession)
 			s.emitDeliveredEvent(ctx, *claimed)
+			s.maybePublishFederatedDeliveryReceipt(ctx, *claimed)
 			outcome = replyWaitOutcome{kind: replyOutcomeReceived, reply: claimed}
 			break
 		}
@@ -1176,6 +1178,26 @@ func (s *BrokerService) Revoke(
 		return query.CommandEnvelope[RevokeMessageResponse]{}, wrapError(getErr)
 	}
 
+	remoteRevokeQueued := false
+	if fed := s.Federation(); fed != nil && revoked.OriginNode != nil && revoked.EnvelopeID != nil && *revoked.OriginNode == fed.LocalNode() {
+		switch prevState {
+		case core.DeliveryStateQueuedForPeer:
+			// Pre-handoff local revoke: cancel the buffered FED_OUT entry via DeleteMsg.
+			if _, cancelErr := fed.CancelLocalOutbound(ctx, *revoked.EnvelopeID); cancelErr != nil {
+				slog.Warn("failed to delete pre-handoff FED_OUT entry on local revoke", "envelope_id", revoked.EnvelopeID.String(), "error", cancelErr)
+			}
+		case core.DeliveryStatePending:
+			// Post-handoff revoke: publish a remote revoke tombstone to the destination node.
+			if addr, parseErr := core.ParsePeerAddress(revoked.ToSession.String()); parseErr == nil && addr.Node() != nil {
+				if pubErr := fed.PublishRevoke(ctx, *addr.Node(), *revoked.EnvelopeID, now); pubErr != nil {
+					slog.Warn("failed to publish remote revoke tombstone", "target_node", addr.Node().String(), "envelope_id", revoked.EnvelopeID.String(), "error", pubErr)
+				} else {
+					remoteRevokeQueued = true
+				}
+			}
+		}
+	}
+
 	// Emit message.revoked CloudEvent after commit.
 	revEnv, revErr := s.eventBuilder.MessageRevoked(eventlog.MessageRevokedData{
 		MessageID:     revoked.ID.Int64(),
@@ -1193,7 +1215,7 @@ func (s *BrokerService) Revoke(
 	}
 	var rendered *string
 	if echoRendered {
-		card := display.BuildRevokeCardWithRemote(revoked.ToSession.String(), revoked.ID.Int64(), false, s.display)
+		card := display.BuildRevokeCardWithRemote(revoked.ToSession.String(), revoked.ID.Int64(), remoteRevokeQueued, s.display)
 		r := display.RenderMarkdown(card, s.display, nil)
 		rendered = &r
 	}
@@ -1202,7 +1224,7 @@ func (s *BrokerService) Revoke(
 	return query.NewCommandEnvelopeWithAwareness(
 		RevokeMessageResponse{
 			Message:            revoked,
-			RemoteRevokeQueued: false,
+			RemoteRevokeQueued: remoteRevokeQueued,
 			EchoRendered:       echoRendered,
 			Rendered:           rendered,
 		},

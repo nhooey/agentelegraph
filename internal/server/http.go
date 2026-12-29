@@ -120,6 +120,7 @@ func NewRouter(svc *broker.BrokerService, cfg config.AppConfig, opts RouterOptio
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", h.handleHealthz)
+	mux.HandleFunc("GET /federation/status", h.handleFederationStatus)
 	mux.HandleFunc("POST /query", h.handleQuery)
 	mux.HandleFunc("POST /sessions/register", h.handleRegisterSession)
 	mux.HandleFunc("GET /messages/{id}", h.handleGetMessage)
@@ -177,6 +178,10 @@ func (h *httpHandlers) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 		metrics.ChannelSubscribers,
 		metrics.MCPToolsListedCount,
 	))
+}
+
+func (h *httpHandlers) handleFederationStatus(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, h.broker.FederationStatus())
 }
 
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {

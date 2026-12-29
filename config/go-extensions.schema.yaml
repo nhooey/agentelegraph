@@ -212,3 +212,41 @@ $defs:
         type: string
         minLength: 1
     additionalProperties: false
+  FederationNATSConfig:
+    description: Embedded NATS JetStream Leaf Node federation transport settings.
+    type: object
+    properties:
+      dup_window_seconds:
+        description: JetStream MsgID deduplication window in seconds (>= 1).
+        type: integer
+        format: uint64
+        minimum: 1
+      leaf_port:
+        description: TCP port for incoming NATS Leaf Node connections (1..=65535).
+        type: integer
+        format: uint16
+        minimum: 1
+        maximum: 65535
+      max_bytes:
+        description: Maximum total bytes retained by federation JetStream streams (>= 1).
+        type: integer
+        format: uint64
+        minimum: 1
+      store_dir:
+        description: Directory where embedded NATS JetStream durable storage is kept (0o700).
+        type: string
+        minLength: 1
+    additionalProperties: false
+  FederationConfig:
+    properties:
+      nats:
+        description: Embedded NATS JetStream Leaf Node federation transport settings.
+        $ref: '#/$defs/FederationNATSConfig'
+  FederationPeerConfig:
+    properties:
+      leaf_url:
+        description: Optional explicit NATS Leaf Node dial URL (`nats://host:port` or `tls://host:port`, no embedded credentials, query, or fragment).
+        type:
+          - string
+          - 'null'
+        minLength: 1

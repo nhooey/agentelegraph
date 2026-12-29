@@ -68,3 +68,15 @@ event_log:
       max_age_hours: 168
       # Maximum retention size in bytes for events in the local JetStream stream (>= 1).
       max_bytes: 268435456
+
+federation:
+  # Embedded NATS JetStream Leaf Node federation transport settings.
+  nats:
+    # TCP port for incoming NATS Leaf Node connections (1..=65535).
+    leaf_port: 7422
+    # Directory where embedded NATS JetStream durable storage is kept (0o700).
+    store_dir: "~/.local/share/agentelegraph/nats"
+    # Maximum total bytes retained by federation JetStream streams (>= 1; 256 MiB default).
+    max_bytes: 268435456
+    # JetStream MsgID deduplication window in seconds (>= 1; 120s default).
+    dup_window_seconds: 120

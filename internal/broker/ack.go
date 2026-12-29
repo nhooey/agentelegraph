@@ -59,6 +59,7 @@ func (s *BrokerService) Ack(
 	if wasPending && acked.Status.IsDelivered() {
 		s.emitDeliveredEvent(ctx, acked)
 	}
+	s.maybePublishFederatedAck(ctx, acked, params.Status, now)
 	ackEnv, ackErr := s.eventBuilder.AckUpdated(eventlog.AckUpdatedInput{
 		MessageID:        acked.ID.Int64(),
 		FromSession:      acked.FromSession.String(),
