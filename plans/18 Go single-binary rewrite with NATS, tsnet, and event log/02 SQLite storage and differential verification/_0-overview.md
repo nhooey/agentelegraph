@@ -1,8 +1,8 @@
 ---
-state: approved
+state: implemented
 needs:
   - pure-go-sqlite-store-and-0001-0017-migration-parity
-  - rapid-property-based-differential-test-suite
+  - 19 bbolt storage and tiered archive/rapid-differential-crash-and-compaction-suite
 ---
 
 # SQLite storage and differential verification

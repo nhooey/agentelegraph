@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -26,7 +27,7 @@ import (
 	"github.com/nhooey/agentelegraph/internal/storage"
 	"github.com/nhooey/agentelegraph/internal/storage/archive"
 	"github.com/nhooey/agentelegraph/internal/storage/bbolt"
-	"github.com/nhooey/agentelegraph/internal/storage/sqlite"
+	"github.com/nhooey/agentelegraph/internal/storage/migrate"
 	"github.com/nhooey/agentelegraph/internal/storage/tiered"
 )
 
@@ -794,52 +795,39 @@ func TestRunDaemonAutoMigrateSqliteAndArchiveSweeper(t *testing.T) {
 	archiveDir := filepath.Join(dir, "archive")
 
 	// Seed a legacy SQLite broker database with two sessions and one old terminal message.
-	legacyStore, err := sqlite.Open(sqlitePath, 5000, config.SqliteSynchronousFull)
-	if err != nil {
-		t.Fatalf("sqlite.Open: %v", err)
-	}
 	t0, _ := core.NewTimestampMs(1_700_000_000_000)
 	t1, _ := core.NewTimestampMs(1_700_000_001_000)
 	aliceID, _ := core.ParseSessionId("alice")
 	bobID, _ := core.ParseSessionId("bob")
-	vendor, _ := core.ParseClientVendor("codex")
 	const aliceRawSecret = "alice-secret-value-123456"
 	const bobRawSecret = "bob-secret-value-123456"
-	aliceSecret, _ := core.ParseSessionSecret(aliceRawSecret)
-	bobSecret, _ := core.ParseSessionSecret(bobRawSecret)
-	for _, s := range []struct {
-		id  core.SessionId
-		sec core.SessionSecret
-	}{
-		{aliceID, aliceSecret},
-		{bobID, bobSecret},
-	} {
-		if _, err := legacyStore.Register(core.RegisterInput{
-			SessionID:       s.id,
-			Vendor:          vendor,
-			Workspace:       "/repo",
-			Mode:            core.RegisterModeListen,
-			GeneratedSecret: s.sec,
-			Now:             t0,
-		}); err != nil {
-			t.Fatalf("seed legacy session %s: %v", s.id, err)
+	msgID, _ := core.NewMessageId(1)
+	if err := migrate.SeedLegacySqliteDB(sqlitePath, func(db *sql.DB) error {
+		if _, err := db.Exec(`
+			INSERT INTO sessions (
+				session_id, vendor, workspace, description, conversation_id, metadata_json,
+				supports_claude_channel, mode, registered_at_ms, last_seen_at_ms, exited_at_ms,
+				session_epoch, session_secret
+			) VALUES
+				(?, 'codex', '/repo', NULL, NULL, '{}', 0, 'listen', ?, ?, NULL, 1, ?),
+				(?, 'codex', '/repo', NULL, NULL, '{}', 0, 'listen', ?, ?, NULL, 1, ?)
+		`,
+			aliceID.String(), t0.Int64(), t0.Int64(), aliceRawSecret,
+			bobID.String(), t0.Int64(), t1.Int64(), bobRawSecret,
+		); err != nil {
+			return err
 		}
-	}
-	sendRes, err := legacyStore.SendMessage(core.SendMessageInput{
-		FromSession: aliceID,
-		ToSession:   bobID,
-		Body:        "migrated and archived payload",
-		Now:         t0,
-	})
-	if err != nil {
-		t.Fatalf("seed legacy message: %v", err)
-	}
-	msgID := sendRes.Message.ID
-	if _, err := legacyStore.DrainUnread(bobID, t1, core.RedeliveryPolicy{}); err != nil {
-		t.Fatalf("drain legacy message: %v", err)
-	}
-	if err := legacyStore.Close(); err != nil {
-		t.Fatalf("legacyStore.Close: %v", err)
+		if _, err := db.Exec(`
+			INSERT INTO messages (
+				id, from_session, to_session, thread_id, body, metadata_json,
+				delivery_state, created_at_ms, delivered_at_ms, delivery_attempts
+			) VALUES (?, ?, ?, NULL, 'migrated and archived payload', '{}', 'delivered', ?, ?, 1)
+		`, msgID.Int64(), aliceID.String(), bobID.String(), t0.Int64(), t1.Int64()); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("SeedLegacySqliteDB: %v", err)
 	}
 
 	// Start daemon 10 days after the message was created so the archive sweeper seals it.
@@ -892,7 +880,9 @@ func TestRunDaemonAutoMigrateSqliteAndArchiveSweeper(t *testing.T) {
 	defer func() {
 		if !stopped {
 			cancel()
-			<-errCh
+			if err := <-errCh; err != nil {
+				t.Errorf("RunDaemon shutdown: %v", err)
+			}
 		}
 	}()
 
