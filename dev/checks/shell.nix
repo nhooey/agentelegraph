@@ -13,6 +13,7 @@ let
     ../../tests/fixtures/agy/mock_agy_exit_hang.sh
     ../../tests/fixtures/agy/mock_agy_mcp_ready.sh
     ../../tests/fixtures/agy/mock_agy_tmux_exit_hang.sh
+    ../../tools/check-go-sdk-session-store-canary.sh
   ];
 in
 {
