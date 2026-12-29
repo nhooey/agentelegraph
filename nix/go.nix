@@ -24,25 +24,69 @@ let
     ];
   };
 
-  package = pkgs.buildGoModule {
-    pname = "agentelegraph-go";
-    version = "0.3.0";
-    inherit src;
-    subPackages = [ "cmd/agentelegraph" ];
-    vendorHash = "sha256-vzDFSyYQSGk6qxalLIjRH+tkVUoqrz6FhxAV6sNLy6k=";
-    env.CGO_ENABLED = 0;
-    flags = [ "-trimpath" ];
-    ldflags = [
-      "-s"
-      "-w"
-    ];
-    doCheck = false;
-    meta = {
-      description = "Go single-binary implementation of the agentelegraph local MCP broker";
-      mainProgram = "agentelegraph";
+  version = "0.3.0";
+  vendorHash = "sha256-EvBg7WjDjc3y+JhRI4XsNByuee2msn7M+pVjUCgaZAs=";
+
+  tsOmitTags = [
+    "ts_omit_ssh"
+    "ts_omit_taildrop"
+    "ts_omit_webclient"
+    "ts_omit_aws"
+    "ts_omit_kube"
+    "ts_omit_bird"
+    "ts_omit_capture"
+    "ts_omit_drive"
+    "ts_omit_tap"
+    "ts_omit_portmapper"
+    "ts_omit_wakeonlan"
+    "ts_omit_syspolicy"
+    "ts_omit_desktop_sessions"
+  ];
+
+  mkGoPackage =
+    {
+      pname,
+      tags,
+      description,
+    }:
+    pkgs.buildGoModule {
+      inherit
+        pname
+        version
+        src
+        vendorHash
+        tags
+        ;
+      subPackages = [ "cmd/agentelegraph" ];
+      env.CGO_ENABLED = 0;
+      flags = [ "-trimpath" ];
+      ldflags = [
+        "-s"
+        "-w"
+      ];
+      doCheck = false;
+      meta = {
+        inherit description;
+        mainProgram = "agentelegraph";
+      };
     };
+
+  package = mkGoPackage {
+    pname = "agentelegraph-go";
+    tags = tsOmitTags;
+    description = "Go single-binary implementation of the agentelegraph local MCP broker";
+  };
+
+  slimPackage = mkGoPackage {
+    pname = "agentelegraph-slim";
+    tags = [ "notsnet" ];
+    description = "Slim Go single-binary implementation of the agentelegraph local MCP broker built without embedded tsnet";
   };
 in
 {
-  inherit src package;
+  inherit
+    src
+    package
+    slimPackage
+    ;
 }

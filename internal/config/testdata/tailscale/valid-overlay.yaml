@@ -1,0 +1,10 @@
+tailscale:
+  enabled: true
+  hostname: "broker-a"
+  state_dir: "/var/lib/agentelegraph/tsnet"
+  auth_key_env: "TS_AUTHKEY"
+  ephemeral: true
+  control_url: "https://headscale.example.com"
+  serve_http: true
+  serve_tls: true
+  grant_capability: "example.com/cap/agentelegraph"

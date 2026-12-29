@@ -6,6 +6,9 @@ properties:
   event_log:
     description: Downstream-agnostic CloudEvents 1.0 append-only event log settings.
     $ref: '#/$defs/EventLogConfig'
+  tailscale:
+    description: Opt-in embedded userspace Tailscale networking and Grants settings.
+    $ref: '#/$defs/TailscaleConfig'
 $defs:
   EventLogDurability:
     description: Write durability policy for the append-only event log (`best_effort` or `sync_file`).
@@ -250,3 +253,52 @@ $defs:
           - string
           - 'null'
         minLength: 1
+  TailscaleConfig:
+    description: Opt-in embedded userspace Tailscale networking via tsnet.
+    type: object
+    properties:
+      auth_key_env:
+        description: Optional environment variable name containing a Tailscale auth key (mutually exclusive with auth_key_file).
+        type:
+          - string
+          - 'null'
+        minLength: 1
+      auth_key_file:
+        description: Optional path to a file containing a Tailscale auth key (mutually exclusive with auth_key_env).
+        type:
+          - string
+          - 'null'
+        minLength: 1
+      control_url:
+        description: Optional custom Tailscale coordination server URL (`http://` or `https://`, no embedded credentials).
+        type:
+          - string
+          - 'null'
+        minLength: 1
+      enabled:
+        description: Enable embedded userspace Tailscale networking (zero initialization or network contact when false).
+        type: boolean
+      ephemeral:
+        description: Register as an ephemeral Tailscale node.
+        type: boolean
+      grant_capability:
+        description: Optional Tailscale Grants capability key required in PeerCapMap for tailnet HTTP/MCP and NATS LeafNode callers.
+        type:
+          - string
+          - 'null'
+        minLength: 1
+      hostname:
+        description: Tailnet node hostname presented to the coordination server.
+        type: string
+        minLength: 1
+      serve_http:
+        description: Serve HTTP/MCP over the tailnet via tsnet.Server.Listen.
+        type: boolean
+      serve_tls:
+        description: Serve HTTPS/MCP over the tailnet via tsnet.Server.ListenTLS.
+        type: boolean
+      state_dir:
+        description: Directory where tsnet persistent state is stored (0o700).
+        type: string
+        minLength: 1
+    additionalProperties: false

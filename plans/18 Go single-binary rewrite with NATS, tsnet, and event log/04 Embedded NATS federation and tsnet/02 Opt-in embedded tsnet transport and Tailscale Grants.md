@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - embedded-nats-jetstream-leaf-node-federation-engine
 touches:

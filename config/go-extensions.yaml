@@ -80,3 +80,25 @@ federation:
     max_bytes: 268435456
     # JetStream MsgID deduplication window in seconds (>= 1; 120s default).
     dup_window_seconds: 120
+
+tailscale:
+  # Opt-in embedded userspace Tailscale networking (zero network contact when false).
+  enabled: false
+  # Tailnet node hostname presented to the coordination server.
+  hostname: "agentelegraph"
+  # Directory where tsnet persistent state is stored (0o700).
+  state_dir: "~/.local/share/agentelegraph/tsnet"
+  # Optional environment variable name containing a Tailscale auth key (mutually exclusive with auth_key_file).
+  auth_key_env: null
+  # Optional path to a file containing a Tailscale auth key (mutually exclusive with auth_key_env).
+  auth_key_file: null
+  # Register as an ephemeral Tailscale node.
+  ephemeral: false
+  # Optional custom coordination server URL (e.g. Headscale); null uses Tailscale default.
+  control_url: null
+  # Serve HTTP/MCP over the tailnet via tsnet.Server.Listen.
+  serve_http: false
+  # Serve HTTPS/MCP over the tailnet via tsnet.Server.ListenTLS.
+  serve_tls: false
+  # Optional Tailscale Grants capability key required in PeerCapMap for tailnet callers.
+  grant_capability: null
