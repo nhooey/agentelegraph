@@ -6,9 +6,41 @@ import (
 	"io"
 	"strings"
 
+	"github.com/spf13/cobra"
+
 	"github.com/nhooey/agentelegraph/internal/config"
 	"github.com/nhooey/agentelegraph/internal/storage/migrate"
 )
+
+func newMigrateSqliteCmd() *cobra.Command {
+	var (
+		fromPath string
+		toPath   string
+		force    bool
+	)
+	cmd := &cobra.Command{
+		Use:   "migrate-sqlite",
+		Short: "Migrate a legacy SQLite broker database to bbolt",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			args := make([]string, 0, 5)
+			if strings.TrimSpace(fromPath) != "" {
+				args = append(args, "--from", fromPath)
+			}
+			if strings.TrimSpace(toPath) != "" {
+				args = append(args, "--to", toPath)
+			}
+			if force {
+				args = append(args, "--force")
+			}
+			return runMigrateSqlite(args, cmd.OutOrStdout())
+		},
+	}
+	cmd.Flags().StringVar(&fromPath, "from", "", "path to source broker.sqlite3 file")
+	cmd.Flags().StringVar(&toPath, "to", "", "path to destination broker.bbolt file")
+	cmd.Flags().BoolVar(&force, "force", false, "overwrite an existing destination broker.bbolt file")
+	return cmd
+}
 
 func runMigrateSqlite(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("migrate-sqlite", flag.ContinueOnError)

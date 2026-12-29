@@ -1,0 +1,191 @@
+package setup
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestPlanSetupAllSevenClientsAndDryRun(t *testing.T) {
+	home := t.TempDir()
+	bin := "/opt/local/bin/agentelegraph"
+	customCfg := "/etc/agentelegraph/custom.yaml"
+
+	files, err := PlanSetupFromDisk(SetupPlanInput{
+		Clients:        AllSetupClients(),
+		InstallService: true,
+		HomeDir:        home,
+		BinPath:        bin,
+		BrokerURL:      "http://[::1]:8444/custom-mcp",
+		ConfigPath:     customCfg,
+		Transport:      MCPTransportStdioProxy,
+	})
+	if err != nil {
+		t.Fatalf("PlanSetupFromDisk: %v", err)
+	}
+	if len(files) < 15 {
+		t.Fatalf("expected >= 15 planned files across all 7 clients + launchd, got %d", len(files))
+	}
+
+	// Verify launchd plist substitution.
+	var plist *PlannedFile
+	for i := range files {
+		if strings.HasSuffix(files[i].Path, "io.github.nhooey.agentelegraph.plist") {
+			plist = &files[i]
+			break
+		}
+	}
+	if plist == nil {
+		t.Fatal("missing launchd plist in planned files")
+	}
+	for _, want := range []string{
+		"/opt/local/bin/agentelegraph",
+		"<string>--config</string>",
+		"<string>/etc/agentelegraph/custom.yaml</string>",
+		"<string>--host</string>",
+		"<string>::1</string>",
+		"<string>--port</string>",
+		"<string>8444</string>",
+		"<string>--mcp-path</string>",
+		"<string>/custom-mcp</string>",
+	} {
+		if !strings.Contains(plist.Contents, want) {
+			t.Errorf("plist missing %q:\n%s", want, plist.Contents)
+		}
+	}
+	if strings.Contains(plist.Contents, "@AGENTELEGRAPH_BIN@") {
+		t.Error("plist still contains @AGENTELEGRAPH_BIN@ placeholder")
+	}
+
+	// Dry-run must not write anything.
+	if err := ApplyPlan(files, true); err != nil {
+		t.Fatalf("ApplyPlan dryRun: %v", err)
+	}
+	if _, err := os.Stat(plist.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dry-run wrote plist to disk: %v", err)
+	}
+
+	// Real apply writes all files cleanly.
+	if err := ApplyPlan(files, false); err != nil {
+		t.Fatalf("ApplyPlan write: %v", err)
+	}
+	if _, err := os.Stat(plist.Path); err != nil {
+		t.Fatalf("expected plist on disk after apply: %v", err)
+	}
+}
+
+func TestDirectHTTPAndClaudeDesktopStdioFallback(t *testing.T) {
+	home := t.TempDir()
+	bin := "/opt/local/bin/agentelegraph"
+	clients := []ClientKind{ClientAgy, ClientClaude, ClientGrok, ClientOpenCode, ClientAgentsWindow, ClientClaudeDesktop}
+
+	notices := DirectHTTPFallbackNotices(clients, MCPTransportDirectHTTP)
+	if len(notices) != 1 || !strings.Contains(notices[0], "Claude Desktop") {
+		t.Fatalf("unexpected direct-http fallback notices: %v", notices)
+	}
+
+	files, err := PlanSetup(SetupPlanInput{
+		Clients:   clients,
+		HomeDir:   home,
+		BinPath:   bin,
+		BrokerURL: "http://127.0.0.1:8444/custom-mcp",
+		Transport: MCPTransportDirectHTTP,
+	}, map[string]string{})
+	if err != nil {
+		t.Fatalf("PlanSetup: %v", err)
+	}
+
+	bySuffix := func(suffix string) string {
+		for _, f := range files {
+			if strings.HasSuffix(f.Path, suffix) {
+				return f.Contents
+			}
+		}
+		t.Fatalf("missing planned file ending in %s", suffix)
+		return ""
+	}
+
+	// Claude Desktop must stay stdio proxy even under --direct-http.
+	var cd map[string]any
+	if err := json.Unmarshal([]byte(bySuffix("claude_desktop_config.json")), &cd); err != nil {
+		t.Fatalf("unmarshal claude desktop: %v", err)
+	}
+	cdEntry := cd["mcpServers"].(map[string]any)["agentelegraph_broker"].(map[string]any)
+	if cdEntry["command"] != bin {
+		t.Errorf("claude-desktop command = %v, want %s", cdEntry["command"], bin)
+	}
+
+	// Agents Window honors --direct-http.
+	var aw map[string]any
+	if err := json.Unmarshal([]byte(bySuffix(filepath.Join(".cursor", "mcp.json"))), &aw); err != nil {
+		t.Fatalf("unmarshal agents window: %v", err)
+	}
+	awEntry := aw["mcpServers"].(map[string]any)["agentelegraph_broker"].(map[string]any)
+	if awEntry["type"] != "http" || awEntry["url"] != "http://127.0.0.1:8444/custom-mcp" {
+		t.Errorf("agents-window entry = %#v", awEntry)
+	}
+
+	// Grok uses agent_plugins_v1 streamable-http.
+	var grok map[string]any
+	if err := json.Unmarshal([]byte(bySuffix(filepath.Join(".grok", "plugins", "agentelegraph", "mcp.json"))), &grok); err != nil {
+		t.Fatalf("unmarshal grok: %v", err)
+	}
+	grokEntry := grok["mcpServers"].(map[string]any)["agentelegraph"].(map[string]any)
+	if grokEntry["type"] != "streamable-http" {
+		t.Errorf("grok type = %v, want streamable-http", grokEntry["type"])
+	}
+}
+
+func TestHooksConfigQuotesSpecialBinaryPath(t *testing.T) {
+	home := t.TempDir()
+	bin := `/opt/my "dir"/bin/agentelegraph`
+	files, err := PlanSetup(SetupPlanInput{
+		Clients:   []ClientKind{ClientAgy, ClientClaude},
+		HomeDir:   home,
+		BinPath:   bin,
+		BrokerURL: "http://127.0.0.1:7337/mcp",
+		Transport: MCPTransportStdioProxy,
+	}, map[string]string{})
+	if err != nil {
+		t.Fatalf("PlanSetup: %v", err)
+	}
+	found := 0
+	for _, f := range files {
+		if strings.HasSuffix(f.Path, "hooks.json") {
+			found++
+			var parsed any
+			if err := json.Unmarshal([]byte(f.Contents), &parsed); err != nil {
+				t.Fatalf("rendered %s is invalid JSON: %v", f.Path, err)
+			}
+			if !strings.Contains(f.Contents, `'/opt/my \"dir\"/bin/agentelegraph' hook `) {
+				t.Errorf("expected shell-quoted binary path in %s:\n%s", f.Path, f.Contents)
+			}
+		}
+	}
+	if found != 2 {
+		t.Fatalf("expected 2 hooks.json files, got %d", found)
+	}
+}
+
+func TestApplyPlanRefusesNixStoreSymlink(t *testing.T) {
+	home := t.TempDir()
+	pluginDir := filepath.Join(home, ".claude", "plugins")
+	if err := os.MkdirAll(pluginDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nixLink := filepath.Join(pluginDir, "agentelegraph")
+	if err := os.Symlink("/nix/store/fake-agentelegraph-plugin", nixLink); err != nil {
+		t.Fatal(err)
+	}
+	err := ApplyPlan([]PlannedFile{{
+		Path:     filepath.Join(nixLink, ".mcp.json"),
+		Contents: "{}",
+	}}, true)
+	var se *SetupError
+	if !errors.As(err, &se) || se.Kind != SetupErrNixManagedPath {
+		t.Fatalf("expected SetupErrNixManagedPath, got %v", err)
+	}
+}

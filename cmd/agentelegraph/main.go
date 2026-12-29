@@ -5,31 +5,14 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/nhooey/agentelegraph/internal/config"
+	"github.com/nhooey/agentelegraph/internal/cli"
 )
 
-const version = "0.3.0-go"
-
 func main() {
-	if err := run(os.Args[1:]); err != nil {
-		fmt.Fprintf(os.Stderr, "agentelegraph: %v\n", err)
-		os.Exit(1)
-	}
-}
-
-func run(args []string) error {
-	if len(args) > 0 {
-		switch args[0] {
-		case "--version", "-V", "version":
-			fmt.Printf("agentelegraph %s\n", version)
-			return nil
-		case "migrate-sqlite":
-			return runMigrateSqlite(args[1:], os.Stdout)
+	if err := cli.Execute(newMigrateSqliteCmd()); err != nil {
+		if msg := err.Error(); msg != "" {
+			fmt.Fprintf(os.Stderr, "error: %s\n", msg)
 		}
+		os.Exit(cli.ExitCode(err))
 	}
-	if _, err := config.LoadShippedDefaults(); err != nil {
-		return fmt.Errorf("validate shipped defaults: %w", err)
-	}
-	fmt.Printf("agentelegraph %s (pure core and config ready)\n", version)
-	return nil
 }

@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - streamable-http-mcp-catalog-and-rest-endpoints
 touches:
