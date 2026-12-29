@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 touches:
   - go.mod
   - go.sum
