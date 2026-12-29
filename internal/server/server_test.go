@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -25,6 +26,7 @@ import (
 	"github.com/nhooey/agentelegraph/internal/storage"
 	"github.com/nhooey/agentelegraph/internal/storage/archive"
 	"github.com/nhooey/agentelegraph/internal/storage/bbolt"
+	"github.com/nhooey/agentelegraph/internal/storage/sqlite"
 	"github.com/nhooey/agentelegraph/internal/storage/tiered"
 )
 
@@ -782,5 +784,179 @@ func TestRunDaemonStartupAndGracefulShutdown(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatalf("timed out waiting for RunDaemon shutdown")
+	}
+}
+
+func TestRunDaemonAutoMigrateSqliteAndArchiveSweeper(t *testing.T) {
+	dir := t.TempDir()
+	sqlitePath := filepath.Join(dir, "broker.sqlite3")
+	bboltPath := filepath.Join(dir, "broker.bbolt")
+	archiveDir := filepath.Join(dir, "archive")
+
+	// Seed a legacy SQLite broker database with two sessions and one old terminal message.
+	legacyStore, err := sqlite.Open(sqlitePath, 5000, config.SqliteSynchronousFull)
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t0, _ := core.NewTimestampMs(1_700_000_000_000)
+	t1, _ := core.NewTimestampMs(1_700_000_001_000)
+	aliceID, _ := core.ParseSessionId("alice")
+	bobID, _ := core.ParseSessionId("bob")
+	vendor, _ := core.ParseClientVendor("codex")
+	const aliceRawSecret = "alice-secret-value-123456"
+	const bobRawSecret = "bob-secret-value-123456"
+	aliceSecret, _ := core.ParseSessionSecret(aliceRawSecret)
+	bobSecret, _ := core.ParseSessionSecret(bobRawSecret)
+	for _, s := range []struct {
+		id  core.SessionId
+		sec core.SessionSecret
+	}{
+		{aliceID, aliceSecret},
+		{bobID, bobSecret},
+	} {
+		if _, err := legacyStore.Register(core.RegisterInput{
+			SessionID:       s.id,
+			Vendor:          vendor,
+			Workspace:       "/repo",
+			Mode:            core.RegisterModeListen,
+			GeneratedSecret: s.sec,
+			Now:             t0,
+		}); err != nil {
+			t.Fatalf("seed legacy session %s: %v", s.id, err)
+		}
+	}
+	sendRes, err := legacyStore.SendMessage(core.SendMessageInput{
+		FromSession: aliceID,
+		ToSession:   bobID,
+		Body:        "migrated and archived payload",
+		Now:         t0,
+	})
+	if err != nil {
+		t.Fatalf("seed legacy message: %v", err)
+	}
+	msgID := sendRes.Message.ID
+	if _, err := legacyStore.DrainUnread(bobID, t1, core.RedeliveryPolicy{}); err != nil {
+		t.Fatalf("drain legacy message: %v", err)
+	}
+	if err := legacyStore.Close(); err != nil {
+		t.Fatalf("legacyStore.Close: %v", err)
+	}
+
+	// Start daemon 10 days after the message was created so the archive sweeper seals it.
+	clk, err := broker.NewManualClockMillis(t0.Int64() + int64(10*24*time.Hour/time.Millisecond))
+	if err != nil {
+		t.Fatalf("NewManualClockMillis: %v", err)
+	}
+
+	cfg := testAppConfig(t)
+	cfg.Storage.DBPath = sqlitePath
+	cfg.Storage.BboltPath = bboltPath
+	cfg.Storage.AutoMigrateSqlite = true
+	cfg.Storage.Archive.Enabled = true
+	cfg.Storage.Archive.Dir = archiveDir
+	cfg.Storage.Archive.IncludeInQueries = true
+	cfg.Storage.Archive.MinAge = "1h"
+	cfg.Storage.Archive.MaxAge = "24h"
+	cfg.Storage.Archive.SweepInterval = "20ms"
+	cfg.Storage.Archive.CompactAfterArchive = true
+	cfg.Storage.Archive.CompactMinReclaimRatio = 0.0
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	readyCh := make(chan net.Addr, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- server.RunDaemonWithOptions(ctx, cfg, server.DaemonOptions{
+			Listener: ln,
+			Clock:    clk,
+			OnReady: func(addr net.Addr) {
+				readyCh <- addr
+			},
+		})
+	}()
+
+	var addr net.Addr
+	select {
+	case addr = <-readyCh:
+	case err := <-errCh:
+		t.Fatalf("RunDaemon exited early: %v", err)
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatalf("timed out waiting for RunDaemon OnReady")
+	}
+	stopped := false
+	defer func() {
+		if !stopped {
+			cancel()
+			<-errCh
+		}
+	}()
+
+	// Confirm auto-migration created broker.bbolt while leaving broker.sqlite3 intact.
+	if _, err := os.Stat(bboltPath); err != nil {
+		t.Fatalf("expected migrated broker.bbolt at %s: %v", bboltPath, err)
+	}
+	if _, err := os.Stat(sqlitePath); err != nil {
+		t.Fatalf("expected source broker.sqlite3 to remain untouched at %s: %v", sqlitePath, err)
+	}
+
+	// Wait for the background archive-sweeper to seal the migrated terminal message.
+	deadline := time.Now().Add(5 * time.Second)
+	var archived bool
+	for time.Now().Before(deadline) {
+		status, inspectErr := archive.InspectStatus(nil, archiveDir)
+		if inspectErr == nil && status.ArchivedMessages >= 1 {
+			archived = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !archived {
+		t.Fatalf("timed out waiting for background archive sweeper to seal migrated message")
+	}
+
+	// Verify GET /messages/{id} serves the sealed message transparently via TieredStore.
+	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("http://%s/messages/%d", addr.String(), msgID.Int64()), nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set(protocol.HeaderSessionID, aliceID.String())
+	req.Header.Set(protocol.HeaderSessionSecret, aliceRawSecret)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /messages/%d: %v", msgID.Int64(), err)
+	}
+	bodyBytes, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /messages/%d status = %d, want 200 (body=%s)", msgID.Int64(), resp.StatusCode, string(bodyBytes))
+	}
+	if !strings.Contains(string(bodyBytes), "migrated and archived payload") {
+		t.Fatalf("expected archived message payload in response, got: %s", string(bodyBytes))
+	}
+
+	// Shut down cleanly and verify the archived message was removed from active bbolt.
+	cancel()
+	select {
+	case err := <-errCh:
+		stopped = true
+		if err != nil {
+			t.Fatalf("RunDaemon returned error on graceful shutdown: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for RunDaemon shutdown")
+	}
+
+	reopened, err := bbolt.Open(bboltPath, nil)
+	if err != nil {
+		t.Fatalf("reopen broker.bbolt: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	if len(reopened.State().Messages) != 0 {
+		t.Fatalf("expected 0 active messages in bbolt after sweep, got %d", len(reopened.State().Messages))
 	}
 }

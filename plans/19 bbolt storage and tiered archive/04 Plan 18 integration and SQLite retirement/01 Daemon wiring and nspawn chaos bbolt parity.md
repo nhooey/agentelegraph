@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - one-time-sqlite-to-bbolt-migration
   - archive-status-run-export-and-purge-cli
