@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - cloudevents-schema-catalog-and-redaction-invariants
 touches:

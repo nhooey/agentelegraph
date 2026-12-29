@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - cloudevents-schema-catalog-and-redaction-invariants
   - zero-coupling-sinks-replay-and-redaction-verification
