@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - pure-go-sqlite-store-and-0001-0017-migration-parity
   - cloudevents-schema-catalog-and-redaction-invariants
