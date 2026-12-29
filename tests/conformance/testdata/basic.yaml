@@ -1,0 +1,8 @@
+server:
+  host: "127.0.0.1"
+  port: __PORT__
+  mcp_path: "/mcp"
+  admin_token_env: "__ADMIN_TOKEN_ENV__"
+
+storage:
+  db_path: "__DB_PATH__"

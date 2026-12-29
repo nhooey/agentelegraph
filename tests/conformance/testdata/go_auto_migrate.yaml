@@ -1,0 +1,13 @@
+server:
+  host: "127.0.0.1"
+  port: __PORT__
+  mcp_path: "/mcp"
+  admin_token_env: "__ADMIN_TOKEN_ENV__"
+
+storage:
+  db_path: "__DB_PATH__"
+  bbolt_path: "__BBOLT_PATH__"
+  auto_migrate_sqlite: true
+  archive:
+    enabled: false
+    dir: "__ARCHIVE_DIR__"

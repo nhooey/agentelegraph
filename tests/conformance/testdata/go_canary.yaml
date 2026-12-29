@@ -1,0 +1,68 @@
+server:
+  host: "127.0.0.1"
+  port: __PORT__
+  mcp_path: "/mcp"
+  admin_token_env: "__ADMIN_TOKEN_ENV__"
+
+storage:
+  db_path: "__DB_PATH__"
+  bbolt_path: "__BBOLT_PATH__"
+  auto_migrate_sqlite: false
+  archive:
+    enabled: false
+    dir: "__ARCHIVE_DIR__"
+
+node:
+  id: "node-canary"
+
+sessions:
+  identities:
+    canary-bot:
+      secret_env: "__STATIC_SECRET_ENV__"
+      roles:
+        - "canary-ops"
+      description: "Canary static identity"
+
+policy:
+  enforce: true
+  grants:
+    - from:
+        - "role:canary-ops"
+      to:
+        - "target-*"
+      broadcast: false
+
+federation:
+  mode: peer
+  nats:
+    leaf_port: __LEAF_PORT__
+    store_dir: "__NATS_STORE_DIR__"
+  peers:
+    peer-b:
+      url: "http://127.0.0.1:__REMOTE_PEER_PORT__"
+      secret_env: "__PEER_SECRET_ENV__"
+
+tailscale:
+  enabled: false
+  hostname: "agentelegraph-canary"
+  state_dir: "__TS_STATE_DIR__"
+  auth_key_env: "__TS_AUTH_KEY_ENV__"
+
+event_log:
+  enabled: true
+  include_body: false
+  durability: sync_file
+  sinks:
+    file:
+      enabled: true
+      path: "__EVENTS_FILE__"
+      max_size_mb: 16
+      max_backups: 2
+      max_age_days: 7
+    stdout:
+      enabled: true
+    nats:
+      enabled: true
+      stream: "AG_EVENTS"
+      max_age_hours: 24
+      max_bytes: 16777216

@@ -1,0 +1,25 @@
+server:
+  host: "127.0.0.1"
+  port: __PORT__
+  mcp_path: "/mcp"
+  admin_token_env: "__ADMIN_TOKEN_ENV__"
+
+storage:
+  db_path: "__DB_PATH__"
+
+sessions:
+  identities:
+    bot-alpha:
+      secret_env: "__STATIC_SECRET_ENV__"
+      roles:
+        - "ops"
+      description: "Authorized ops bot"
+
+policy:
+  enforce: true
+  grants:
+    - from:
+        - "role:ops"
+      to:
+        - "target-*"
+      broadcast: false
