@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - bbolt-active-store-and-codec
   - retention-policy-config-and-pure-evaluator
