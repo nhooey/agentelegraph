@@ -1,0 +1,3 @@
+tailscale:
+  enabled: true
+  auth_key: "tskey-auth-inline-forbidden"

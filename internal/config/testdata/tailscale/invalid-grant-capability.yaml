@@ -1,0 +1,3 @@
+tailscale:
+  enabled: true
+  grant_capability: "example.com/cap bad"

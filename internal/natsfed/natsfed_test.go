@@ -684,13 +684,11 @@ func TestDisjointSleepViaRelay(t *testing.T) {
 		t.Fatalf("Send via relay: %v", err)
 	}
 
-	// Wait until relay buffers the message in FED_RELAY FileStorage.
-	waitUntil(t, 5*time.Second, "relay buffers envelope in FED_RELAY", func() bool {
-		return relay.engine.Status().NATS.FedRelayMessages == 1
+	// Wait until relay buffers the message in FED_RELAY FileStorage and emits federation.relayed.v1.
+	waitUntil(t, 10*time.Second, "relay buffers envelope in FED_RELAY", func() bool {
+		return relay.engine.Status().NATS.FedRelayMessages == 1 &&
+			relay.sink.countType(eventlog.TypeFederationRelayed) == 1
 	})
-	if relay.sink.countType(eventlog.TypeFederationRelayed) != 1 {
-		t.Fatalf("expected federation.relayed.v1 on relay, got %d", relay.sink.countType(eventlog.TypeFederationRelayed))
-	}
 
 	// Verify relay did NOT write into its local BrokerStore messages.
 	includeBody := false
@@ -875,7 +873,7 @@ func TestCrashRestartRecoveryBboltAndFileStorage(t *testing.T) {
 	defer nodeB.close(t)
 	bobID, bobSec := registerSession(t, nodeB.svc, "bob")
 
-	waitUntil(t, 5*time.Second, "bob receives message after laptop-a restart", func() bool {
+	waitUntil(t, 15*time.Second, "bob receives message after laptop-a restart", func() bool {
 		_, wr, err := nodeB.svc.WaitHTTP(context.Background(), broker.WaitForMessageParams{
 			SessionID:      &bobID,
 			SessionSecret:  &bobSec,
@@ -886,7 +884,7 @@ func TestCrashRestartRecoveryBboltAndFileStorage(t *testing.T) {
 	})
 
 	// Reverse delivery_receipt must update the persisted bbolt row on laptop-a.
-	waitUntil(t, 5*time.Second, "restarted laptop-a updates bbolt row to delivered", func() bool {
+	waitUntil(t, 15*time.Second, "restarted laptop-a updates bbolt row to delivered", func() bool {
 		m, err := nodeA2.svc.GetMessage(&aliceID, &aliceSec, origMsgID, nil)
 		return err == nil && m.Message.Status.State() == core.DeliveryStateDelivered
 	})

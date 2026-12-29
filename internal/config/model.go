@@ -53,6 +53,7 @@ type AppConfig struct {
 	Node       NodeConfig        `yaml:"node" json:"node"`
 	Federation FederationConfig  `yaml:"federation" json:"federation"`
 	EventLog   EventLogConfig    `yaml:"event_log" json:"event_log"`
+	Tailscale  TailscaleConfig   `yaml:"tailscale" json:"tailscale"`
 }
 
 // ServerConfig configures the Streamable HTTP MCP server listener.
@@ -415,6 +416,25 @@ type EventLogNATSSinkConfig struct {
 	Stream      string `yaml:"stream" json:"stream"`
 	MaxAgeHours uint64 `yaml:"max_age_hours" json:"max_age_hours"`
 	MaxBytes    uint64 `yaml:"max_bytes" json:"max_bytes"`
+}
+
+// TailscaleConfig configures opt-in embedded userspace Tailscale networking via tsnet.
+type TailscaleConfig struct {
+	Enabled         bool    `yaml:"enabled" json:"enabled"`
+	Hostname        string  `yaml:"hostname" json:"hostname"`
+	StateDir        string  `yaml:"state_dir" json:"state_dir"`
+	AuthKeyEnv      *string `yaml:"auth_key_env,omitempty" json:"auth_key_env,omitempty"`
+	AuthKeyFile     *string `yaml:"auth_key_file,omitempty" json:"auth_key_file,omitempty"`
+	Ephemeral       bool    `yaml:"ephemeral" json:"ephemeral"`
+	ControlURL      *string `yaml:"control_url,omitempty" json:"control_url,omitempty"`
+	ServeHTTP       bool    `yaml:"serve_http" json:"serve_http"`
+	ServeTLS        bool    `yaml:"serve_tls" json:"serve_tls"`
+	GrantCapability *string `yaml:"grant_capability,omitempty" json:"grant_capability,omitempty"`
+}
+
+// AuthKeySource validates and projects auth_key_env / auth_key_file into an optional SecretSource.
+func (t TailscaleConfig) AuthKeySource() (*SecretSource, error) {
+	return SecretSourceFromOptionalPair(t.AuthKeyEnv, t.AuthKeyFile)
 }
 
 // FlagOverrides holds sparse CLI flag overrides applied as the highest-precedence layer.

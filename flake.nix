@@ -114,6 +114,7 @@
 
           agentelegraph = craneBuild.package;
           agentelegraph-go = goBuild.package;
+          agentelegraph-slim = goBuild.slimPackage;
 
           agentelegraphBin = pkgs.lib.getExe agentelegraph;
 
@@ -218,7 +219,7 @@
           };
 
           packages = {
-            inherit agentelegraph agentelegraph-go;
+            inherit agentelegraph agentelegraph-go agentelegraph-slim;
             agentelegraph-mux-e2e = muxE2eApp;
             default = agentelegraph;
           };

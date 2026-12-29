@@ -18,6 +18,7 @@
       cp -r "${goBuild.package.goModules}" vendor
       chmod -R u+w vendor
       CGO_ENABLED=1 go test -race -mod=vendor ./...
+      CGO_ENABLED=1 go test -tags notsnet -race -mod=vendor ./internal/tailnet/...
       touch "$out"
     '';
   };

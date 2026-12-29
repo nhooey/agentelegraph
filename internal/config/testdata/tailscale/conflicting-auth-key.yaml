@@ -1,0 +1,4 @@
+tailscale:
+  enabled: true
+  auth_key_env: "TS_AUTHKEY"
+  auth_key_file: "/run/secrets/ts.key"

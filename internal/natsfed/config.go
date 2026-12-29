@@ -201,6 +201,59 @@ func shouldDialPeer(peer resolvedPeer, defaultRelay *core.NodeId) bool {
 	return true
 }
 
+// OutboundPeerTargets returns the map of peer NodeID -> resolved LeafURL for every peer
+// that embedded NATS LeafNode remotes will dial under fedCfg (empty for disabled/relay modes).
+func OutboundPeerTargets(fedCfg config.FederationConfig) (map[core.NodeId]string, error) {
+	if fedCfg.Mode != config.FederationModePeer {
+		return nil, nil
+	}
+	var defaultRelay *core.NodeId
+	if fedCfg.DefaultRelay != nil {
+		dr, err := core.ParseNodeId(*fedCfg.DefaultRelay)
+		if err != nil {
+			return nil, fmt.Errorf("invalid federation.default_relay: %w", err)
+		}
+		defaultRelay = &dr
+	}
+
+	targets := map[core.NodeId]string{}
+	peerNames := make([]string, 0, len(fedCfg.Peers))
+	for name := range fedCfg.Peers {
+		peerNames = append(peerNames, name)
+	}
+	slices.Sort(peerNames)
+
+	for _, name := range peerNames {
+		raw := fedCfg.Peers[name]
+		peerID, err := core.ParseNodeId(name)
+		if err != nil {
+			return nil, fmt.Errorf("invalid federation peer node_id %q: %w", name, err)
+		}
+		var via *core.NodeId
+		if raw.Via != nil {
+			parsedVia, viaErr := core.ParseNodeId(*raw.Via)
+			if viaErr != nil {
+				return nil, fmt.Errorf("invalid via relay %q for peer %q: %w", *raw.Via, name, viaErr)
+			}
+			via = &parsedVia
+		}
+		rp := resolvedPeer{
+			NodeID:       peerID,
+			Via:          via,
+			TrustedRelay: raw.TrustedRelay,
+		}
+		if !shouldDialPeer(rp, defaultRelay) {
+			continue
+		}
+		leafURL, err := config.ResolvePeerLeafURL(raw, fedCfg.NATS.LeafPort)
+		if err != nil {
+			return nil, fmt.Errorf("resolve leaf_url for peer %q: %w", name, err)
+		}
+		targets[peerID] = leafURL
+	}
+	return targets, nil
+}
+
 func buildRelaySubjects(localNode core.NodeId, peers map[core.NodeId]resolvedPeer) []string {
 	ids := sortedNodeIDs(peers)
 	var subjects []string

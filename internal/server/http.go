@@ -45,6 +45,7 @@ type RouterOptions struct {
 	SSEDropGraceWindow *time.Duration
 	AdminToken         *core.SessionSecret
 	ResolveAdminToken  bool
+	ExtraAllowedHosts  []string
 	Logger             *slog.Logger
 }
 
@@ -143,6 +144,9 @@ func NewRouter(svc *broker.BrokerService, cfg config.AppConfig, opts RouterOptio
 	}
 
 	allowedHosts := BuildAllowedHosts(cfg.Server)
+	for _, extra := range opts.ExtraAllowedHosts {
+		allowedHosts = appendUniqueHost(allowedHosts, extra)
+	}
 	wrapped := SecurityMiddleware(
 		allowedHosts,
 		cfg.Server.AllowedOrigins,

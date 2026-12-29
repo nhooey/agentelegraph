@@ -128,7 +128,10 @@ func ValidateConfig(cfg AppConfig) error {
 	if err := validateFederationConfig(cfg.Node, cfg.Federation); err != nil {
 		return err
 	}
-	return validateEventLogConfig(cfg.EventLog)
+	if err := validateEventLogConfig(cfg.EventLog); err != nil {
+		return err
+	}
+	return validateTailscaleConfig(cfg.Tailscale)
 }
 
 func validateMCPPath(mcpPath string) error {
@@ -502,6 +505,48 @@ func validateEventLogConfig(el EventLogConfig) error {
 	}
 	if el.Sinks.NATS.MaxBytes == 0 {
 		return invalidValue("event_log.sinks.nats.max_bytes", "0", "must be >= 1")
+	}
+	return nil
+}
+
+func validateTailscaleConfig(ts TailscaleConfig) error {
+	trimmedHost := strings.TrimSpace(ts.Hostname)
+	if trimmedHost == "" {
+		return invalidValue("tailscale.hostname", ts.Hostname, "must not be empty")
+	}
+	if trimmedHost != ts.Hostname || hasWhitespaceOrControl(ts.Hostname) {
+		return invalidValue("tailscale.hostname", ts.Hostname, "must not contain whitespace or control characters")
+	}
+	if strings.TrimSpace(ts.StateDir) == "" {
+		return invalidValue("tailscale.state_dir", ts.StateDir, "must not be empty")
+	}
+	if strings.ContainsRune(ts.StateDir, 0) {
+		return invalidValue("tailscale.state_dir", strings.ReplaceAll(ts.StateDir, "\x00", `\0`), "must not contain NUL bytes")
+	}
+	if err := validateSecretSourcePair(
+		"tailscale",
+		"auth_key_env + auth_key_file",
+		"auth_key_env",
+		"auth_key_file",
+		false,
+		ts.AuthKeyEnv,
+		ts.AuthKeyFile,
+	); err != nil {
+		return err
+	}
+	if ts.ControlURL != nil {
+		if err := validatePeerURL("tailscale.control_url", *ts.ControlURL); err != nil {
+			return err
+		}
+	}
+	if ts.GrantCapability != nil {
+		capVal := *ts.GrantCapability
+		if strings.TrimSpace(capVal) == "" {
+			return invalidValue("tailscale.grant_capability", capVal, "must not be empty")
+		}
+		if strings.TrimSpace(capVal) != capVal || hasWhitespaceOrControl(capVal) {
+			return invalidValue("tailscale.grant_capability", capVal, "must not contain whitespace or control characters")
+		}
 	}
 	return nil
 }

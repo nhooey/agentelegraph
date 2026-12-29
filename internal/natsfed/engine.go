@@ -40,6 +40,7 @@ type EngineOptions struct {
 	HomeDir               string
 	LeafHost              string
 	LeafPortOverride      *int
+	PeerLeafURLOverrides  map[core.NodeId]string
 	LeafReconnectInterval time.Duration
 	Logger                *slog.Logger
 	ReadEnv               func(string) (string, bool)
@@ -160,6 +161,12 @@ func New(opts EngineOptions) (*Engine, error) {
 		if err != nil {
 			return nil, err
 		}
+		for peerID, overrideURL := range opts.PeerLeafURLOverrides {
+			if p, ok := peers[peerID]; ok && strings.TrimSpace(overrideURL) != "" {
+				p.LeafURL = overrideURL
+				peers[peerID] = p
+			}
+		}
 		e.peers = peers
 		for id := range peers {
 			e.metrics[id] = &peerMetrics{}
@@ -259,6 +266,16 @@ func New(opts EngineOptions) (*Engine, error) {
 		ns.Shutdown()
 		ns.WaitForShutdown()
 		return nil, errors.New("embedded nats-server did not become ready within timeout")
+	}
+
+	if federationEnabled && e.leafPort == server.RANDOM_PORT {
+		vz, vzErr := ns.Varz(nil)
+		if vzErr != nil || vz == nil || vz.LeafNode.Port <= 0 {
+			ns.Shutdown()
+			ns.WaitForShutdown()
+			return nil, fmt.Errorf("resolve ephemeral NATS LeafNode port: %w", vzErr)
+		}
+		e.leafPort = vz.LeafNode.Port
 	}
 
 	nc, err := nats.Connect("", nats.InProcessServer(ns))

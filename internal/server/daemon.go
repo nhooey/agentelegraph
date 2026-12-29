@@ -8,10 +8,14 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
+
+	natsserver "github.com/nats-io/nats-server/v2/server"
 
 	"github.com/nhooey/agentelegraph/internal/broker"
 	"github.com/nhooey/agentelegraph/internal/config"
@@ -22,6 +26,7 @@ import (
 	"github.com/nhooey/agentelegraph/internal/storage/bbolt"
 	"github.com/nhooey/agentelegraph/internal/storage/migrate"
 	"github.com/nhooey/agentelegraph/internal/storage/tiered"
+	"github.com/nhooey/agentelegraph/internal/tailnet"
 )
 
 // BackgroundTask is a named, context-scoped daemon goroutine supervised by RunDaemonWithOptions.
@@ -44,6 +49,7 @@ type DaemonOptions struct {
 	Logger               *slog.Logger
 	ExtraEventSinks      []eventlog.Sink
 	ExtraBackgroundTasks []BackgroundTask
+	TailnetProvider      tailnet.TailnetProvider
 	OnReady              func(addr net.Addr)
 }
 
@@ -123,12 +129,89 @@ func RunDaemonWithOptions(ctx context.Context, cfg config.AppConfig, opts Daemon
 		return fmt.Errorf("initialize tiered store: %w", err)
 	}
 
-	// 3. Initialize embedded NATS JetStream Leaf Node federation engine (only when federation or NATS event_log sink is enabled).
-	fedEngine, err := natsfed.New(natsfed.EngineOptions{
+	// 3. Optional opt-in embedded tsnet provider (zero initialization or network contact when tailscale.enabled is false).
+	var tsProvider tailnet.TailnetProvider
+	var tailnetTasks []BackgroundTask
+	var outboundForwarders []*tailnet.OutboundLeafForwarder
+	var peerLeafURLOverrides map[core.NodeId]string
+	grantCapability := ""
+	if cfg.Tailscale.GrantCapability != nil {
+		grantCapability = strings.TrimSpace(*cfg.Tailscale.GrantCapability)
+	}
+
+	if cfg.Tailscale.Enabled {
+		if opts.TailnetProvider != nil {
+			tsProvider = opts.TailnetProvider
+		} else {
+			tsProvider, err = tailnet.NewProvider(tailnet.ProviderOptions{
+				Config:  cfg.Tailscale,
+				HomeDir: homeDir,
+				Logger:  logger,
+			})
+			if err != nil {
+				return fmt.Errorf("initialize tailscale provider: %w", err)
+			}
+		}
+		if err := tsProvider.Up(ctx); err != nil {
+			_ = tsProvider.Close()
+			return fmt.Errorf("start tailscale provider: %w", err)
+		}
+		defer func() {
+			if closeErr := tsProvider.Close(); closeErr != nil {
+				logger.Warn("failed to close tailscale provider", "error", closeErr)
+			}
+		}()
+
+		if cfg.Federation.Mode != config.FederationModeDisabled {
+			outboundTargets, targetErr := natsfed.OutboundPeerTargets(cfg.Federation)
+			if targetErr != nil {
+				return fmt.Errorf("resolve outbound tailnet federation peers: %w", targetErr)
+			}
+			if len(outboundTargets) > 0 {
+				peerLeafURLOverrides = make(map[core.NodeId]string, len(outboundTargets))
+				for peerID, leafURL := range outboundTargets {
+					parsed, parseErr := url.Parse(leafURL)
+					if parseErr != nil {
+						closeOutboundForwarders(outboundForwarders)
+						return fmt.Errorf("parse leaf_url for peer %q: %w", peerID, parseErr)
+					}
+					fwd, fwdErr := tailnet.NewOutboundLeafForwarder(
+						tsProvider.Dial,
+						parsed.Host,
+						tailnet.BridgeOptions{Logger: logger},
+					)
+					if fwdErr != nil {
+						closeOutboundForwarders(outboundForwarders)
+						return fmt.Errorf("start outbound tailnet forwarder for peer %q: %w", peerID, fwdErr)
+					}
+					outboundForwarders = append(outboundForwarders, fwd)
+					peerLeafURLOverrides[peerID] = parsed.Scheme + "://" + fwd.LocalAddr()
+					f := fwd
+					tailnetTasks = append(tailnetTasks, BackgroundTask{
+						Name: "tsnet-leaf-out-" + peerID.String(),
+						Run: func(taskCtx context.Context) {
+							_ = f.Serve(taskCtx)
+						},
+					})
+				}
+			}
+		}
+	}
+	defer closeOutboundForwarders(outboundForwarders)
+
+	// 4. Initialize embedded NATS JetStream Leaf Node federation engine (only when federation or NATS event_log sink is enabled).
+	fedOpts := natsfed.EngineOptions{
 		Config:  cfg,
 		HomeDir: homeDir,
 		Logger:  logger,
-	})
+	}
+	if tsProvider != nil && cfg.Federation.Mode != config.FederationModeDisabled {
+		randomPort := natsserver.RANDOM_PORT
+		fedOpts.LeafHost = "127.0.0.1"
+		fedOpts.LeafPortOverride = &randomPort
+		fedOpts.PeerLeafURLOverrides = peerLeafURLOverrides
+	}
+	fedEngine, err := natsfed.New(fedOpts)
 	if err != nil {
 		return fmt.Errorf("initialize embedded NATS federation engine: %w", err)
 	}
@@ -137,6 +220,33 @@ func RunDaemonWithOptions(ctx context.Context, cfg config.AppConfig, opts Daemon
 			logger.Warn("failed to close embedded NATS federation engine", "error", closeErr)
 		}
 	}()
+
+	var inboundLeafBridge *tailnet.InboundLeafBridge
+	if tsProvider != nil && cfg.Federation.Mode != config.FederationModeDisabled {
+		leafPort := cfg.Federation.NATS.LeafPort
+		if leafPort == 0 {
+			leafPort = config.DefaultFederationNATSLeafPort
+		}
+		tsLeafLn, listenErr := tsProvider.Listen("tcp", fmt.Sprintf(":%d", leafPort))
+		if listenErr != nil {
+			return fmt.Errorf("listen for tailnet NATS LeafNodes on :%d: %w", leafPort, listenErr)
+		}
+		inboundLeafBridge = tailnet.NewInboundLeafBridge(
+			tsLeafLn,
+			tsProvider,
+			fedEngine.LeafAddr(),
+			grantCapability,
+			tailnet.BridgeOptions{Logger: logger},
+		)
+		defer func() { _ = inboundLeafBridge.Close() }()
+		bridge := inboundLeafBridge
+		tailnetTasks = append(tailnetTasks, BackgroundTask{
+			Name: "tsnet-leaf-in",
+			Run: func(taskCtx context.Context) {
+				_ = bridge.Serve(taskCtx)
+			},
+		})
+	}
 
 	extraSinks := make([]eventlog.Sink, 0, len(opts.ExtraEventSinks)+1)
 	if cfg.EventLog.Enabled && cfg.EventLog.Sinks.NATS.Enabled && fedEngine.JetStream() != nil {
@@ -259,33 +369,97 @@ func RunDaemonWithOptions(ctx context.Context, cfg config.AppConfig, opts Daemon
 			},
 		})
 	}
+	bgTasks = append(bgTasks, tailnetTasks...)
 	bgTasks = append(bgTasks, opts.ExtraBackgroundTasks...)
 
 	runningTasks := startBackgroundTasks(bgTasks)
 
 	// 7. Build stdlib net/http router & server.
+	var extraAllowedHosts []string
+	if tsProvider != nil {
+		if host := strings.TrimSpace(cfg.Tailscale.Hostname); host != "" {
+			extraAllowedHosts = append(extraAllowedHosts, host)
+		}
+		extraAllowedHosts = append(extraAllowedHosts, tsProvider.CertDomains()...)
+	}
+
 	router := NewRouter(svc, cfg, RouterOptions{
 		Version:            opts.Version,
 		SSEKeepAlive:       opts.SSEKeepAlive,
 		SSEDropGraceWindow: opts.SSEDropGraceWindow,
 		AdminToken:         opts.AdminToken,
 		ResolveAdminToken:  opts.AdminToken == nil,
+		ExtraAllowedHosts:  extraAllowedHosts,
 		Logger:             logger,
 	})
+
+	type mountedHTTPServer struct {
+		name     string
+		listener net.Listener
+		server   *http.Server
+	}
 
 	httpServer := &http.Server{
 		Handler:           router,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	mountedServers := []mountedHTTPServer{
+		{name: "loopback-http", listener: ln, server: httpServer},
+	}
 
-	serveErrCh := make(chan error, 1)
-	go func() {
-		if err := httpServer.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			serveErrCh <- err
-			return
+	if tsProvider != nil {
+		tsHandler := tailnet.HTTPAuthMiddleware(tsProvider, grantCapability, router)
+		if cfg.Tailscale.ServeHTTP {
+			tsHTTPLn, tsErr := tsProvider.Listen("tcp", ":80")
+			if tsErr != nil {
+				router.Close()
+				stopBackgroundTasksLIFO(runningTasks)
+				_ = svc.Shutdown(context.Background())
+				return fmt.Errorf("listen for tailnet HTTP on :80: %w", tsErr)
+			}
+			defer func() { _ = tsHTTPLn.Close() }()
+			mountedServers = append(mountedServers, mountedHTTPServer{
+				name:     "tailnet-http",
+				listener: tsHTTPLn,
+				server: &http.Server{
+					Handler:           tsHandler,
+					ReadHeaderTimeout: 10 * time.Second,
+				},
+			})
 		}
-		serveErrCh <- nil
-	}()
+		if cfg.Tailscale.ServeTLS {
+			tsTLSLn, tsErr := tsProvider.ListenTLS("tcp", ":443")
+			if tsErr != nil {
+				router.Close()
+				stopBackgroundTasksLIFO(runningTasks)
+				_ = svc.Shutdown(context.Background())
+				return fmt.Errorf("listen for tailnet HTTPS on :443: %w", tsErr)
+			}
+			defer func() { _ = tsTLSLn.Close() }()
+			mountedServers = append(mountedServers, mountedHTTPServer{
+				name:     "tailnet-https",
+				listener: tsTLSLn,
+				server: &http.Server{
+					Handler:           tsHandler,
+					ReadHeaderTimeout: 10 * time.Second,
+				},
+			})
+		}
+	}
+
+	serveErrCh := make(chan error, len(mountedServers))
+	var serveWG sync.WaitGroup
+	for _, mounted := range mountedServers {
+		m := mounted
+		serveWG.Add(1)
+		go func() {
+			defer serveWG.Done()
+			if err := m.server.Serve(m.listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				serveErrCh <- fmt.Errorf("%s: %w", m.name, err)
+				return
+			}
+		}()
+	}
 
 	if opts.OnReady != nil {
 		opts.OnReady(ln.Addr())
@@ -294,6 +468,12 @@ func RunDaemonWithOptions(ctx context.Context, cfg config.AppConfig, opts Daemon
 	var serveErr error
 	select {
 	case serveErr = <-serveErrCh:
+		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 5*time.Second)
+		for _, mounted := range mountedServers {
+			_ = mounted.server.Shutdown(shutdownCtx)
+		}
+		cancelShutdown()
+		serveWG.Wait()
 	case <-ctx.Done():
 		// Graceful shutdown: drain parked waiters with broker_restarting: true first.
 		drained := svc.BeginShutdown()
@@ -308,11 +488,17 @@ func RunDaemonWithOptions(ctx context.Context, cfg config.AppConfig, opts Daemon
 
 		router.Close()
 		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 5*time.Second)
-		if err := httpServer.Shutdown(shutdownCtx); err != nil && !errors.Is(err, context.Canceled) {
-			logger.Warn("HTTP server graceful shutdown returned error", "error", err)
+		for _, mounted := range mountedServers {
+			if err := mounted.server.Shutdown(shutdownCtx); err != nil && !errors.Is(err, context.Canceled) {
+				logger.Warn("HTTP server graceful shutdown returned error", "server", mounted.name, "error", err)
+			}
 		}
 		cancelShutdown()
-		serveErr = <-serveErrCh
+		serveWG.Wait()
+		select {
+		case serveErr = <-serveErrCh:
+		default:
+		}
 	}
 
 	router.Close()
@@ -407,6 +593,12 @@ func buildEventDispatcher(
 			logger.Warn("eventlog sink write failed", "sink", sinkName, "event_type", env.Type, "error", err)
 		},
 	})
+}
+
+func closeOutboundForwarders(fwds []*tailnet.OutboundLeafForwarder) {
+	for _, f := range fwds {
+		_ = f.Close()
+	}
 }
 
 func buildWakeEndpoint(addr net.Addr) *broker.WakeEndpoint {
