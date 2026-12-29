@@ -30,27 +30,31 @@ func TestBboltCrashHelperProcess(t *testing.T) {
 	if os.Getenv(crashHelperEnvKey) != "1" {
 		return
 	}
+	os.Exit(runBboltCrashHelper())
+}
+
+func runBboltCrashHelper() int {
 	dbPath := os.Getenv(crashHelperDBPathKey)
 	if dbPath == "" {
-		fmt.Fprintln(os.Stderr, "missing crash helper db path")
-		os.Exit(2)
+		_, _ = fmt.Fprintln(os.Stderr, "missing crash helper db path")
+		return 2
 	}
 	cycle := os.Getenv(crashHelperCycleKey)
 
 	store, err := bbolt.Open(dbPath, nil)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "bbolt.Open failed: %v\n", err)
-		os.Exit(2)
+		_, _ = fmt.Fprintf(os.Stderr, "bbolt.Open failed: %v\n", err)
+		return 2
 	}
 	defer func() { _ = store.Close() }()
 
 	sender, err := core.ParseSessionId("crash-sender")
 	if err != nil {
-		os.Exit(2)
+		return 2
 	}
 	receiver, err := core.ParseSessionId("crash-receiver")
 	if err != nil {
-		os.Exit(2)
+		return 2
 	}
 	vendor, _ := core.ParseClientVendor("codex")
 	secA, _ := core.ParseSessionSecret("crash-sec-a")
@@ -67,8 +71,8 @@ func TestBboltCrashHelperProcess(t *testing.T) {
 		SessionTTLSeconds: 3600,
 		Now:               now0,
 	}); err != nil {
-		fmt.Fprintf(os.Stderr, "Register sender failed: %v\n", err)
-		os.Exit(2)
+		_, _ = fmt.Fprintf(os.Stderr, "Register sender failed: %v\n", err)
+		return 2
 	}
 	if _, err := store.Register(core.RegisterInput{
 		SessionID:         receiver,
@@ -80,12 +84,12 @@ func TestBboltCrashHelperProcess(t *testing.T) {
 		SessionTTLSeconds: 3600,
 		Now:               now0,
 	}); err != nil {
-		fmt.Fprintf(os.Stderr, "Register receiver failed: %v\n", err)
-		os.Exit(2)
+		_, _ = fmt.Fprintf(os.Stderr, "Register receiver failed: %v\n", err)
+		return 2
 	}
 
 	// Signal readiness to parent.
-	fmt.Fprintln(os.Stdout, "READY")
+	_, _ = fmt.Fprintln(os.Stdout, "READY")
 
 	for seq := 1; ; seq++ {
 		now, _ := core.NewTimestampMs(1_000_000 + int64(seq)*10)
@@ -101,8 +105,8 @@ func TestBboltCrashHelperProcess(t *testing.T) {
 			Now: now,
 		})
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "SendMessage seq=%d failed: %v\n", seq, err)
-			os.Exit(2)
+			_, _ = fmt.Fprintf(os.Stderr, "SendMessage seq=%d failed: %v\n", seq, err)
+			return 2
 		}
 
 		// Also interleave MCP session updates so multiple buckets are written before SIGKILL.
@@ -115,14 +119,14 @@ func TestBboltCrashHelperProcess(t *testing.T) {
 				SessionEpoch:         1,
 				UpdatedAtMs:          now,
 			}); err != nil {
-				fmt.Fprintf(os.Stderr, "SaveMcpSession seq=%d failed: %v\n", seq, err)
-				os.Exit(2)
+				_, _ = fmt.Fprintf(os.Stderr, "SaveMcpSession seq=%d failed: %v\n", seq, err)
+				return 2
 			}
-			fmt.Fprintf(os.Stdout, "MCP %s\n", mcpID)
+			_, _ = fmt.Fprintf(os.Stdout, "MCP %s\n", mcpID)
 		}
 
 		// Report committed write only after bbolt Update transaction has returned cleanly.
-		fmt.Fprintf(os.Stdout, "COMMITTED %d %s\n", sent.Message.ID.Int64(), body)
+		_, _ = fmt.Fprintf(os.Stdout, "COMMITTED %d %s\n", sent.Message.ID.Int64(), body)
 	}
 }
 
@@ -145,9 +149,9 @@ func TestBboltCrashSigkillDurability(t *testing.T) {
 	var allMcpIDs []string
 
 	const (
-		crashCycles     = 3
-		writesPerCycle  = 20
-		cycleTimeout    = 30 * time.Second
+		crashCycles    = 3
+		writesPerCycle = 20
+		cycleTimeout   = 30 * time.Second
 	)
 
 	sender, _ := core.ParseSessionId("crash-sender")
@@ -241,7 +245,8 @@ func TestBboltCrashSigkillDurability(t *testing.T) {
 				allMcpIDs = append(allMcpIDs, strings.TrimPrefix(line, "MCP "))
 			}
 		}
-		_ = <-scanErrCh
+		scanErr := <-scanErrCh
+		_ = scanErr
 		_ = cmd.Wait()
 
 		// Reopen broker.bbolt in parent and verify zero corruption + 100% durability.

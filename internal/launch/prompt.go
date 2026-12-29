@@ -288,12 +288,12 @@ func PromptSessionNameOnTTY(prompt SessionNamePrompt) TtyPromptOutcome {
 	if err != nil {
 		return TtyPromptOutcome{Kind: TtyPromptUnavailable}
 	}
-	defer r.Close()
+	defer func() { _ = r.Close() }()
 	w, err := os.OpenFile("/dev/tty", os.O_WRONLY, 0)
 	if err != nil {
 		return TtyPromptOutcome{Kind: TtyPromptUnavailable}
 	}
-	defer w.Close()
+	defer func() { _ = w.Close() }()
 
 	outcome, err := PromptSessionNameWithIO(r, w, prompt)
 	if err != nil {

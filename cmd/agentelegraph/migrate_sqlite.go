@@ -87,19 +87,6 @@ func runMigrateSqlite(args []string, out io.Writer) error {
 	return writeMigrationSummary(out, summary)
 }
 
-func autoMigrateSqliteOnStartup(cfg config.StorageConfig, out io.Writer) (migrate.AutoMigrateResult, error) {
-	result, err := migrate.AutoMigrateIfNeeded(cfg)
-	if err != nil {
-		return result, err
-	}
-	if result.Migrated && result.Summary != nil && out != nil {
-		if err := writeMigrationSummary(out, *result.Summary); err != nil {
-			return result, err
-		}
-	}
-	return result, nil
-}
-
 func writeMigrationSummary(out io.Writer, s migrate.Summary) error {
 	_, err := fmt.Fprintf(
 		out,

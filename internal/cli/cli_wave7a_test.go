@@ -40,7 +40,7 @@ func TestLaunchDryRunAndCheckBroker(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	stdout, _, err := execCmd(t, []string{
+	stdout, err := execCmd(t, []string{
 		"launch", "agy",
 		"--host", host,
 		"--port", portStr,
@@ -57,7 +57,7 @@ func TestLaunchDryRunAndCheckBroker(t *testing.T) {
 	}
 
 	// 2. --no-agentelegraph bypass sets AGENTELEGRAPH_DISABLE=1
-	bypassOut, _, err := execCmd(t, []string{
+	bypassOut, err := execCmd(t, []string{
 		"launch", "agy",
 		"--no-agentelegraph",
 		"--dry-run",
@@ -79,7 +79,7 @@ func TestLaunchDryRunAndCheckBroker(t *testing.T) {
 	_ = ln.Close()
 	closedHost, closedPort, _ := net.SplitHostPort(closedAddr)
 
-	_, _, err = execCmd(t, []string{
+	_, err = execCmd(t, []string{
 		"launch", "agy",
 		"--host", closedHost,
 		"--port", closedPort,
@@ -136,7 +136,7 @@ func TestSessionTitleGetEnsureAndSetRoundTrip(t *testing.T) {
 	t.Setenv("TMUX", "")
 
 	// 1. Initial get -> null title, updated=false
-	out, _, err := execCmd(t, []string{"session-title", "--json"}, "")
+	out, err := execCmd(t, []string{"session-title", "--json"}, "")
 	if err != nil {
 		t.Fatalf("session-title --json failed: %v", err)
 	}
@@ -149,7 +149,7 @@ func TestSessionTitleGetEnsureAndSetRoundTrip(t *testing.T) {
 	}
 
 	// 2. --ensure sets title when unset
-	out, _, err = execCmd(t, []string{"session-title", "--ensure", "agentelegraph", "--json"}, "")
+	out, err = execCmd(t, []string{"session-title", "--ensure", "agentelegraph", "--json"}, "")
 	if err != nil {
 		t.Fatalf("session-title --ensure failed: %v", err)
 	}
@@ -161,7 +161,7 @@ func TestSessionTitleGetEnsureAndSetRoundTrip(t *testing.T) {
 	}
 
 	// 3. --ensure again is a no-op
-	out, _, err = execCmd(t, []string{"session-title", "--ensure", "other-name", "--json"}, "")
+	out, err = execCmd(t, []string{"session-title", "--ensure", "other-name", "--json"}, "")
 	if err != nil {
 		t.Fatalf("session-title --ensure second failed: %v", err)
 	}
@@ -177,7 +177,7 @@ func TestSessionTitleGetEnsureAndSetRoundTrip(t *testing.T) {
 	if _, err := hooks.RecordRegistrationCredentials(agyDir, "conv-1", "agentelegraph", "sec-keep", 2500); err != nil {
 		t.Fatal(err)
 	}
-	out, _, err = execCmd(t, []string{"session-title", "--set", "renamed-agy"}, "")
+	out, err = execCmd(t, []string{"session-title", "--set", "renamed-agy"}, "")
 	if err != nil {
 		t.Fatalf("session-title --set failed: %v", err)
 	}

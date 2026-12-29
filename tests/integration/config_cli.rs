@@ -693,6 +693,7 @@ const DOC_HARNESSES: &str = include_str!("../../docs/harnesses.md");
 const DOC_NETWORKING: &str = include_str!("../../docs/networking.md");
 const DOC_MULTI_BOT: &str = include_str!("../../docs/multi-bot-workflows.md");
 const DOC_SKILL: &str = include_str!("../../skills/agentelegraph/SKILL.md");
+const GO_EXTENSIONS_SCHEMA: &str = include_str!("../../config/go-extensions.schema.yaml");
 
 /// Pure Markdown fenced code block extractor returning `(1_based_start_line, block_body)`
 /// for every block matching `language`.
@@ -926,6 +927,12 @@ fn validate_against_schema(
 fn documented_yaml_config_snippets_pass_config_check_schema_and_identity_resolution() {
     let dir = tempfile::tempdir().unwrap();
     let schema: serde_json::Value = serde_yaml_ng::from_str(SHIPPED_SCHEMA).unwrap();
+    let go_extensions_schema: serde_json::Value =
+        serde_yaml_ng::from_str(GO_EXTENSIONS_SCHEMA).unwrap();
+    let go_extension_keys = go_extensions_schema
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+        .expect("go-extensions.schema.yaml must define top-level properties");
     let docs: [(&str, &str, usize); 6] = [
         ("docs/cli-and-mcp.md", DOC_CLI_AND_MCP, 1),
         ("docs/harnesses.md", DOC_HARNESSES, 1),
@@ -953,6 +960,23 @@ fn documented_yaml_config_snippets_pass_config_check_schema_and_identity_resolut
         for (idx, (line_no, yaml)) in blocks.iter().enumerate() {
             let doc_value: serde_json::Value = serde_yaml_ng::from_str(yaml)
                 .unwrap_or_else(|err| panic!("{doc_name}:{line_no} invalid YAML: {err}\n{yaml}"));
+            let is_go_extension_only = doc_value.as_object().is_some_and(|obj| {
+                !obj.is_empty() && obj.keys().all(|k| go_extension_keys.contains_key(k))
+            });
+            if is_go_extension_only {
+                validate_against_schema(
+                    &go_extensions_schema,
+                    &go_extensions_schema,
+                    &doc_value,
+                    "",
+                )
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "{doc_name}:{line_no} failed config/go-extensions.schema.yaml validation: {err}\n{yaml}"
+                    )
+                });
+                continue;
+            }
             validate_against_schema(&schema, &schema, &doc_value, "").unwrap_or_else(|err| {
                 panic!("{doc_name}:{line_no} failed config/schema.yaml validation: {err}\n{yaml}")
             });

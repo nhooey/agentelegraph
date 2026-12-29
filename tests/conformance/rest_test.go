@@ -12,7 +12,7 @@ func TestRESTAllNineEndpoints(t *testing.T) {
 	bp := startBroker(t, startBrokerOptions{})
 
 	// 1. GET /healthz
-	status, body, _ := doJSON(t, http.MethodGet, bp.baseURL+"/healthz", nil, nil)
+	status, body := doJSON(t, http.MethodGet, bp.baseURL+"/healthz", nil, nil)
 	if status != http.StatusOK {
 		t.Fatalf("GET /healthz status=%d body=%s", status, string(body))
 	}
@@ -26,7 +26,7 @@ func TestRESTAllNineEndpoints(t *testing.T) {
 	bobID, bobSec := registerSessionREST(t, bp.baseURL, "rest-bob", "listen", "")
 
 	// 3. POST /messages/send (msg1 for wait+ack, msg2 for revoke)
-	status, body, _ = doJSON(t, http.MethodPost, bp.baseURL+"/messages/send", map[string]any{
+	status, body = doJSON(t, http.MethodPost, bp.baseURL+"/messages/send", map[string]any{
 		"from_session":   aliceID,
 		"session_secret": aliceSec,
 		"to_session":     bobID,
@@ -39,7 +39,7 @@ func TestRESTAllNineEndpoints(t *testing.T) {
 	}
 	msg1ID := extractSentMessageID(t, decodeJSONMap(t, body))
 
-	status, body, _ = doJSON(t, http.MethodPost, bp.baseURL+"/messages/send", map[string]any{
+	status, body = doJSON(t, http.MethodPost, bp.baseURL+"/messages/send", map[string]any{
 		"from_session":   aliceID,
 		"session_secret": aliceSec,
 		"to_session":     bobID,
@@ -51,7 +51,7 @@ func TestRESTAllNineEndpoints(t *testing.T) {
 	msg2ID := extractSentMessageID(t, decodeJSONMap(t, body))
 
 	// 4. POST /messages/revoke
-	status, body, _ = doJSON(t, http.MethodPost, bp.baseURL+"/messages/revoke", map[string]any{
+	status, body = doJSON(t, http.MethodPost, bp.baseURL+"/messages/revoke", map[string]any{
 		"from_session":   aliceID,
 		"session_secret": aliceSec,
 		"message_id":     msg2ID,
@@ -64,7 +64,7 @@ func TestRESTAllNineEndpoints(t *testing.T) {
 	}
 
 	// 5. GET /messages/{id}
-	status, body, _ = doJSON(t, http.MethodGet, fmt.Sprintf("%s/messages/%d", bp.baseURL, msg1ID), nil, map[string]string{
+	status, body = doJSON(t, http.MethodGet, fmt.Sprintf("%s/messages/%d", bp.baseURL, msg1ID), nil, map[string]string{
 		"X-Agentelegraph-Session-Id":     aliceID,
 		"X-Agentelegraph-Session-Secret": aliceSec,
 	})
@@ -76,7 +76,7 @@ func TestRESTAllNineEndpoints(t *testing.T) {
 	}
 
 	// 6. POST /messages/wait (drain)
-	status, body, _ = doJSON(t, http.MethodPost, bp.baseURL+"/messages/wait", map[string]any{
+	status, body = doJSON(t, http.MethodPost, bp.baseURL+"/messages/wait", map[string]any{
 		"session_id":      bobID,
 		"session_secret":  bobSec,
 		"timeout_seconds": 0,
@@ -91,7 +91,7 @@ func TestRESTAllNineEndpoints(t *testing.T) {
 	}
 
 	// 7. POST /messages/{id}/status
-	status, body, _ = doJSON(t, http.MethodPost, fmt.Sprintf("%s/messages/%d/status", bp.baseURL, msg1ID), map[string]any{
+	status, body = doJSON(t, http.MethodPost, fmt.Sprintf("%s/messages/%d/status", bp.baseURL, msg1ID), map[string]any{
 		"session_id":     bobID,
 		"session_secret": bobSec,
 		"status":         "finished",
@@ -105,14 +105,14 @@ func TestRESTAllNineEndpoints(t *testing.T) {
 	}
 
 	// 8. POST /query (unauthenticated metadata + authenticated include_body)
-	status, body, _ = doJSON(t, http.MethodPost, bp.baseURL+"/query", map[string]any{
+	status, body = doJSON(t, http.MethodPost, bp.baseURL+"/query", map[string]any{
 		"view": "sessions",
 	}, nil)
 	if status != http.StatusOK {
 		t.Fatalf("POST /query sessions status=%d body=%s", status, string(body))
 	}
 
-	status, body, _ = doJSON(t, http.MethodPost, bp.baseURL+"/query", map[string]any{
+	status, body = doJSON(t, http.MethodPost, bp.baseURL+"/query", map[string]any{
 		"view":         "messages",
 		"include_body": true,
 	}, map[string]string{
@@ -129,7 +129,7 @@ func TestRESTAllNineEndpoints(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		st, _, _ := doJSON(t, http.MethodPost, bp.baseURL+"/messages/wait", map[string]any{
+		st, _ := doJSON(t, http.MethodPost, bp.baseURL+"/messages/wait", map[string]any{
 			"session_id":      bobID,
 			"session_secret":  bobSec,
 			"timeout_seconds": 10,
@@ -138,7 +138,7 @@ func TestRESTAllNineEndpoints(t *testing.T) {
 	}()
 	time.Sleep(150 * time.Millisecond)
 
-	status, body, _ = doJSON(t, http.MethodPost, bp.baseURL+"/waiters/cancel", map[string]any{
+	status, body = doJSON(t, http.MethodPost, bp.baseURL+"/waiters/cancel", map[string]any{
 		"session_id":     bobID,
 		"session_secret": bobSec,
 	}, nil)
@@ -154,14 +154,14 @@ func TestRESTAllNineEndpoints(t *testing.T) {
 	}
 
 	// Admin token enforcement on all: true
-	status, _, _ = doJSON(t, http.MethodPost, bp.baseURL+"/waiters/cancel", map[string]any{
+	status, _ = doJSON(t, http.MethodPost, bp.baseURL+"/waiters/cancel", map[string]any{
 		"all": true,
 	}, nil)
 	if status != http.StatusUnauthorized {
 		t.Fatalf("POST /waiters/cancel all=true without admin token: want 401, got %d", status)
 	}
 
-	status, body, _ = doJSON(t, http.MethodPost, bp.baseURL+"/waiters/cancel", map[string]any{
+	status, body = doJSON(t, http.MethodPost, bp.baseURL+"/waiters/cancel", map[string]any{
 		"all": true,
 	}, map[string]string{
 		"X-Agentelegraph-Admin-Token": testAdminTokenVal,

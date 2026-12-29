@@ -89,7 +89,7 @@ func TestGoSecretCanaryEventLog(t *testing.T) {
 	sentinels = append(sentinels, targetSec, outsiderSec)
 
 	// 2. Send (authorized) with sentinel body
-	status, body, _ := doJSON(t, http.MethodPost, bp.baseURL+"/messages/send", map[string]any{
+	status, body := doJSON(t, http.MethodPost, bp.baseURL+"/messages/send", map[string]any{
 		"from_session":   botID,
 		"session_secret": botSec,
 		"to_session":     targetID,
@@ -103,7 +103,7 @@ func TestGoSecretCanaryEventLog(t *testing.T) {
 	msg1ID := extractSentMessageID(t, decodeJSONMap(t, body))
 
 	// 3. Wait + Ack with sentinel note
-	status, body, _ = doJSON(t, http.MethodPost, bp.baseURL+"/messages/wait", map[string]any{
+	status, body = doJSON(t, http.MethodPost, bp.baseURL+"/messages/wait", map[string]any{
 		"session_id":      targetID,
 		"session_secret":  targetSec,
 		"timeout_seconds": 0,
@@ -112,7 +112,7 @@ func TestGoSecretCanaryEventLog(t *testing.T) {
 		t.Fatalf("canary wait failed: status=%d body=%s", status, string(body))
 	}
 
-	status, body, _ = doJSON(t, http.MethodPost, fmt.Sprintf("%s/messages/%d/status", bp.baseURL, msg1ID), map[string]any{
+	status, body = doJSON(t, http.MethodPost, fmt.Sprintf("%s/messages/%d/status", bp.baseURL, msg1ID), map[string]any{
 		"session_id":     targetID,
 		"session_secret": targetSec,
 		"status":         "finished",
@@ -123,7 +123,7 @@ func TestGoSecretCanaryEventLog(t *testing.T) {
 	}
 
 	// 4. Send + Revoke
-	status, body, _ = doJSON(t, http.MethodPost, bp.baseURL+"/messages/send", map[string]any{
+	status, body = doJSON(t, http.MethodPost, bp.baseURL+"/messages/send", map[string]any{
 		"from_session":   botID,
 		"session_secret": botSec,
 		"to_session":     targetID,
@@ -134,7 +134,7 @@ func TestGoSecretCanaryEventLog(t *testing.T) {
 	}
 	msg2ID := extractSentMessageID(t, decodeJSONMap(t, body))
 
-	status, body, _ = doJSON(t, http.MethodPost, bp.baseURL+"/messages/revoke", map[string]any{
+	status, body = doJSON(t, http.MethodPost, bp.baseURL+"/messages/revoke", map[string]any{
 		"from_session":   botID,
 		"session_secret": botSec,
 		"message_id":     msg2ID,
@@ -144,7 +144,7 @@ func TestGoSecretCanaryEventLog(t *testing.T) {
 	}
 
 	// 5. Admin cancel-waiter with sentinel admin token
-	status, body, _ = doJSON(t, http.MethodPost, bp.baseURL+"/waiters/cancel", map[string]any{
+	status, body = doJSON(t, http.MethodPost, bp.baseURL+"/waiters/cancel", map[string]any{
 		"all": true,
 	}, map[string]string{
 		"X-Agentelegraph-Admin-Token": sentinelAdmin,
@@ -154,7 +154,7 @@ func TestGoSecretCanaryEventLog(t *testing.T) {
 	}
 
 	// 6. policy.denied event
-	status, _, _ = doJSON(t, http.MethodPost, bp.baseURL+"/messages/send", map[string]any{
+	status, _ = doJSON(t, http.MethodPost, bp.baseURL+"/messages/send", map[string]any{
 		"from_session":   outsiderID,
 		"session_secret": outsiderSec,
 		"to_session":     targetID,

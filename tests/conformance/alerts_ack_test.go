@@ -16,7 +16,7 @@ func TestAckLeasesRedeliveryUnreadAlertsAndClosedLoop(t *testing.T) {
 	idleID, idleSec := registerSessionREST(t, bp.baseURL, "alert-idle", "on-demand", "")
 
 	// 1. Ack lease expiry + automatic redelivery
-	status, body, _ := doJSON(t, http.MethodPost, bp.baseURL+"/messages/send", map[string]any{
+	status, body := doJSON(t, http.MethodPost, bp.baseURL+"/messages/send", map[string]any{
 		"from_session":        senderID,
 		"session_secret":      senderSec,
 		"to_session":          receiverID,
@@ -31,7 +31,7 @@ func TestAckLeasesRedeliveryUnreadAlertsAndClosedLoop(t *testing.T) {
 	ackMsgID := extractSentMessageID(t, decodeJSONMap(t, body))
 
 	// First drain: delivery_count == 1
-	status, body, _ = doJSON(t, http.MethodPost, bp.baseURL+"/messages/wait", map[string]any{
+	status, body = doJSON(t, http.MethodPost, bp.baseURL+"/messages/wait", map[string]any{
 		"session_id":      receiverID,
 		"session_secret":  receiverSec,
 		"timeout_seconds": 0,
@@ -48,7 +48,7 @@ func TestAckLeasesRedeliveryUnreadAlertsAndClosedLoop(t *testing.T) {
 	time.Sleep(1350 * time.Millisecond)
 
 	// Query with ack_expired: true should find the expired message
-	status, body, _ = doJSON(t, http.MethodPost, bp.baseURL+"/query", map[string]any{
+	status, body = doJSON(t, http.MethodPost, bp.baseURL+"/query", map[string]any{
 		"view":         "messages",
 		"include_body": false,
 		"messages": map[string]any{
@@ -64,7 +64,7 @@ func TestAckLeasesRedeliveryUnreadAlertsAndClosedLoop(t *testing.T) {
 	}
 
 	// Second drain triggers redeliver_on_ack_timeout -> receiver gets the message again
-	status, body, _ = doJSON(t, http.MethodPost, bp.baseURL+"/messages/wait", map[string]any{
+	status, body = doJSON(t, http.MethodPost, bp.baseURL+"/messages/wait", map[string]any{
 		"session_id":      receiverID,
 		"session_secret":  receiverSec,
 		"timeout_seconds": 0,
@@ -82,7 +82,7 @@ func TestAckLeasesRedeliveryUnreadAlertsAndClosedLoop(t *testing.T) {
 	}
 
 	// 2. Unread timeout alert + closed-loop unread resolution
-	status, body, _ = doJSON(t, http.MethodPost, bp.baseURL+"/messages/send", map[string]any{
+	status, body = doJSON(t, http.MethodPost, bp.baseURL+"/messages/send", map[string]any{
 		"from_session":                   senderID,
 		"session_secret":                 senderSec,
 		"to_session":                     idleID,
@@ -99,7 +99,7 @@ func TestAckLeasesRedeliveryUnreadAlertsAndClosedLoop(t *testing.T) {
 	deadline := time.Now().Add(4 * time.Second)
 	gotUnreadAlert := false
 	for time.Now().Before(deadline) {
-		st, b, _ := doJSON(t, http.MethodPost, bp.baseURL+"/messages/wait", map[string]any{
+		st, b := doJSON(t, http.MethodPost, bp.baseURL+"/messages/wait", map[string]any{
 			"session_id":      senderID,
 			"session_secret":  senderSec,
 			"timeout_seconds": 0,
@@ -122,7 +122,7 @@ func TestAckLeasesRedeliveryUnreadAlertsAndClosedLoop(t *testing.T) {
 	}
 
 	// Closed-loop resolution: idle peer drains the message
-	status, body, _ = doJSON(t, http.MethodPost, bp.baseURL+"/messages/wait", map[string]any{
+	status, body = doJSON(t, http.MethodPost, bp.baseURL+"/messages/wait", map[string]any{
 		"session_id":      idleID,
 		"session_secret":  idleSec,
 		"timeout_seconds": 0,
@@ -136,7 +136,7 @@ func TestAckLeasesRedeliveryUnreadAlertsAndClosedLoop(t *testing.T) {
 	}
 
 	// Verify sender's pending outbound count is now 0
-	status, body, _ = doJSON(t, http.MethodPost, bp.baseURL+"/query", map[string]any{
+	status, body = doJSON(t, http.MethodPost, bp.baseURL+"/query", map[string]any{
 		"view":         "messages",
 		"include_body": false,
 		"messages": map[string]any{

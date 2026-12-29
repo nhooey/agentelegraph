@@ -146,9 +146,9 @@ func TestHarnessHooksAndLatency(t *testing.T) {
 	agyEmptyInput := `{}`
 
 	cases := []struct {
-		name      string
-		args      []string
-		stdin     string
+		name       string
+		args       []string
+		stdin      string
 		expectJSON bool
 	}{
 		{name: "claude-session-start", args: []string{"hook", "claude-session-start"}, stdin: claudeSessionInput},

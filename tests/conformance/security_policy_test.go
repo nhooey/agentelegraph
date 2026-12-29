@@ -65,7 +65,7 @@ func TestSecurityHostOriginAndBodyLimit(t *testing.T) {
 
 	// 4. session_secret in query string -> 400
 	aliceID, aliceSec := registerSessionREST(t, bp.baseURL, "sec-alice", "on-demand", "")
-	status, _, _ := doJSON(t, http.MethodGet, bp.baseURL+"/messages/1?session_secret="+aliceSec, nil, map[string]string{
+	status, _ := doJSON(t, http.MethodGet, bp.baseURL+"/messages/1?session_secret="+aliceSec, nil, map[string]string{
 		"X-Agentelegraph-Session-Id":     aliceID,
 		"X-Agentelegraph-Session-Secret": aliceSec,
 	})
@@ -85,7 +85,7 @@ func TestPolicyGrantsNonDisclosure(t *testing.T) {
 	outsiderID, outsiderSec := registerSessionREST(t, bp.baseURL, "outsider", "on-demand", "")
 
 	// Authorized send succeeds
-	status, body, _ := doJSON(t, http.MethodPost, bp.baseURL+"/messages/send", map[string]any{
+	status, body := doJSON(t, http.MethodPost, bp.baseURL+"/messages/send", map[string]any{
 		"from_session":   botID,
 		"session_secret": botSec,
 		"to_session":     targetID,
@@ -96,7 +96,7 @@ func TestPolicyGrantsNonDisclosure(t *testing.T) {
 	}
 
 	// Unauthorized send to existing target -> 403 and non-disclosure
-	statusExisting, bodyExisting, _ := doJSON(t, http.MethodPost, bp.baseURL+"/messages/send", map[string]any{
+	statusExisting, bodyExisting := doJSON(t, http.MethodPost, bp.baseURL+"/messages/send", map[string]any{
 		"from_session":   outsiderID,
 		"session_secret": outsiderSec,
 		"to_session":     targetID,
@@ -107,7 +107,7 @@ func TestPolicyGrantsNonDisclosure(t *testing.T) {
 	}
 
 	// Unauthorized send to nonexistent target -> also 403 (non-disclosure of target existence)
-	statusMissing, bodyMissing, _ := doJSON(t, http.MethodPost, bp.baseURL+"/messages/send", map[string]any{
+	statusMissing, bodyMissing := doJSON(t, http.MethodPost, bp.baseURL+"/messages/send", map[string]any{
 		"from_session":   outsiderID,
 		"session_secret": outsiderSec,
 		"to_session":     "nonexistent-target-999",

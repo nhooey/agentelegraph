@@ -207,7 +207,7 @@ func (c *BrokerClient) Healthz(ctx context.Context) (HealthzReply, error) {
 	if err != nil {
 		return HealthzReply{}, mapRequestError(url, c.timeout, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -488,7 +488,7 @@ func doJSONRequest[T any](
 	if err != nil {
 		return BrokerResponse[T]{}, mapRequestError(url, timeout, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {

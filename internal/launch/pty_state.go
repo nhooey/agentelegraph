@@ -146,9 +146,10 @@ func (w *UserInputWatcher) step(b byte) bool {
 			return false
 		}
 	case stdinOSC:
-		if b == 0x07 {
+		switch b {
+		case 0x07:
 			w.state = stdinNormal
-		} else if b == 0x1b {
+		case 0x1b:
 			w.state = stdinOSCEscape
 		}
 		return false

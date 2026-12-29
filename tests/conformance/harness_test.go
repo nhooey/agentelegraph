@@ -25,10 +25,10 @@ const (
 	envBin       = "AGENTELEGRAPH_BIN"
 	envOracleBin = "AGENTELEGRAPH_ORACLE_BIN"
 
-	testAdminTokenEnv  = "AGENTELEGRAPH_TEST_ADMIN_TOKEN"
-	testAdminTokenVal  = "conformance-admin-token-001"
-	testStaticSecEnv   = "AGENTELEGRAPH_TEST_STATIC_SECRET"
-	testStaticSecVal   = "conformance-static-secret-001"
+	testAdminTokenEnv = "AGENTELEGRAPH_TEST_ADMIN_TOKEN"
+	testAdminTokenVal = "conformance-admin-token-001"
+	testStaticSecEnv  = "AGENTELEGRAPH_TEST_STATIC_SECRET"
+	testStaticSecVal  = "conformance-static-secret-001"
 )
 
 // binaryPath returns the executable under test from AGENTELEGRAPH_BIN, skipping when unset
@@ -165,15 +165,15 @@ type brokerProcess struct {
 }
 
 type startBrokerOptions struct {
-	Bin           string
-	Fixture       string
-	Port          int
-	RootDir       string
-	DBPath        string
-	BboltPath     string
-	ExtraPairs    []string
-	ExtraEnv      map[string]string
-	ReadyTimeout  time.Duration
+	Bin          string
+	Fixture      string
+	Port         int
+	RootDir      string
+	DBPath       string
+	BboltPath    string
+	ExtraPairs   []string
+	ExtraEnv     map[string]string
+	ReadyTimeout time.Duration
 }
 
 func startBroker(t *testing.T, opts startBrokerOptions) *brokerProcess {
@@ -309,11 +309,13 @@ func (bp *brokerProcess) Stop(t *testing.T) {
 	}
 	_ = bp.cmd.Process.Signal(syscall.SIGTERM)
 	select {
-	case <-bp.done:
+	case err := <-bp.done:
+		_ = err
 		return
 	case <-time.After(5 * time.Second):
 		_ = bp.cmd.Process.Kill()
-		<-bp.done
+		err := <-bp.done
+		_ = err
 	}
 }
 
@@ -323,7 +325,7 @@ func doJSON(
 	url string,
 	body any,
 	headers map[string]string,
-) (int, []byte, http.Header) {
+) (int, []byte) {
 	t.Helper()
 	var bodyReader io.Reader
 	if body != nil {
@@ -353,7 +355,7 @@ func doJSON(
 	if err != nil {
 		t.Fatalf("read response body %s %s: %v", method, url, err)
 	}
-	return resp.StatusCode, respBody, resp.Header
+	return resp.StatusCode, respBody
 }
 
 func decodeJSONMap(t *testing.T, raw []byte) map[string]any {
@@ -376,7 +378,7 @@ func registerSessionREST(t *testing.T, baseURL, sessionID, mode string, secret s
 	if secret != "" {
 		req["session_secret"] = secret
 	}
-	status, body, _ := doJSON(t, http.MethodPost, baseURL+"/sessions/register", req, nil)
+	status, body := doJSON(t, http.MethodPost, baseURL+"/sessions/register", req, nil)
 	if status != http.StatusOK {
 		t.Fatalf("register %q failed: status=%d body=%s", sessionID, status, string(body))
 	}

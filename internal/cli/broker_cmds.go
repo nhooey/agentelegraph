@@ -25,7 +25,7 @@ import (
 
 func reportClientError(errOut io.Writer, err error) error {
 	if client.IsBrokerConnectivityError(err) {
-		fmt.Fprintln(errOut, "hint: start the broker with `agentelegraph serve` (or pass --host/--port)")
+		_, _ = fmt.Fprintln(errOut, "hint: start the broker with `agentelegraph serve` (or pass --host/--port)")
 	}
 	return err
 }
@@ -65,7 +65,7 @@ func emitBrokerResponse[T any](
 			msg = resp.APIError.Error
 		}
 		if errorHint != "" {
-			fmt.Fprintln(errOut, errorHint)
+			_, _ = fmt.Fprintln(errOut, errorHint)
 		}
 		return fmt.Errorf("%s error (HTTP %d): %s", command, resp.StatusCode, msg)
 	}
@@ -116,7 +116,7 @@ func newStatusCmd() *cobra.Command {
 			if !msgSet && (cmd.Flags().Changed("from") || cmd.Flags().Changed("secret")) {
 				return fmt.Errorf("--from and --secret require --message")
 			}
-			_, c, err := openBrokerClient(&brokerArgs, time.Duration(client.DefaultStatusHealthzTimeoutMs)*time.Millisecond)
+			_, c, err := openBrokerClient(&brokerArgs)
 			if err != nil {
 				return err
 			}
@@ -138,24 +138,24 @@ func newStatusCmd() *cobra.Command {
 				if err != nil {
 					return fmt.Errorf("status error: failed to format JSON: %w", err)
 				}
-				fmt.Fprintln(cmd.OutOrStdout(), string(encoded))
+				_, _ = fmt.Fprintln(cmd.OutOrStdout(), string(encoded))
 			} else {
-				fmt.Fprintf(cmd.OutOrStdout(), "status: %s\n", reply.Body.Status)
-				fmt.Fprintf(cmd.OutOrStdout(), "endpoint: %s\n", reply.URL)
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "status: %s\n", reply.Body.Status)
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "endpoint: %s\n", reply.URL)
 				if reply.Body.Version != nil {
-					fmt.Fprintf(cmd.OutOrStdout(), "version: %s\n", *reply.Body.Version)
+					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "version: %s\n", *reply.Body.Version)
 				}
 				if reply.Body.ActiveSessions != nil {
-					fmt.Fprintf(cmd.OutOrStdout(), "active_sessions: %d\n", *reply.Body.ActiveSessions)
+					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "active_sessions: %d\n", *reply.Body.ActiveSessions)
 				}
 				if reply.Body.PendingMessages != nil {
-					fmt.Fprintf(cmd.OutOrStdout(), "pending_messages: %d\n", *reply.Body.PendingMessages)
+					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "pending_messages: %d\n", *reply.Body.PendingMessages)
 				}
 				if reply.Body.ChannelSubscribers != nil {
-					fmt.Fprintf(cmd.OutOrStdout(), "channel_subscribers: %d\n", *reply.Body.ChannelSubscribers)
+					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "channel_subscribers: %d\n", *reply.Body.ChannelSubscribers)
 				}
 				if reply.Body.Error != nil {
-					fmt.Fprintf(cmd.OutOrStdout(), "error: %s\n", *reply.Body.Error)
+					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "error: %s\n", *reply.Body.Error)
 				}
 			}
 			if reply.StatusCode < 200 || reply.StatusCode >= 300 {
@@ -464,7 +464,7 @@ func runQueryCLI(ctx context.Context, out, errOut io.Writer, brokerArgs *BrokerE
 		return fmt.Errorf("query error: --exclude-self requires caller session credentials (pass --session-id and --session-secret, or run inside an active agentelegraph session)")
 	}
 
-	effective, c, err := openBrokerClient(brokerArgs, client.DefaultClientTimeout)
+	effective, c, err := openBrokerClient(brokerArgs)
 	if err != nil {
 		return err
 	}
@@ -680,7 +680,7 @@ func newActivityCmd() *cobra.Command {
 				aq.Limit = min(limit, query.MaxActivityLimit)
 			}
 
-			_, c, err := openBrokerClient(&brokerArgs, client.DefaultClientTimeout)
+			_, c, err := openBrokerClient(&brokerArgs)
 			if err != nil {
 				return err
 			}
@@ -1118,7 +1118,7 @@ func newSendCmd() *cobra.Command {
 				return fmt.Errorf("send error: missing message body: pass <body>, --body <text>, or --stdin")
 			}
 
-			effective, c, err := openBrokerClient(&brokerArgs, client.DefaultClientTimeout)
+			effective, c, err := openBrokerClient(&brokerArgs)
 			if err != nil {
 				return err
 			}
@@ -1329,7 +1329,7 @@ func newWaitCmd() *cobra.Command {
 		Short: "Drain or wait for inbound messages over loopback HTTP in zero LLM turns",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			effective, c, err := openBrokerClient(&brokerArgs, client.DefaultClientTimeout)
+			effective, c, err := openBrokerClient(&brokerArgs)
 			if err != nil {
 				return err
 			}
@@ -1449,7 +1449,7 @@ func newRevokeCmd() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("invalid message_id %q: %w", args[0], err)
 			}
-			effective, c, err := openBrokerClient(&brokerArgs, client.DefaultClientTimeout)
+			effective, c, err := openBrokerClient(&brokerArgs)
 			if err != nil {
 				return err
 			}
@@ -1505,7 +1505,7 @@ func newAckCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			effective, c, err := openBrokerClient(&brokerArgs, client.DefaultClientTimeout)
+			effective, c, err := openBrokerClient(&brokerArgs)
 			if err != nil {
 				return err
 			}
@@ -1692,7 +1692,7 @@ func newMessagesCmd() *cobra.Command {
 				return fmt.Errorf("messages error: %w", err)
 			}
 
-			effective, c, err := openBrokerClient(&brokerArgs, client.DefaultClientTimeout)
+			effective, c, err := openBrokerClient(&brokerArgs)
 			if err != nil {
 				return err
 			}
@@ -1820,7 +1820,7 @@ func newCancelWaiterCmd() *cobra.Command {
 				return fmt.Errorf("--admin-token requires --all")
 			}
 
-			effective, c, err := openBrokerClient(&brokerArgs, client.DefaultClientTimeout)
+			effective, c, err := openBrokerClient(&brokerArgs)
 			if err != nil {
 				return err
 			}
