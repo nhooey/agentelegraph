@@ -98,7 +98,7 @@ func TestResolveAuthKeyValidation(t *testing.T) {
 			"/home/test",
 			func(name string) (string, bool) {
 				if name == envVar {
-					return "  tskey-auth-test-12345 \n", true
+					return "  example-env-auth-key-value \n", true
 				}
 				return "", false
 			},
@@ -107,8 +107,8 @@ func TestResolveAuthKeyValidation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if key != "tskey-auth-test-12345" {
-			t.Fatalf("got %q, want %q", key, "tskey-auth-test-12345")
+		if key != "example-env-auth-key-value" {
+			t.Fatalf("got %q, want %q", key, "example-env-auth-key-value")
 		}
 	})
 
@@ -121,7 +121,7 @@ func TestResolveAuthKeyValidation(t *testing.T) {
 			nil,
 			func(path string) (string, error) {
 				gotPath = path
-				return "tskey-auth-from-file\n", nil
+				return "example-file-auth-key-value\n", nil
 			},
 		)
 		if err != nil {
@@ -130,8 +130,8 @@ func TestResolveAuthKeyValidation(t *testing.T) {
 		if gotPath != "/home/test/secrets/ts.key" {
 			t.Fatalf("got path %q, want %q", gotPath, "/home/test/secrets/ts.key")
 		}
-		if key != "tskey-auth-from-file" {
-			t.Fatalf("got %q, want %q", key, "tskey-auth-from-file")
+		if key != "example-file-auth-key-value" {
+			t.Fatalf("got %q, want %q", key, "example-file-auth-key-value")
 		}
 	})
 
