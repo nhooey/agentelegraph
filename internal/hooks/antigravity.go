@@ -64,7 +64,7 @@ func findKeyCI(m map[string]any, candidates ...string) (string, any, bool) {
 
 func extractAgyBrokerToolCall(tc *antigravityToolCall, toolName string, toolInput, arguments any) (*extractedAgyToolCall, bool) {
 	name := toolName
-	var args any = toolInput
+	args := toolInput
 	if args == nil {
 		args = arguments
 	}

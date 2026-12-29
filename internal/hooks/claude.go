@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -440,7 +441,7 @@ func ReadClaudeTranscriptTitle(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	info, err := f.Stat()
 	if err != nil {
@@ -458,7 +459,7 @@ func ReadClaudeTranscriptTitle(path string) (string, error) {
 		}
 		buf := make([]byte, min(window, fileLen-offset))
 		n, err := io.ReadFull(f, buf)
-		if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
+		if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
 			return "", err
 		}
 		if title := ExtractLatestCustomTitleFromBytes(buf[:n], offset == 0); title != "" {
@@ -474,7 +475,7 @@ func ReadClaudeTranscriptTitle(path string) (string, error) {
 	}
 	headBuf := make([]byte, min(transcriptHeadFallbackWindow, fileLen))
 	n, err := io.ReadFull(f, headBuf)
-	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
 		return "", err
 	}
 	head := headBuf[:n]

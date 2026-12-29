@@ -60,17 +60,19 @@ func (a *AnsiStripper) Feed(chunk []byte, emit func(plain []byte)) {
 				a.state = ansiEscape
 			}
 		case ansiOSC:
-			if b == 0x07 {
+			switch b {
+			case 0x07:
 				a.state = ansiNormal
-			} else if b == 0x1b {
+			case 0x1b:
 				a.state = ansiOSCEscape
 			}
 		case ansiOSCEscape:
-			if b == '\\' {
+			switch b {
+			case '\\':
 				a.state = ansiNormal
-			} else if b == 0x1b {
+			case 0x1b:
 				a.state = ansiOSCEscape
-			} else {
+			default:
 				a.state = ansiOSC
 			}
 		case ansiString:
@@ -78,11 +80,12 @@ func (a *AnsiStripper) Feed(chunk []byte, emit func(plain []byte)) {
 				a.state = ansiStringEscape
 			}
 		case ansiStringEscape:
-			if b == '\\' {
+			switch b {
+			case '\\':
 				a.state = ansiNormal
-			} else if b == 0x1b {
+			case 0x1b:
 				a.state = ansiStringEscape
-			} else {
+			default:
 				a.state = ansiString
 			}
 		case ansiCharset:

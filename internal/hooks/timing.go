@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -122,13 +123,11 @@ func stripRegisterKeyword(input string) (string, bool) {
 	if tail == "" {
 		return "", true
 	}
-	for _, r := range tail {
-		if unicode.IsSpace(r) {
-			return tail, true
-		}
-		return "", false
+	r, _ := utf8.DecodeRuneInString(tail)
+	if unicode.IsSpace(r) {
+		return tail, true
 	}
-	return tail, true
+	return "", false
 }
 
 func matchRegisterSlashCommand(slashCmd, trailing string) (string, bool) {

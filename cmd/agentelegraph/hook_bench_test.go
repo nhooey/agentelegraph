@@ -5,7 +5,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -16,7 +15,7 @@ func buildHookBenchBinary(t testing.TB) string {
 	t.Helper()
 	goBin, err := exec.LookPath("go")
 	if err != nil {
-		goBin = filepath.Join(runtime.GOROOT(), "bin", "go")
+		t.Fatalf("go binary not found in PATH: %v", err)
 	}
 	binPath := filepath.Join(t.TempDir(), "agentelegraph-go")
 	buildArgs := []string{"build", "-trimpath", "-ldflags=-s -w"}

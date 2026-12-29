@@ -45,7 +45,7 @@ func TestRustToGoCrossUpgrade(t *testing.T) {
 	})
 
 	// Send msg1 (delivered + acked) and msg2 (still pending)
-	status, body, _ := doJSON(t, http.MethodPost, rustBroker.baseURL+"/messages/send", map[string]any{
+	status, body := doJSON(t, http.MethodPost, rustBroker.baseURL+"/messages/send", map[string]any{
 		"from_session":   aliceID,
 		"session_secret": aliceSec,
 		"to_session":     bobID,
@@ -58,7 +58,7 @@ func TestRustToGoCrossUpgrade(t *testing.T) {
 	}
 	msg1ID := extractSentMessageID(t, decodeJSONMap(t, body))
 
-	status, body, _ = doJSON(t, http.MethodPost, rustBroker.baseURL+"/messages/wait", map[string]any{
+	status, body = doJSON(t, http.MethodPost, rustBroker.baseURL+"/messages/wait", map[string]any{
 		"session_id":      bobID,
 		"session_secret":  bobSec,
 		"timeout_seconds": 0,
@@ -67,7 +67,7 @@ func TestRustToGoCrossUpgrade(t *testing.T) {
 		t.Fatalf("rust bob drain failed: status=%d body=%s", status, string(body))
 	}
 
-	status, body, _ = doJSON(t, http.MethodPost, fmt.Sprintf("%s/messages/%d/status", rustBroker.baseURL, msg1ID), map[string]any{
+	status, body = doJSON(t, http.MethodPost, fmt.Sprintf("%s/messages/%d/status", rustBroker.baseURL, msg1ID), map[string]any{
 		"session_id":     bobID,
 		"session_secret": bobSec,
 		"status":         "finished",
@@ -77,7 +77,7 @@ func TestRustToGoCrossUpgrade(t *testing.T) {
 		t.Fatalf("rust ack msg1 failed: status=%d body=%s", status, string(body))
 	}
 
-	status, body, _ = doJSON(t, http.MethodPost, rustBroker.baseURL+"/messages/send", map[string]any{
+	status, body = doJSON(t, http.MethodPost, rustBroker.baseURL+"/messages/send", map[string]any{
 		"from_session":   aliceID,
 		"session_secret": aliceSec,
 		"to_session":     bobID,
@@ -90,7 +90,7 @@ func TestRustToGoCrossUpgrade(t *testing.T) {
 	msg2ID := extractSentMessageID(t, decodeJSONMap(t, body))
 
 	// Snapshot Rust /query before stopping
-	status, rustSessBody, _ := doJSON(t, http.MethodPost, rustBroker.baseURL+"/query", map[string]any{
+	status, rustSessBody := doJSON(t, http.MethodPost, rustBroker.baseURL+"/query", map[string]any{
 		"view": "sessions",
 	}, nil)
 	if status != http.StatusOK {
@@ -126,7 +126,7 @@ func TestRustToGoCrossUpgrade(t *testing.T) {
 	}
 
 	// 3. Verify /query sessions count matches Rust snapshot
-	status, goSessBody, _ := doJSON(t, http.MethodPost, goBroker.baseURL+"/query", map[string]any{
+	status, goSessBody := doJSON(t, http.MethodPost, goBroker.baseURL+"/query", map[string]any{
 		"view": "sessions",
 	}, nil)
 	if status != http.StatusOK {
@@ -139,7 +139,7 @@ func TestRustToGoCrossUpgrade(t *testing.T) {
 	}
 
 	// 4. Verify GET /messages/{id} with original session_secret and wrong secret rejection
-	status, body, _ = doJSON(t, http.MethodGet, fmt.Sprintf("%s/messages/%d", goBroker.baseURL, msg1ID), nil, map[string]string{
+	status, body = doJSON(t, http.MethodGet, fmt.Sprintf("%s/messages/%d", goBroker.baseURL, msg1ID), nil, map[string]string{
 		"X-Agentelegraph-Session-Id":     aliceID,
 		"X-Agentelegraph-Session-Secret": aliceSec,
 	})
@@ -151,7 +151,7 @@ func TestRustToGoCrossUpgrade(t *testing.T) {
 		t.Fatalf("migrated msg1 mismatch: %s", string(body))
 	}
 
-	status, _, _ = doJSON(t, http.MethodGet, fmt.Sprintf("%s/messages/%d", goBroker.baseURL, msg1ID), nil, map[string]string{
+	status, _ = doJSON(t, http.MethodGet, fmt.Sprintf("%s/messages/%d", goBroker.baseURL, msg1ID), nil, map[string]string{
 		"X-Agentelegraph-Session-Id":     aliceID,
 		"X-Agentelegraph-Session-Secret": "wrong-secret-after-upgrade",
 	})
@@ -160,7 +160,7 @@ func TestRustToGoCrossUpgrade(t *testing.T) {
 	}
 
 	// 5. Verify pending msg2 is still deliverable to bob after upgrade
-	status, body, _ = doJSON(t, http.MethodPost, goBroker.baseURL+"/messages/wait", map[string]any{
+	status, body = doJSON(t, http.MethodPost, goBroker.baseURL+"/messages/wait", map[string]any{
 		"session_id":      bobID,
 		"session_secret":  bobSec,
 		"timeout_seconds": 0,

@@ -147,7 +147,7 @@ func (t *UpstreamTransport) PostJSONRPCWithHeaders(
 	if err != nil {
 		return nil, classifyHTTPError(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	returnedSID := strings.TrimSpace(resp.Header.Get(protocol.HeaderMCPSessionID))
 	contentType := resp.Header.Get("Content-Type")

@@ -29,7 +29,7 @@ func (s *BrokerService) Ack(
 	}
 
 	s.storeMu.Lock()
-	var prevAckState core.AckState = core.AckStateUnacked
+	prevAckState := core.AckStateUnacked
 	var wasPending bool
 	if existing, getErr := s.store.GetMessage(callerSession, messageID); getErr == nil {
 		prevAckState = existing.AckState

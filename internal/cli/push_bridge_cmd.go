@@ -616,7 +616,7 @@ func (c *pushBridgeMCPClient) postJSONRPC(ctx context.Context, payload map[strin
 	if err != nil {
 		return "", nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return "", nil, fmt.Errorf("MCP HTTP %d", resp.StatusCode)
 	}
@@ -717,13 +717,13 @@ func runPushBridgeWithRunner(
 	stderr io.Writer,
 ) error {
 	if cfg.harness == "antigravity-app" && (cfg.bridgeHostRuntime == "cli" || cfg.bridgeHostRuntime == "ide") {
-		fmt.Fprintf(stderr, "agentelegraph push-bridge (%s): detected non-App Antigravity runtime (%s); exiting cleanly\n", cfg.harness, cfg.bridgeHostRuntime)
+		_, _ = fmt.Fprintf(stderr, "agentelegraph push-bridge (%s): detected non-App Antigravity runtime (%s); exiting cleanly\n", cfg.harness, cfg.bridgeHostRuntime)
 		return nil
 	}
 
 	executable, found := runner.ResolveExecutable()
 	if !found {
-		fmt.Fprintf(stderr, "agentelegraph push-bridge (%s): `%s` executable not found on PATH; exiting cleanly\n", cfg.harness, agentAPIExecutable)
+		_, _ = fmt.Fprintf(stderr, "agentelegraph push-bridge (%s): `%s` executable not found on PATH; exiting cleanly\n", cfg.harness, agentAPIExecutable)
 		return nil
 	}
 
@@ -790,7 +790,7 @@ func queryBrokerSessionsWithClient(ctx context.Context, hc *http.Client, baseURL
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("POST /query HTTP %d", resp.StatusCode)
 	}

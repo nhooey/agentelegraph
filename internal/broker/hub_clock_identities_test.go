@@ -24,7 +24,6 @@ func strPtr(s string) *string { return &s }
 func boolPtr(b bool) *bool    { return &b }
 func u64Ptr(v uint64) *uint64 { return &v }
 func i64Ptr(v int64) *int64   { return &v }
-func intPtr(v int) *int       { return &v }
 
 func TestManualClockDeterministicAdvanceAndConcurrency(t *testing.T) {
 	clk, err := NewManualClockMillis(10_000)

@@ -70,8 +70,8 @@ func makeMessage(
 }
 
 func TestIsTerminalMessageAndSessionSafetyInvariants(t *testing.T) {
-	nowMs := int64(100 * dayMs)
-	oldMs := int64(10 * dayMs)
+	nowMs := 100 * dayMs
+	oldMs := 10 * dayMs
 	now := mustTS(t, nowMs)
 
 	cases := []struct {
@@ -176,7 +176,7 @@ func TestIsTerminalMessageAndSessionSafetyInvariants(t *testing.T) {
 }
 
 func TestMinAgeSafetyFloorAndClockSkew(t *testing.T) {
-	nowMs := int64(100 * dayMs)
+	nowMs := 100 * dayMs
 	now := mustTS(t, nowMs)
 	policy, err := retention.CompilePolicy(retention.PolicySpec{
 		MinAge:            24 * time.Hour,
@@ -234,7 +234,7 @@ func TestMinAgeSafetyFloorAndClockSkew(t *testing.T) {
 }
 
 func TestModeAnyVsAllMatrix(t *testing.T) {
-	nowMs := int64(100 * dayMs)
+	nowMs := 100 * dayMs
 	now := mustTS(t, nowMs)
 
 	// 4 terminal messages: two older than max_age (40d, 35d) and two younger than max_age (5d, 3d), all >= min_age (24h).
@@ -349,7 +349,7 @@ func TestModeAnyVsAllMatrix(t *testing.T) {
 }
 
 func TestWatermarkDrainOrderIsCreatedAtAscThenIDAscWithoutMutatingInput(t *testing.T) {
-	nowMs := int64(100 * dayMs)
+	nowMs := 100 * dayMs
 	now := mustTS(t, nowMs)
 	t1 := nowMs - 10*dayMs
 	t2 := nowMs - 5*dayMs
@@ -402,7 +402,7 @@ func TestWatermarkDrainOrderIsCreatedAtAscThenIDAscWithoutMutatingInput(t *testi
 }
 
 func TestDeclarativeRulesTopToBottomGlobMatching(t *testing.T) {
-	nowMs := int64(100 * dayMs)
+	nowMs := 100 * dayMs
 	now := mustTS(t, nowMs)
 
 	policy, err := retention.CompilePolicy(retention.PolicySpec{

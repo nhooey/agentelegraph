@@ -335,11 +335,11 @@ func DetectTableColor() bool {
 	return display.DetectTerminalTableTarget(isStdoutTTY(), noColorFromEnv()).UsesColor()
 }
 
-func openBrokerClient(brokerArgs *BrokerEndpointArgs, timeout time.Duration) (config.EffectiveConfig, *client.BrokerClient, error) {
+func openBrokerClient(brokerArgs *BrokerEndpointArgs) (config.EffectiveConfig, *client.BrokerClient, error) {
 	effective, err := config.LoadFromEnvironment(brokerArgs.ConfigPathPtr(), brokerArgs.ToFlagOverrides())
 	if err != nil {
 		return config.EffectiveConfig{}, nil, fmt.Errorf("config error: %w", err)
 	}
 	baseURL := "http://" + net.JoinHostPort(effective.Config.Server.Host, strconv.Itoa(int(effective.Config.Server.Port)))
-	return effective, client.FromBaseURL(baseURL, timeout), nil
+	return effective, client.FromBaseURL(baseURL, client.DefaultClientTimeout), nil
 }

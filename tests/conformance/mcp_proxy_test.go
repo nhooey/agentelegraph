@@ -69,10 +69,12 @@ func startMCPProxy(t *testing.T, bin string, root string, port int) *stdioMCPCli
 		done := make(chan error, 1)
 		go func() { done <- cmd.Wait() }()
 		select {
-		case <-done:
+		case err := <-done:
+			_ = err
 		case <-time.After(3 * time.Second):
 			_ = cmd.Process.Kill()
-			<-done
+			err := <-done
+			_ = err
 		}
 	})
 	return c

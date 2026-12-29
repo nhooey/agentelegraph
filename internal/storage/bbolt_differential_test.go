@@ -1135,20 +1135,26 @@ type recordingTB struct {
 	logs   []string
 }
 
-func (r *recordingTB) Helper()                            {}
-func (r *recordingTB) Name() string                       { return r.name }
-func (r *recordingTB) Logf(format string, args ...any)    { r.logs = append(r.logs, fmt.Sprintf(format, args...)) }
-func (r *recordingTB) Log(args ...any)                    { r.logs = append(r.logs, fmt.Sprint(args...)) }
-func (r *recordingTB) Skipf(format string, args ...any)   { r.Logf(format, args...) }
-func (r *recordingTB) Skip(args ...any)                   { r.Log(args...) }
-func (r *recordingTB) SkipNow()                           {}
-func (r *recordingTB) Errorf(format string, args ...any)  { r.failed = true; r.Logf(format, args...) }
-func (r *recordingTB) Error(args ...any)                  { r.failed = true; r.Log(args...) }
-func (r *recordingTB) Fatalf(format string, args ...any)  { r.failed = true; r.Logf(format, args...); r.FailNow() }
-func (r *recordingTB) Fatal(args ...any)                  { r.failed = true; r.Log(args...); r.FailNow() }
-func (r *recordingTB) FailNow()                           { r.failed = true; panic(canaryStop{}) }
-func (r *recordingTB) Fail()                              { r.failed = true }
-func (r *recordingTB) Failed() bool                       { return r.failed }
+func (r *recordingTB) Helper()      {}
+func (r *recordingTB) Name() string { return r.name }
+func (r *recordingTB) Logf(format string, args ...any) {
+	r.logs = append(r.logs, fmt.Sprintf(format, args...))
+}
+func (r *recordingTB) Log(args ...any)                   { r.logs = append(r.logs, fmt.Sprint(args...)) }
+func (r *recordingTB) Skipf(format string, args ...any)  { r.Logf(format, args...) }
+func (r *recordingTB) Skip(args ...any)                  { r.Log(args...) }
+func (r *recordingTB) SkipNow()                          {}
+func (r *recordingTB) Errorf(format string, args ...any) { r.failed = true; r.Logf(format, args...) }
+func (r *recordingTB) Error(args ...any)                 { r.failed = true; r.Log(args...) }
+func (r *recordingTB) Fatalf(format string, args ...any) {
+	r.failed = true
+	r.Logf(format, args...)
+	r.FailNow()
+}
+func (r *recordingTB) Fatal(args ...any) { r.failed = true; r.Log(args...); r.FailNow() }
+func (r *recordingTB) FailNow()          { r.failed = true; panic(canaryStop{}) }
+func (r *recordingTB) Fail()             { r.failed = true }
+func (r *recordingTB) Failed() bool      { return r.failed }
 
 type canaryStop struct{}
 

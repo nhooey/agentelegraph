@@ -1157,7 +1157,7 @@ func (s *BrokerService) Revoke(
 	}
 
 	s.storeMu.Lock()
-	var prevState core.DeliveryState = core.DeliveryStatePending
+	prevState := core.DeliveryStatePending
 	if existing, getErr := s.store.GetMessage(fromSession, messageID); getErr == nil {
 		prevState = existing.Status.State()
 	}

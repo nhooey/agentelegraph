@@ -139,7 +139,7 @@ func GetConversationTitle(ctx context.Context, httpClient *http.Client, env Conv
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return "", fmt.Errorf("ConversationService GetConversation HTTP %d", resp.StatusCode)
 	}
@@ -179,7 +179,7 @@ func UpdateConversationTitle(ctx context.Context, httpClient *http.Client, env C
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("ConversationService UpdateConversation HTTP %d", resp.StatusCode)
 	}

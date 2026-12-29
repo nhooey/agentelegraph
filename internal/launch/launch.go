@@ -298,8 +298,9 @@ func ShellQuote(raw string) string {
 	safe := true
 	for i := 0; i < len(raw); i++ {
 		c := raw[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-			c == '_' || c == '-' || c == '.' || c == '/' || c == ':' || c == '=' || c == '@' || c == ',') {
+		isSafe := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '_' || c == '-' || c == '.' || c == '/' || c == ':' || c == '=' || c == '@' || c == ','
+		if !isSafe {
 			safe = false
 			break
 		}

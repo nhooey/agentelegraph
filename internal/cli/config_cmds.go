@@ -41,7 +41,7 @@ func newConfigCmd() *cobra.Command {
 				return fmt.Errorf("config error: %w", err)
 			}
 			for _, w := range effective.Warnings {
-				fmt.Fprintf(cmd.ErrOrStderr(), "config warning: %s\n", w.String())
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "config warning: %s\n", w.String())
 			}
 			rendered, err := yaml.Marshal(effective.Config)
 			if err != nil {
@@ -69,7 +69,7 @@ func newConfigCmd() *cobra.Command {
 				return &ExitError{Code: 2, Err: fmt.Errorf("config error: %w", err)}
 			}
 			for _, w := range effective.Warnings {
-				fmt.Fprintf(cmd.ErrOrStderr(), "config warning: %s\n", w.String())
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "config warning: %s\n", w.String())
 			}
 			return nil
 		},
@@ -195,10 +195,10 @@ func newSetupCmd() *cobra.Command {
 				return fmt.Errorf("setup error: failed to resolve current executable: %w", err)
 			}
 			if setup.IsTemporaryBuildPath(binPath) {
-				fmt.Fprintf(cmd.ErrOrStderr(), "warning: current executable (%s) looks like a temporary target/debug/ build path; install a stable binary before running setup\n", binPath)
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "warning: current executable (%s) looks like a temporary target/debug/ build path; install a stable binary before running setup\n", binPath)
 			}
 			if service && runtime.GOOS != "darwin" {
-				fmt.Fprintln(cmd.ErrOrStderr(), "warning: --service generates a macOS launchd plist, which is not used on this OS")
+				_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "warning: --service generates a macOS launchd plist, which is not used on this OS")
 			}
 
 			xdgConfigHome := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME"))
@@ -220,7 +220,7 @@ func newSetupCmd() *cobra.Command {
 				transport = setup.MCPTransportDirectHTTP
 			}
 			for _, notice := range setup.DirectHTTPFallbackNotices(selected, transport) {
-				fmt.Fprintln(cmd.ErrOrStderr(), notice)
+				_, _ = fmt.Fprintln(cmd.ErrOrStderr(), notice)
 			}
 
 			files, err := setup.PlanSetupFromDisk(setup.SetupPlanInput{
@@ -237,7 +237,7 @@ func newSetupCmd() *cobra.Command {
 				return fmt.Errorf("setup error: %w", err)
 			}
 			if len(files) == 0 {
-				fmt.Fprintf(cmd.OutOrStdout(), "No clients detected or selected; pass --clients %s or --service.\n",
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "No clients detected or selected; pass --clients %s or --service.\n",
 					strings.Join(setup.SupportedClientCLINames(), ","))
 				return nil
 			}
@@ -246,14 +246,14 @@ func newSetupCmd() *cobra.Command {
 				verb = "would write"
 			}
 			for _, f := range files {
-				fmt.Fprintf(cmd.OutOrStdout(), "%s: %s\n", verb, f.Path)
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s: %s\n", verb, f.Path)
 			}
 			if err := setup.ApplyPlan(files, dryRun); err != nil {
 				return fmt.Errorf("setup error: %w", err)
 			}
 			if service && !dryRun && runtime.GOOS == "darwin" {
 				plistPath := setup.LaunchdPlistPath(home)
-				fmt.Fprintf(cmd.OutOrStdout(), "Next step: load the launchd agent with:\n  launchctl bootstrap gui/$(id -u) %s\n",
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Next step: load the launchd agent with:\n  launchctl bootstrap gui/$(id -u) %s\n",
 					setup.ShellQuote(plistPath))
 			}
 			return nil

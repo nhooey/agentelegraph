@@ -16,7 +16,7 @@ import (
 	"github.com/nhooey/agentelegraph/internal/protocol"
 )
 
-func execCmd(t *testing.T, args []string, stdin string) (string, string, error) {
+func execCmd(t *testing.T, args []string, stdin string) (string, error) {
 	t.Helper()
 	root := NewRootCmd()
 	var stdout, stderr bytes.Buffer
@@ -27,7 +27,7 @@ func execCmd(t *testing.T, args []string, stdin string) (string, string, error) 
 	}
 	root.SetArgs(args)
 	err := root.Execute()
-	return stdout.String(), stderr.String(), err
+	return stdout.String(), err
 }
 
 func TestAllNineteenSubcommandsRegisteredAndFlagConflictsEnforced(t *testing.T) {
@@ -48,43 +48,43 @@ func TestAllNineteenSubcommandsRegisteredAndFlagConflictsEnforced(t *testing.T) 
 	}
 
 	// Top-level serve flags before a subcommand must be rejected.
-	_, _, err := execCmd(t, []string{"--port", "8888", "config", "print-default"}, "")
+	_, err := execCmd(t, []string{"--port", "8888", "config", "print-default"}, "")
 	if err == nil || !strings.Contains(err.Error(), "top-level serve option") {
 		t.Fatalf("expected top-level serve override error, got %v", err)
 	}
 
 	// Mutual exclusion: send --body vs --stdin.
-	_, _, err = execCmd(t, []string{"send", "peer", "--body", "hi", "--stdin"}, "")
+	_, err = execCmd(t, []string{"send", "peer", "--body", "hi", "--stdin"}, "")
 	if err == nil {
 		t.Fatal("expected error when combining --body and --stdin")
 	}
 
 	// Mutual exclusion: unread --include-body vs --no-body.
-	_, _, err = execCmd(t, []string{"unread", "--include-body", "--no-body"}, "")
+	_, err = execCmd(t, []string{"unread", "--include-body", "--no-body"}, "")
 	if err == nil {
 		t.Fatal("expected error when combining --include-body and --no-body")
 	}
 
 	// Mutual exclusion: messages --peer vs --to.
-	_, _, err = execCmd(t, []string{"messages", "--peer", "alice", "--to", "bob"}, "")
+	_, err = execCmd(t, []string{"messages", "--peer", "alice", "--to", "bob"}, "")
 	if err == nil {
 		t.Fatal("expected error when combining --peer and --to")
 	}
 
 	// Mutual exclusion: cancel-waiter <session> vs --all.
-	_, _, err = execCmd(t, []string{"cancel-waiter", "alice", "--all"}, "")
+	_, err = execCmd(t, []string{"cancel-waiter", "alice", "--all"}, "")
 	if err == nil {
 		t.Fatal("expected error when combining <session_id> and --all")
 	}
 
 	// Requires: status --from without --message.
-	_, _, err = execCmd(t, []string{"status", "--from", "alice"}, "")
+	_, err = execCmd(t, []string{"status", "--from", "alice"}, "")
 	if err == nil {
 		t.Fatal("expected error for status --from without --message")
 	}
 
 	// Requires: send --ack-timeout-seconds without --require-ack.
-	_, _, err = execCmd(t, []string{"send", "peer", "hi", "--ack-timeout-seconds", "30"}, "")
+	_, err = execCmd(t, []string{"send", "peer", "hi", "--ack-timeout-seconds", "30"}, "")
 	if err == nil {
 		t.Fatal("expected error for --ack-timeout-seconds without --require-ack")
 	}
@@ -92,18 +92,18 @@ func TestAllNineteenSubcommandsRegisteredAndFlagConflictsEnforced(t *testing.T) 
 
 func TestConfigSubcommandsAndExitCode2OnInvalidConfig(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	stdout, _, err := execCmd(t, []string{"config", "print-default"}, "")
+	stdout, err := execCmd(t, []string{"config", "print-default"}, "")
 	if err != nil || !strings.Contains(stdout, "server:") {
 		t.Fatalf("config print-default failed: err=%v out=%q", err, stdout)
 	}
 
-	stdout, _, err = execCmd(t, []string{"config", "schema"}, "")
+	stdout, err = execCmd(t, []string{"config", "schema"}, "")
 	if err != nil || !strings.Contains(stdout, "properties:") {
 		t.Fatalf("config schema failed: err=%v", err)
 	}
 
 	// Valid config check exits 0.
-	_, _, err = execCmd(t, []string{"config", "check"}, "")
+	_, err = execCmd(t, []string{"config", "check"}, "")
 	if err != nil {
 		t.Fatalf("config check failed on defaults: %v", err)
 	}
@@ -113,7 +113,7 @@ func TestConfigSubcommandsAndExitCode2OnInvalidConfig(t *testing.T) {
 	if err := os.WriteFile(badCfg, []byte("server:\n  port: 999999\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, _, err = execCmd(t, []string{"config", "check", "--config", badCfg}, "")
+	_, err = execCmd(t, []string{"config", "check", "--config", badCfg}, "")
 	if ExitCode(err) != 2 {
 		t.Fatalf("expected exit code 2 for invalid config, got %d (err=%v)", ExitCode(err), err)
 	}
@@ -122,7 +122,7 @@ func TestConfigSubcommandsAndExitCode2OnInvalidConfig(t *testing.T) {
 func TestSetupDryRunSubcommand(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	stdout, _, err := execCmd(t, []string{"setup", "--dry-run", "--clients", "claude,agy"}, "")
+	stdout, err := execCmd(t, []string{"setup", "--dry-run", "--clients", "claude,agy"}, "")
 	if err != nil {
 		t.Fatalf("setup --dry-run failed: %v", err)
 	}
@@ -143,7 +143,7 @@ func TestHookSubcommandsViaCLI(t *testing.T) {
 		"cwd":             "/work/repo",
 		"transcript_path": transcript,
 	})
-	stdout, _, err := execCmd(t, []string{"hook", "claude-pre-register"}, string(payload))
+	stdout, err := execCmd(t, []string{"hook", "claude-pre-register"}, string(payload))
 	if err != nil {
 		t.Fatalf("hook claude-pre-register failed: %v", err)
 	}
@@ -152,7 +152,7 @@ func TestHookSubcommandsViaCLI(t *testing.T) {
 	}
 
 	// Antigravity pre-register on non-broker tool emits {"decision":"allow"}.
-	agyOut, _, err := execCmd(t, []string{"hook", "antigravity-pre-register"}, `{"tool_name":"read_file","tool_input":{}}`)
+	agyOut, err := execCmd(t, []string{"hook", "antigravity-pre-register"}, `{"tool_name":"read_file","tool_input":{}}`)
 	if err != nil {
 		t.Fatalf("hook antigravity-pre-register failed: %v", err)
 	}
@@ -189,7 +189,7 @@ func TestStatusAndQueryAgainstMockBroker(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	stdout, _, err := execCmd(t, []string{"status", "--host", host, "--port", portStr, "--json"}, "")
+	stdout, err := execCmd(t, []string{"status", "--host", host, "--port", portStr, "--json"}, "")
 	if err != nil {
 		// Inside strict network-isolated sandboxes, loopback dial may be blocked; skip only in that case.
 		if strings.Contains(err.Error(), "operation not permitted") {
@@ -201,7 +201,7 @@ func TestStatusAndQueryAgainstMockBroker(t *testing.T) {
 		t.Fatalf("unexpected status JSON: %s", stdout)
 	}
 
-	qOut, _, err := execCmd(t, []string{"query", "sessions", "--host", host, "--port", portStr}, "")
+	qOut, err := execCmd(t, []string{"query", "sessions", "--host", host, "--port", portStr}, "")
 	if err != nil {
 		t.Fatalf("query sessions failed: %v", err)
 	}

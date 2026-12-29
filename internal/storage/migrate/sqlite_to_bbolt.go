@@ -28,11 +28,11 @@ import (
 )
 
 const (
-	sqliteDriverName            = "sqlite"
-	defaultSqliteBusyTimeoutMs  = 5000
-	defaultBboltVerifyTimeout   = 5 * time.Second
-	supportedMinSchemaVersion   = 0
-	supportedMaxSchemaVersion   = sqlite.LatestSchemaVersion
+	sqliteDriverName           = "sqlite"
+	defaultSqliteBusyTimeoutMs = 5000
+	defaultBboltVerifyTimeout  = 5 * time.Second
+	supportedMinSchemaVersion  = 0
+	supportedMaxSchemaVersion  = sqlite.LatestSchemaVersion
 )
 
 // ErrDestinationExists is returned when the target bbolt file already exists and Force is false.
