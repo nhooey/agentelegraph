@@ -9,18 +9,37 @@
 {
   nixosModule,
   package ? null,
+  transport ? "http",
 }:
 let
   secretsDir = "/run/agentelegraph-secrets";
   federationPort = 7337;
+  natsLeafPort = 7422;
+  isNatsTransport = transport == "nats";
 
-  # Fast retry and relay-pull timings keep chaos scenarios deterministic and brief.
+  # Fast retry and relay-pull timings keep HTTP-mode chaos scenarios deterministic and brief.
   testFederationTimings = {
     requestTimeoutMs = 3000;
     initialBackoffMs = 150;
     maxBackoffMs = 1000;
     relayPullIntervalSeconds = 1;
   };
+
+  testNatsConfig = {
+    leafPort = natsLeafPort;
+    storeDir = "/var/lib/agentelegraph/nats";
+    maxBytes = 67108864;
+    dupWindowSeconds = 120;
+  };
+
+  mkLeafUrlAttrs =
+    host:
+    if isNatsTransport then
+      {
+        leafUrl = "nats://${host}:${toString natsLeafPort}";
+      }
+    else
+      { };
 
   mkFederationNode =
     {
@@ -56,7 +75,8 @@ let
       environment.systemPackages = [
         pkgs.curl
         pkgs.jq
-      ];
+      ]
+      ++ lib.optional isNatsTransport pkgs.python3;
 
       # Pre-create the runtime secret directory owned by the broker service user so the
       # chaos runner only needs to drop 0600 secret files and start `agentelegraph.service`.
@@ -77,7 +97,10 @@ let
         logLevel = "debug";
         node.id = nodeId;
         server.allowedHosts = resolvedAllowedHosts;
-        federation = testFederationTimings;
+        federation = if isNatsTransport then { nats = testNatsConfig; } else testFederationTimings;
+      }
+      // lib.optionalAttrs isNatsTransport {
+        tailscale.enabled = false;
       }
       // lib.optionalAttrs (package != null) { inherit package; };
     };
@@ -92,11 +115,13 @@ in
           laptop1 = {
             url = "http://laptop1:${toString federationPort}";
             secretFile = "${secretsDir}/laptop1.secret";
-          };
+          }
+          // mkLeafUrlAttrs "laptop1";
           laptop2 = {
             url = "http://laptop2:${toString federationPort}";
             secretFile = "${secretsDir}/laptop2.secret";
-          };
+          }
+          // mkLeafUrlAttrs "laptop2";
         };
       };
     };
@@ -114,12 +139,14 @@ in
             secretFile = "${secretsDir}/relay.secret";
             trustedRelay = true;
             relayForNodes = [ "laptop2" ];
-          };
+          }
+          // mkLeafUrlAttrs "relay";
           laptop2 = {
             url = "http://laptop2:${toString federationPort}";
             secretFile = "${secretsDir}/laptop2.secret";
             via = "relay";
-          };
+          }
+          // mkLeafUrlAttrs "laptop2";
         };
       };
     };
@@ -139,12 +166,14 @@ in
               secretFile = "${secretsDir}/relay.secret";
               trustedRelay = true;
               relayForNodes = [ "laptop1" ];
-            };
+            }
+            // mkLeafUrlAttrs "relay";
             laptop1 = {
               url = "http://laptop1:${toString federationPort}";
               secretFile = "${secretsDir}/laptop1.secret";
               via = "relay";
-            };
+            }
+            // mkLeafUrlAttrs "laptop1";
           };
         };
 

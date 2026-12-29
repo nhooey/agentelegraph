@@ -416,6 +416,20 @@ func applyFlagOverrides(dst map[string]any, flags FlagOverrides, provenance map[
 	}
 	if flags.DBPath != nil {
 		setFlag([]string{"plugins", "storage", "backends", "sqlite", "options", "db_path"}, "--db-path", *flags.DBPath)
+		rawDBPath := strings.TrimSpace(*flags.DBPath)
+		if rawDBPath != "" && rawDBPath != ":memory:" {
+			bboltProv, hasBboltProv := provenance["storage.bbolt_path"]
+			bboltIsDefault := !hasBboltProv || bboltProv.rank == rankDefaults
+			autoMigrate := false
+			if storageMap, ok := dst["storage"].(map[string]any); ok {
+				if v, ok := storageMap["auto_migrate_sqlite"].(bool); ok {
+					autoMigrate = v
+				}
+			}
+			if bboltIsDefault && !autoMigrate {
+				setFlag([]string{"storage", "bbolt_path"}, "--db-path", *flags.DBPath)
+			}
+		}
 	}
 	if flags.TTLSeconds != nil {
 		setFlag([]string{"sessions", "ttl_seconds"}, "--ttl-seconds", *flags.TTLSeconds)

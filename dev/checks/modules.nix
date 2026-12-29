@@ -3,6 +3,7 @@
   homeManagerModule,
   darwinModule,
   nixosModule ? null,
+  goPackage ? null,
 }:
 let
   inherit (pkgs) lib;
@@ -828,6 +829,177 @@ let
         server.adminTokenFile = userOverrideFile;
       };
     }
+    {
+      name = "peer-leaf-url-http-scheme";
+      service = {
+        node.id = "laptop1";
+        federation = {
+          mode = "peer";
+          peers.laptop2 = {
+            url = "http://laptop2:7337";
+            leafUrl = "http://laptop2:7422";
+            secretEnv = "PEER_SECRET";
+          };
+        };
+      };
+    }
+    {
+      name = "peer-leaf-url-missing-port";
+      service = {
+        node.id = "laptop1";
+        federation = {
+          mode = "peer";
+          peers.laptop2 = {
+            url = "http://laptop2:7337";
+            leafUrl = "nats://laptop2";
+            secretEnv = "PEER_SECRET";
+          };
+        };
+      };
+    }
+    {
+      name = "peer-leaf-url-embedded-credentials";
+      mustNotContain = [
+        "hunter2-inline"
+        "alice:"
+      ];
+      service = {
+        node.id = "laptop1";
+        federation = {
+          mode = "peer";
+          peers.laptop2 = {
+            url = "http://laptop2:7337";
+            leafUrl = "nats://alice:hunter2-inline@laptop2:7422";
+            secretEnv = "PEER_SECRET";
+          };
+        };
+      };
+    }
+    {
+      name = "peer-leaf-url-query";
+      service = {
+        node.id = "laptop1";
+        federation = {
+          mode = "peer";
+          peers.laptop2 = {
+            url = "http://laptop2:7337";
+            leafUrl = "nats://laptop2:7422?foo=bar";
+            secretEnv = "PEER_SECRET";
+          };
+        };
+      };
+    }
+    {
+      name = "peer-leaf-url-fragment";
+      service = {
+        node.id = "laptop1";
+        federation = {
+          mode = "peer";
+          peers.laptop2 = {
+            url = "http://laptop2:7337";
+            leafUrl = "nats://laptop2:7422#frag";
+            secretEnv = "PEER_SECRET";
+          };
+        };
+      };
+    }
+    {
+      name = "peer-leaf-url-path";
+      service = {
+        node.id = "laptop1";
+        federation = {
+          mode = "peer";
+          peers.laptop2 = {
+            url = "http://laptop2:7337";
+            leafUrl = "nats://laptop2:7422/extra";
+            secretEnv = "PEER_SECRET";
+          };
+        };
+      };
+    }
+    {
+      name = "federation-nats-store-dir-in-store";
+      service = {
+        federation.nats.storeDir = userOverrideFile;
+      };
+    }
+    {
+      name = "tailscale-auth-key-both";
+      service = {
+        tailscale = {
+          enabled = true;
+          authKeyEnv = "TS_AUTHKEY";
+          authKeyFile = "/run/agentelegraph-secrets/ts.key";
+        };
+      };
+    }
+    {
+      name = "tailscale-auth-key-store-file";
+      service = {
+        tailscale = {
+          enabled = true;
+          authKeyFile = userOverrideFile;
+        };
+      };
+    }
+    {
+      name = "tailscale-state-dir-in-store";
+      service = {
+        tailscale = {
+          enabled = true;
+          stateDir = userOverrideFile;
+        };
+      };
+    }
+    {
+      name = "tailscale-control-url-embedded-credentials";
+      mustNotContain = [
+        "hunter2-inline"
+        "alice:"
+      ];
+      service = {
+        tailscale = {
+          enabled = true;
+          controlUrl = "https://alice:hunter2-inline@headscale.example.internal";
+        };
+      };
+    }
+    {
+      name = "tailscale-hostname-blank";
+      service = {
+        tailscale = {
+          enabled = true;
+          hostname = "   ";
+        };
+      };
+    }
+    {
+      name = "tailscale-grant-capability-blank";
+      service = {
+        tailscale = {
+          enabled = true;
+          grantCapability = "   ";
+        };
+      };
+    }
+    {
+      name = "event-log-file-path-in-store";
+      service = {
+        eventLog = {
+          enabled = true;
+          sinks.file.path = userOverrideFile;
+        };
+      };
+    }
+    {
+      name = "event-log-nats-stream-invalid";
+      service = {
+        eventLog = {
+          enabled = true;
+          sinks.nats.stream = "bad stream!";
+        };
+      };
+    }
   ];
 
   assertInvalidCases =
@@ -891,6 +1063,21 @@ let
           ]).config.services.agentelegraph.sessions.identities.hank
           true
       );
+      inlineTailscaleAuthKey = builtins.tryEval (
+        builtins.deepSeq
+          (evalWith module stubOption [
+            {
+              services.agentelegraph = {
+                enable = true;
+                tailscale = {
+                  enabled = true;
+                  authKey = "inline-forbidden";
+                };
+              };
+            }
+          ]).config.services.agentelegraph.tailscale
+          true
+      );
     in
     assert lib.assertMsg (
       !inlinePeerSecret.success
@@ -898,6 +1085,9 @@ let
     assert lib.assertMsg (
       !inlineIdentitySecret.success
     ) "${name} must structurally reject inline `secret` option on sessions.identities";
+    assert lib.assertMsg (
+      !inlineTailscaleAuthKey.success
+    ) "${name} must structurally reject inline `authKey` option on tailscale";
     true;
 
   evalLaunchdModuleCheck =
@@ -1114,12 +1304,82 @@ let
         }
       ];
 
+      goExtendedEval = evalWith resolvedNixosModule nixosStubOptions [
+        {
+          services.agentelegraph = {
+            enable = true;
+            port = 7337;
+            openFirewall = true;
+            node.id = "laptop-1";
+            federation = {
+              mode = "peer";
+              defaultRelay = "relay";
+              nats = {
+                leafPort = 7423;
+                storeDir = "/var/lib/agentelegraph/nats";
+                maxBytes = 134217728;
+                dupWindowSeconds = 180;
+              };
+              peers = {
+                relay = {
+                  url = "https://relay.tailnet.ts.net:7337";
+                  leafUrl = "tls://relay.tailnet.ts.net:7423";
+                  secretFile = "/run/agentelegraph-secrets/relay.secret";
+                  trustedRelay = true;
+                  relayForNodes = [ "laptop-2" ];
+                };
+                laptop-2 = {
+                  url = "http://[::1]:7338";
+                  leafUrl = "nats://[::1]:7422";
+                  secretFile = "/run/agentelegraph-secrets/laptop-2.secret";
+                  via = "relay";
+                };
+              };
+            };
+            tailscale = {
+              enabled = true;
+              hostname = "laptop-1-broker";
+              stateDir = "/var/lib/agentelegraph/tsnet";
+              authKeyFile = "/run/agentelegraph-secrets/ts-auth.key";
+              ephemeral = false;
+              controlUrl = "https://headscale.example.internal";
+              serveHttp = false;
+              serveTls = true;
+              grantCapability = "example.com/cap/agentelegraph";
+            };
+            eventLog = {
+              enabled = true;
+              includeBody = false;
+              durability = "sync_file";
+              sinks = {
+                file = {
+                  enabled = true;
+                  path = "/var/lib/agentelegraph/events.ndjson";
+                  maxSizeMb = 32;
+                  maxBackups = 3;
+                  maxAgeDays = 14;
+                };
+                stdout.enabled = true;
+                nats = {
+                  enabled = true;
+                  stream = "AG_EVENTS";
+                  maxAgeHours = 48;
+                  maxBytes = 67108864;
+                };
+              };
+            };
+          };
+        }
+      ];
+
       baseService = baseEval.config.systemd.services.agentelegraph;
       fullService = fullEval.config.systemd.services.agentelegraph;
       customService = customUserEval.config.systemd.services.agentelegraph;
+      goExtendedService = goExtendedEval.config.systemd.services.agentelegraph;
 
       fullSystemConfigFile = commonForHost.mkSystemConfigFile fullEval.config.services.agentelegraph;
       relaySystemConfigFile = commonForHost.mkSystemConfigFile relayEval.config.services.agentelegraph;
+      goExtendedSystemConfigFile = commonForHost.mkSystemConfigFile goExtendedEval.config.services.agentelegraph;
     in
     assert lib.assertMsg (builtins.elem expectedPackage baseEval.config.environment.systemPackages)
       "${name} must include services.agentelegraph.package in environment.systemPackages";
@@ -1166,9 +1426,35 @@ let
     assert lib.assertMsg (
       fullService.serviceConfig.EnvironmentFile == [ "/run/agentelegraph-secrets/env" ]
     ) "${name} must wire environmentFile to systemd EnvironmentFile";
+    assert lib.assertMsg
+      (
+        fullEval.config.networking.firewall.allowedTCPPorts == [
+          7337
+          7422
+        ]
+      )
+      "${name} must open configured HTTP and default NATS leaf TCP ports when federation and openFirewall are enabled";
     assert lib.assertMsg (
-      fullEval.config.networking.firewall.allowedTCPPorts == [ 7337 ]
-    ) "${name} must open configured TCP port when openFirewall = true";
+      !(builtins.elem "AF_NETLINK" baseService.serviceConfig.RestrictAddressFamilies)
+      && !(builtins.elem "AF_NETLINK" fullService.serviceConfig.RestrictAddressFamilies)
+    ) "${name} must keep AF_NETLINK blocked when tailscale.enabled is false";
+    assert lib.assertMsg (builtins.all (a: a.assertion)
+      goExtendedEval.config.assertions
+    ) "${name} Go-extended config (nats, tailscale, eventLog) must satisfy all assertions";
+    assert lib.assertMsg
+      (
+        builtins.elem "AF_NETLINK" goExtendedService.serviceConfig.RestrictAddressFamilies
+        && goExtendedService.serviceConfig.CapabilityBoundingSet == ""
+        && goExtendedService.serviceConfig.AmbientCapabilities == ""
+        && goExtendedService.serviceConfig.PrivateDevices == true
+      )
+      "${name} must append AF_NETLINK to RestrictAddressFamilies only when tailscale.enabled = true while keeping zero CAP_NET_ADMIN and PrivateDevices = true";
+    assert lib.assertMsg (
+      goExtendedEval.config.networking.firewall.allowedTCPPorts == [
+        7337
+        7423
+      ]
+    ) "${name} must open custom federation.nats.leafPort when openFirewall = true";
     assert lib.assertMsg (
       !(builtins.hasAttr "agentelegraph" customUserEval.config.users.users)
       && !(builtins.hasAttr "agentelegraph" customUserEval.config.users.groups)
@@ -1200,6 +1486,31 @@ let
         ${lib.getExe expectedPackage} config check \
         --system-config ${lib.escapeShellArg "${fullSystemConfigFile}"} \
         --config ${lib.escapeShellArg "${userOverrideFile}"}
+
+      ! grep --quiet "tailscale:" ${lib.escapeShellArg "${fullSystemConfigFile}"}
+      ! grep --quiet "event_log:" ${lib.escapeShellArg "${fullSystemConfigFile}"}
+      ! grep --quiet "leaf_url:" ${lib.escapeShellArg "${fullSystemConfigFile}"}
+
+      grep --quiet "leaf_port: 7423" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
+      grep --quiet "store_dir: /var/lib/agentelegraph/nats" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
+      grep --quiet "dup_window_seconds: 180" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
+      grep --quiet "leaf_url: tls://relay.tailnet.ts.net:7423" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
+      grep --quiet "auth_key_file: /run/agentelegraph-secrets/ts-auth.key" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
+      grep --quiet "grant_capability: example.com/cap/agentelegraph" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
+      grep --quiet "durability: sync_file" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
+      grep --quiet "max_size_mb: 32" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
+      grep --quiet "stream: AG_EVENTS" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
+      ! grep --quiet "leafPort" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
+      ! grep --quiet "leafUrl" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
+      ! grep --quiet "authKeyFile" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
+      ! grep --quiet "eventLog" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
+      ! grep --quiet "maxSizeMb" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
+      ! grep --quiet "/nix/store" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
+      ${lib.optionalString (goPackage != null) ''
+        HOME="$TMPDIR" XDG_CONFIG_HOME="$TMPDIR/xdg" \
+          ${lib.getExe goPackage} config check \
+          --system-config ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
+      ''}
     '';
 
   nspawnNodesEval =
@@ -1210,6 +1521,10 @@ let
       # Pure NixOS system evaluation matching `pkgs.testers.runNixOSTest`'s `containers.<name>` base modules.
       nspawnNodesForGuest = import ../../nix/nspawn/federation-nodes.nix {
         nixosModule = resolvedNixosModule;
+      };
+      nspawnNatsNodesForGuest = import ../../nix/nspawn/federation-nodes.nix {
+        nixosModule = resolvedNixosModule;
+        transport = "nats";
       };
 
       evalNspawnContainer =
@@ -1236,6 +1551,10 @@ let
       relayNixos = evalNspawnContainer "relay" nspawnNodesForGuest.relay;
       laptop1Nixos = evalNspawnContainer "laptop1" nspawnNodesForGuest.laptop1;
       laptop2Nixos = evalNspawnContainer "laptop2" nspawnNodesForGuest.laptop2;
+
+      relayNatsNixos = evalNspawnContainer "relay" nspawnNatsNodesForGuest.relay;
+      laptop1NatsNixos = evalNspawnContainer "laptop1" nspawnNatsNodesForGuest.laptop1;
+      laptop2NatsNixos = evalNspawnContainer "laptop2" nspawnNatsNodesForGuest.laptop2;
 
       assertCommonNodeInvariants =
         nodeName: evalResult: expectedMode:
@@ -1292,6 +1611,11 @@ let
         nixosModule = resolvedNixosModule;
         package = expectedPackage;
       };
+      hostNatsNodes = import ../../nix/nspawn/federation-nodes.nix {
+        nixosModule = resolvedNixosModule;
+        package = if goPackage != null then goPackage else expectedPackage;
+        transport = "nats";
+      };
       mkHostNodeSystemConfig =
         nodeModule:
         let
@@ -1315,10 +1639,28 @@ let
       relayYaml = mkHostNodeSystemConfig hostNodes.relay;
       laptop1Yaml = mkHostNodeSystemConfig hostNodes.laptop1;
       laptop2Yaml = mkHostNodeSystemConfig hostNodes.laptop2;
+
+      relayNatsYaml = mkHostNodeSystemConfig hostNatsNodes.relay;
+      laptop1NatsYaml = mkHostNodeSystemConfig hostNatsNodes.laptop1;
+      laptop2NatsYaml = mkHostNodeSystemConfig hostNatsNodes.laptop2;
     in
     assert assertCommonNodeInvariants "relay" relayNixos "relay";
     assert assertCommonNodeInvariants "laptop1" laptop1Nixos "peer";
     assert assertCommonNodeInvariants "laptop2" laptop2Nixos "peer";
+    assert assertCommonNodeInvariants "relay" relayNatsNixos "relay";
+    assert assertCommonNodeInvariants "laptop1" laptop1NatsNixos "peer";
+    assert assertCommonNodeInvariants "laptop2" laptop2NatsNixos "peer";
+    assert lib.assertMsg
+      (
+        builtins.elem 7422 relayNatsNixos.config.networking.firewall.allowedTCPPorts
+        && builtins.elem 7422 laptop1NatsNixos.config.networking.firewall.allowedTCPPorts
+        && builtins.elem 7422 laptop2NatsNixos.config.networking.firewall.allowedTCPPorts
+        && !relayNatsNixos.config.services.agentelegraph.tailscale.enabled
+        && !laptop1NatsNixos.config.services.agentelegraph.tailscale.enabled
+        && !laptop2NatsNixos.config.services.agentelegraph.tailscale.enabled
+        && !(builtins.elem "AF_NETLINK" relayNatsNixos.config.systemd.services.agentelegraph.serviceConfig.RestrictAddressFamilies)
+      )
+      "NATS-mode nspawn containers must open TCP port 7422 and keep tailscale disabled without AF_NETLINK";
     assert lib.assertMsg (
       builtins.attrNames relayNixos.config.services.agentelegraph.federation.peers == [
         "laptop1"
@@ -1363,6 +1705,23 @@ let
       ! grep --quiet "secret_file: /nix/store" ${lib.escapeShellArg "${relayYaml}"}
       ! grep --quiet "secret_file: /nix/store" ${lib.escapeShellArg "${laptop1Yaml}"}
       ! grep --quiet "secret_file: /nix/store" ${lib.escapeShellArg "${laptop2Yaml}"}
+      ${lib.optionalString (goPackage != null) ''
+        HOME="$TMPDIR" XDG_CONFIG_HOME="$TMPDIR/xdg" \
+          ${lib.getExe goPackage} config check \
+          --system-config ${lib.escapeShellArg "${relayNatsYaml}"}
+
+        HOME="$TMPDIR" XDG_CONFIG_HOME="$TMPDIR/xdg" \
+          ${lib.getExe goPackage} config check \
+          --system-config ${lib.escapeShellArg "${laptop1NatsYaml}"}
+
+        HOME="$TMPDIR" XDG_CONFIG_HOME="$TMPDIR/xdg" \
+          ${lib.getExe goPackage} config check \
+          --system-config ${lib.escapeShellArg "${laptop2NatsYaml}"}
+
+        grep --quiet "leaf_port: 7422" ${lib.escapeShellArg "${relayNatsYaml}"}
+        grep --quiet "leaf_url: nats://relay:7422" ${lib.escapeShellArg "${laptop1NatsYaml}"}
+        grep --quiet "leaf_url: nats://relay:7422" ${lib.escapeShellArg "${laptop2NatsYaml}"}
+      ''}
 
       printf 'relay\nlaptop1\nlaptop2\n' > "$out"
     '';

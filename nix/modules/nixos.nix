@@ -14,6 +14,7 @@ let
     mkOption
     optional
     types
+    unique
     ;
 
   common = import ./common-options.nix {
@@ -28,6 +29,9 @@ let
     dbPath = if cfg.dbPath != null then cfg.dbPath else defaultDbPath;
   };
   effectivePort = if cfg.port != null then cfg.port else 7337;
+  federationEnabled = cfg.federation.mode != null && cfg.federation.mode != "disabled";
+  effectiveLeafPort =
+    if cfg.federation.nats.leafPort != null then cfg.federation.nats.leafPort else 7422;
 in
 {
   key = "agentelegraph-nixos-module";
@@ -54,7 +58,7 @@ in
     openFirewall = mkOption {
       type = types.bool;
       default = false;
-      description = "Whether to open services.agentelegraph.port (default 7337) in the NixOS firewall.";
+      description = "Whether to open services.agentelegraph.port (default 7337) and, when federation is enabled, services.agentelegraph.federation.nats.leafPort (default 7422) in the NixOS firewall.";
     };
   };
 
@@ -123,7 +127,8 @@ in
           "AF_INET"
           "AF_INET6"
           "AF_UNIX"
-        ];
+        ]
+        ++ optional cfg.tailscale.enabled "AF_NETLINK";
         RestrictNamespaces = mkDefault true;
         RestrictRealtime = true;
         RestrictSUIDSGID = true;
@@ -138,7 +143,7 @@ in
     };
 
     networking.firewall = mkIf cfg.openFirewall {
-      allowedTCPPorts = [ effectivePort ];
+      allowedTCPPorts = unique ([ effectivePort ] ++ optional federationEnabled effectiveLeafPort);
     };
   };
 }
