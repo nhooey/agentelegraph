@@ -1,6 +1,6 @@
 {
   "name": "agentelegraph",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Local Streamable HTTP MCP broker plugin for Codex peer-to-peer messaging.",
   "repository": "https://github.com/nhooey/agentelegraph"
 }
