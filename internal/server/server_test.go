@@ -729,6 +729,251 @@ func TestClaudeMcpChannelSSEPushAndDropGraceWindow(t *testing.T) {
 	}
 }
 
+func TestMCPPostWaitFlushesSSEHeadersAndKeepAlives(t *testing.T) {
+	cfg := testAppConfig(t)
+	keepAlive := 50 * time.Millisecond
+	router, svc := newTestRouter(t, storage.NewInMemoryStore(), cfg, server.RouterOptions{
+		SSEKeepAlive: &keepAlive,
+	})
+	ts := httptest.NewServer(router)
+	defer ts.Close()
+
+	// 1. Verify initialize returns 200 OK with Mcp-Session-Id.
+	initResp, initBody := mcpPOST(t, ts.URL, "", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params": map[string]any{
+			"protocolVersion": "2025-03-26",
+			"capabilities":    map[string]any{},
+			"clientInfo":      map[string]any{"name": "wait-keepalive-test", "version": "1.0.0"},
+		},
+	})
+	if initResp.StatusCode != http.StatusOK {
+		t.Fatalf("initialize status = %d, want 200 (body=%s)", initResp.StatusCode, initBody)
+	}
+	mcpSessionID := initResp.Header.Get(protocol.HeaderMCPSessionID)
+	if mcpSessionID == "" {
+		t.Fatalf("initialize missing Mcp-Session-Id header")
+	}
+
+	// 2. Verify notifications/initialized remains spec-compliant 202 Accepted with empty body.
+	notifResp, notifBody := mcpPOST(t, ts.URL, mcpSessionID, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "notifications/initialized",
+		"params":  map[string]any{},
+	})
+	if notifResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("notifications/initialized status = %d, want 202 (body=%s)", notifResp.StatusCode, notifBody)
+	}
+	if strings.TrimSpace(notifBody) != "" {
+		t.Fatalf("notifications/initialized body = %q, want empty", notifBody)
+	}
+
+	// 3. Verify error responses remain spec-compliant (malformed JSON -> 400, unknown session -> 404).
+	badReq, err := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader("{not-json"))
+	if err != nil {
+		t.Fatalf("NewRequest malformed: %v", err)
+	}
+	badReq.Header.Set("Content-Type", "application/json")
+	badReq.Header.Set("Accept", "application/json, text/event-stream")
+	badReq.Header.Set(protocol.HeaderMCPSessionID, mcpSessionID)
+	badResp, err := http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatalf("POST malformed: %v", err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("malformed POST status = %d, want 400", badResp.StatusCode)
+	}
+
+	unknownResp, _ := mcpPOST(t, ts.URL, "nonexistent-mcp-session", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      99,
+		"method":  "tools/list",
+		"params":  map[string]any{},
+	})
+	if unknownResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("unknown session POST status = %d, want 404", unknownResp.StatusCode)
+	}
+
+	// 4. Register waiter session over MCP.
+	regResp, regBody := mcpPOST(t, ts.URL, mcpSessionID, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "register",
+			"arguments": map[string]any{
+				"session_id": "waiter-1",
+				"vendor":     "codex",
+				"workspace":  "/repo",
+			},
+		},
+	})
+	if regResp.StatusCode != http.StatusOK || !strings.Contains(regBody, "waiter-1") {
+		t.Fatalf("register waiter-1 = %d: %s", regResp.StatusCode, regBody)
+	}
+
+	// 5. Invoke POST /mcp tools/call wait(timeout_seconds: -1) and verify headers arrive
+	// promptly while wait is still blocked.
+	waitPayload, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "wait",
+			"arguments": map[string]any{
+				"timeout_seconds": -1,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal wait payload: %v", err)
+	}
+
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer waitCancel()
+	waitReq, err := http.NewRequestWithContext(waitCtx, http.MethodPost, ts.URL+"/mcp", bytes.NewReader(waitPayload))
+	if err != nil {
+		t.Fatalf("NewRequest wait: %v", err)
+	}
+	waitReq.Header.Set("Content-Type", "application/json")
+	waitReq.Header.Set("Accept", "application/json, text/event-stream")
+	waitReq.Header.Set(protocol.HeaderMCPSessionID, mcpSessionID)
+
+	type doResult struct {
+		resp *http.Response
+		err  error
+	}
+	headerCh := make(chan doResult, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(waitReq)
+		headerCh <- doResult{resp: resp, err: err}
+	}()
+
+	var waitResp *http.Response
+	select {
+	case res := <-headerCh:
+		if res.err != nil {
+			t.Fatalf("POST /mcp wait failed: %v", res.err)
+		}
+		waitResp = res.resp
+	case <-time.After(1 * time.Second):
+		t.Fatalf("timed out waiting for POST /mcp wait HTTP 200 SSE headers while wait is blocked")
+	}
+	defer func() { _ = waitResp.Body.Close() }()
+
+	if waitResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /mcp wait status = %d, want 200", waitResp.StatusCode)
+	}
+	if ct := waitResp.Header.Get("Content-Type"); !strings.HasPrefix(strings.ToLower(ct), "text/event-stream") {
+		t.Fatalf("POST /mcp wait Content-Type = %q, want text/event-stream", ct)
+	}
+
+	// 6. Read SSE lines while wait is still blocked and assert at least one `:\n\n` keep-alive arrives.
+	linesCh := make(chan string, 64)
+	readErrCh := make(chan error, 1)
+	go func() {
+		defer close(linesCh)
+		reader := bufio.NewReader(waitResp.Body)
+		for {
+			line, err := reader.ReadString('\n')
+			if len(line) > 0 {
+				linesCh <- line
+			}
+			if err != nil {
+				if err != io.EOF {
+					readErrCh <- err
+				}
+				return
+			}
+		}
+	}()
+
+	var sawColon, sawKeepAliveFrame bool
+	kaDeadline := time.After(2 * time.Second)
+	for !sawKeepAliveFrame {
+		select {
+		case line, ok := <-linesCh:
+			if !ok {
+				t.Fatalf("POST /mcp wait SSE stream closed before keep-alive arrived")
+			}
+			if line == ":\n" {
+				sawColon = true
+			} else if sawColon && line == "\n" {
+				sawKeepAliveFrame = true
+			} else {
+				sawColon = false
+			}
+		case err := <-readErrCh:
+			t.Fatalf("error reading POST /mcp wait SSE stream: %v", err)
+		case <-kaDeadline:
+			t.Fatalf("timed out waiting for `:\\n\\n` SSE keep-alive frame while wait is blocked")
+		}
+	}
+
+	// 7. Send a message to waiter-1 and verify the JSON-RPC wait result arrives cleanly
+	// without corrupting the SSE stream.
+	senderID := "sender-1"
+	senderReg, err := svc.Register(context.Background(), broker.RegisterParams{
+		SessionID: &senderID,
+		Vendor:    "codex",
+		Workspace: "/repo",
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("register sender: %v", err)
+	}
+	targetID := "waiter-1"
+	senderSec := senderReg.Data.SessionSecret
+	if _, err := svc.Send(context.Background(), broker.SendMessageParams{
+		FromSession:   &senderID,
+		SessionSecret: &senderSec,
+		ToSession:     &targetID,
+		Body:          "hello after keepalive",
+	}, nil); err != nil {
+		t.Fatalf("send to waiter-1: %v", err)
+	}
+
+	var dataPayload string
+	resultDeadline := time.After(2 * time.Second)
+	for {
+		select {
+		case line, ok := <-linesCh:
+			if !ok {
+				goto doneReading
+			}
+			if strings.HasPrefix(line, "data: ") {
+				dataPayload = strings.TrimSpace(strings.TrimPrefix(line, "data: "))
+			}
+		case err := <-readErrCh:
+			t.Fatalf("error reading POST /mcp wait result: %v", err)
+		case <-resultDeadline:
+			t.Fatalf("timed out waiting for JSON-RPC wait result on POST /mcp SSE stream")
+		}
+	}
+
+doneReading:
+	if dataPayload == "" {
+		t.Fatalf("missing SSE data line with JSON-RPC wait result")
+	}
+	var rpcResp struct {
+		JSONRPC string         `json:"jsonrpc"`
+		ID      int            `json:"id"`
+		Result  map[string]any `json:"result"`
+		Error   any            `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(dataPayload), &rpcResp); err != nil {
+		t.Fatalf("JSON-RPC wait result corrupted on SSE stream: %v (raw=%q)", err, dataPayload)
+	}
+	if rpcResp.JSONRPC != "2.0" || rpcResp.ID != 3 || rpcResp.Error != nil || rpcResp.Result == nil {
+		t.Fatalf("unexpected JSON-RPC wait response: %+v", rpcResp)
+	}
+	if !strings.Contains(dataPayload, "hello after keepalive") {
+		t.Fatalf("JSON-RPC wait result missing delivered message body: %s", dataPayload)
+	}
+}
+
 func TestRunDaemonStartupAndGracefulShutdown(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testAppConfig(t)

@@ -10,8 +10,10 @@ import (
 	"mime"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -31,14 +33,49 @@ type McpSessionManagerOptions struct {
 	Logger             *slog.Logger
 }
 
+// internalPostStreamTokenHeader correlates an in-flight POST /mcp request with its
+// sseKeepAliveResponseWriter when go-sdk dispatches the decoded JSON-RPC call over conn.Read.
+const internalPostStreamTokenHeader = "X-Agentelegraph-Internal-Post-Token"
+
 // notifyingTransport wraps mcp.StreamableServerTransport to retain the connected
 // mcp.Connection so custom server-to-client notifications (e.g. notifications/claude/channel)
-// can be delivered over the session's standalone GET /mcp SSE stream.
+// can be delivered over the session's standalone GET /mcp SSE stream, and to flush
+// POST /mcp SSE headers and start keep-alives as soon as go-sdk dispatches a JSON-RPC call.
 type notifyingTransport struct {
 	*mcp.StreamableServerTransport
 
 	mu   sync.RWMutex
 	conn mcp.Connection
+
+	postMu      sync.Mutex
+	nextPostID  atomic.Uint64
+	postWriters map[string]*sseKeepAliveResponseWriter
+}
+
+type postSSECommitConn struct {
+	mcp.Connection
+	transport *notifyingTransport
+}
+
+func (c *postSSECommitConn) Read(ctx context.Context) (jsonrpc.Message, error) {
+	msg, err := c.Connection.Read(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// StreamableServerTransport.servePOST sets all response headers (Content-Type,
+	// Connection, X-Accel-Buffering) and completes request/duplicate-ID validation before
+	// publishing to c.incoming, so Read observes a strict happens-before point where it
+	// is safe to commit HTTP 200 OK and start SSE keep-alives for potentially long-lived
+	// calls (such as wait or send with wait_reply_seconds). Skip initialize so any
+	// protocol-version error override from the SDK can still set its own HTTP status.
+	if jreq, ok := msg.(*jsonrpc.Request); ok && jreq.IsCall() && jreq.Method != "initialize" {
+		if extra, ok := jreq.Extra.(*mcp.RequestExtra); ok && extra != nil && extra.Header != nil {
+			if token := extra.Header.Get(internalPostStreamTokenHeader); token != "" {
+				c.transport.commitPostSSE(token)
+			}
+		}
+	}
+	return msg, nil
 }
 
 func (t *notifyingTransport) Connect(ctx context.Context) (mcp.Connection, error) {
@@ -46,10 +83,45 @@ func (t *notifyingTransport) Connect(ctx context.Context) (mcp.Connection, error
 	if err != nil {
 		return nil, err
 	}
+	wrapped := &postSSECommitConn{
+		Connection: conn,
+		transport:  t,
+	}
 	t.mu.Lock()
-	t.conn = conn
+	t.conn = wrapped
 	t.mu.Unlock()
-	return conn, nil
+	return wrapped, nil
+}
+
+func (t *notifyingTransport) servePOSTWithKeepAlive(w http.ResponseWriter, r *http.Request, interval time.Duration) {
+	kw := newSSEKeepAliveResponseWriter(w, interval)
+	defer kw.stop()
+
+	token := strconv.FormatUint(t.nextPostID.Add(1), 10)
+	t.postMu.Lock()
+	if t.postWriters == nil {
+		t.postWriters = make(map[string]*sseKeepAliveResponseWriter)
+	}
+	t.postWriters[token] = kw
+	t.postMu.Unlock()
+	defer func() {
+		t.postMu.Lock()
+		delete(t.postWriters, token)
+		t.postMu.Unlock()
+	}()
+
+	cloned := r.Clone(r.Context())
+	cloned.Header.Set(internalPostStreamTokenHeader, token)
+	t.ServeHTTP(kw, cloned)
+}
+
+func (t *notifyingTransport) commitPostSSE(token string) {
+	t.postMu.Lock()
+	kw := t.postWriters[token]
+	t.postMu.Unlock()
+	if kw != nil {
+		kw.commitSSE()
+	}
 }
 
 func (t *notifyingTransport) SendNotification(_ context.Context, notification channels.MCPNotification) error {
@@ -221,12 +293,33 @@ func (k *sseKeepAliveResponseWriter) WriteHeader(statusCode int) {
 	if k.wroteHeader {
 		return
 	}
+	k.writeHeaderLocked(statusCode)
+}
+
+func (k *sseKeepAliveResponseWriter) commitSSE() {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.stopped || k.wroteHeader {
+		return
+	}
+	if !isEventStreamContentType(k.w.Header().Get("Content-Type")) {
+		return
+	}
+	k.writeHeaderLocked(http.StatusOK)
+}
+
+func (k *sseKeepAliveResponseWriter) writeHeaderLocked(statusCode int) {
 	k.wroteHeader = true
 	k.lastWrite = time.Now()
 	k.w.WriteHeader(statusCode)
-	if k.interval > 0 && isEventStreamContentType(k.w.Header().Get("Content-Type")) && statusCode >= 200 && statusCode < 300 {
+	if isEventStreamContentType(k.w.Header().Get("Content-Type")) && statusCode >= 200 && statusCode < 300 {
 		k.isSSE = true
-		k.startKeepAliveLocked()
+		if flusher, ok := k.w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		if k.interval > 0 {
+			k.startKeepAliveLocked()
+		}
 	}
 }
 
@@ -278,12 +371,14 @@ func (k *sseKeepAliveResponseWriter) startKeepAliveLocked() {
 				}
 				if time.Since(k.lastWrite) >= k.interval {
 					_, err := k.w.Write([]byte(":\n\n"))
-					if err == nil {
-						if flusher, ok := k.w.(http.Flusher); ok {
-							flusher.Flush()
-						}
-						k.lastWrite = time.Now()
+					if err != nil {
+						k.mu.Unlock()
+						return
 					}
+					if flusher, ok := k.w.(http.Flusher); ok {
+						flusher.Flush()
+					}
+					k.lastWrite = time.Now()
 				}
 				k.mu.Unlock()
 			}
@@ -640,9 +735,7 @@ func (m *McpSessionManager) servePOST(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "session not found", http.StatusNotFound)
 			return
 		}
-		kw := newSSEKeepAliveResponseWriter(w, m.sseKeepAlive)
-		defer kw.stop()
-		managed.transport.ServeHTTP(kw, req)
+		managed.transport.servePOSTWithKeepAlive(w, req, m.sseKeepAlive)
 		return
 	}
 
@@ -665,9 +758,7 @@ func (m *McpSessionManager) servePOST(w http.ResponseWriter, r *http.Request) {
 	m.sessions[newID] = managed
 	m.mu.Unlock()
 
-	kw := newSSEKeepAliveResponseWriter(w, m.sseKeepAlive)
-	managed.transport.ServeHTTP(kw, req)
-	kw.stop()
+	managed.transport.servePOSTWithKeepAlive(w, req, m.sseKeepAlive)
 
 	if managed.session.InitializeParams() == nil {
 		m.mu.Lock()
