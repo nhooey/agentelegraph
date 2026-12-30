@@ -404,28 +404,6 @@ func validateFederationConfig(node NodeConfig, fed FederationConfig) error {
 		return invalidValue("node.id", "null", fmt.Sprintf("must be set to a valid node_id when federation.mode is %q", fed.Mode))
 	}
 
-	bounds := []struct {
-		field string
-		val   uint64
-		max   uint64
-	}{
-		{"max_concurrent_peers", uint64(fed.MaxConcurrentPeers), MaxFederationConcurrentPeers},
-		{"request_timeout_ms", fed.RequestTimeoutMs, MaxFederationRequestTimeoutMs},
-		{"initial_backoff_ms", fed.InitialBackoffMs, MaxFederationBackoffMs},
-		{"max_backoff_ms", fed.MaxBackoffMs, MaxFederationBackoffMs},
-		{"relay_pull_interval_seconds", fed.RelayPullIntervalSeconds, MaxFederationRelayPullInterval},
-	}
-	for _, b := range bounds {
-		if b.val == 0 {
-			return invalidValue("federation."+b.field, "0", "must be >= 1")
-		}
-		if b.val > b.max {
-			return invalidValue("federation."+b.field, fmt.Sprintf("%d", b.val), fmt.Sprintf("must be <= %d", b.max))
-		}
-	}
-	if fed.MaxBackoffMs < fed.InitialBackoffMs {
-		return invalidValue("federation.max_backoff_ms", fmt.Sprintf("%d", fed.MaxBackoffMs), "must be >= federation.initial_backoff_ms")
-	}
 	if err := validateFederationNATSConfig(fed.NATS); err != nil {
 		return err
 	}
@@ -704,28 +682,6 @@ func ResolvePeerLeafURL(peer FederationPeerConfig, defaultLeafPort uint16) (stri
 		return "", invalidValue("url", peer.URL, "must include a non-empty hostname")
 	}
 	return "nats://" + net.JoinHostPort(hostname, strconv.Itoa(int(defaultLeafPort))), nil
-}
-
-// OverriddenInertFederationKeys returns the sorted list of Plan 17 HTTP-outbox tuning keys
-// that were overridden from their shipped defaults (inert under embedded NATS Leaf Node federation).
-func OverriddenInertFederationKeys(fed FederationConfig) []string {
-	var overridden []string
-	if fed.MaxConcurrentPeers != 0 && fed.MaxConcurrentPeers != DefaultFederationMaxConcurrentPeers {
-		overridden = append(overridden, "federation.max_concurrent_peers")
-	}
-	if fed.RequestTimeoutMs != 0 && fed.RequestTimeoutMs != DefaultFederationRequestTimeoutMs {
-		overridden = append(overridden, "federation.request_timeout_ms")
-	}
-	if fed.InitialBackoffMs != 0 && fed.InitialBackoffMs != DefaultFederationInitialBackoffMs {
-		overridden = append(overridden, "federation.initial_backoff_ms")
-	}
-	if fed.MaxBackoffMs != 0 && fed.MaxBackoffMs != DefaultFederationMaxBackoffMs {
-		overridden = append(overridden, "federation.max_backoff_ms")
-	}
-	if fed.RelayPullIntervalSeconds != 0 && fed.RelayPullIntervalSeconds != DefaultFederationRelayPullInterval {
-		overridden = append(overridden, "federation.relay_pull_interval_seconds")
-	}
-	return overridden
 }
 
 func redactParsedURL(raw string, u *url.URL) string {

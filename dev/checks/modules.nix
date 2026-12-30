@@ -3,7 +3,6 @@
   homeManagerModule,
   darwinModule,
   nixosModule ? null,
-  goPackage ? null,
 }:
 let
   inherit (pkgs) lib;
@@ -147,11 +146,6 @@ let
     federation = {
       mode = "peer";
       defaultRelay = "relay";
-      maxConcurrentPeers = 4;
-      requestTimeoutMs = 5000;
-      initialBackoffMs = 250;
-      maxBackoffMs = 15000;
-      relayPullIntervalSeconds = 15;
       peers = {
         relay = {
           url = "https://relay.tailnet.ts.net:7337";
@@ -752,57 +746,6 @@ let
       };
     }
     {
-      name = "federation-max-concurrent-peers-over-max";
-      service = {
-        federation.maxConcurrentPeers = 257;
-      };
-    }
-    {
-      name = "federation-request-timeout-over-max";
-      service = {
-        federation.requestTimeoutMs = 300001;
-      };
-    }
-    {
-      name = "federation-initial-backoff-over-max";
-      service = {
-        federation.initialBackoffMs = 3600001;
-      };
-    }
-    {
-      name = "federation-max-backoff-over-max";
-      service = {
-        federation.maxBackoffMs = 3600001;
-      };
-    }
-    {
-      name = "federation-backoff-inverted";
-      service = {
-        federation = {
-          initialBackoffMs = 5000;
-          maxBackoffMs = 1000;
-        };
-      };
-    }
-    {
-      name = "federation-initial-backoff-exceeds-default-max";
-      service = {
-        federation.initialBackoffMs = 60000;
-      };
-    }
-    {
-      name = "federation-max-backoff-below-default-initial";
-      service = {
-        federation.maxBackoffMs = 100;
-      };
-    }
-    {
-      name = "federation-relay-pull-over-max";
-      service = {
-        federation.relayPullIntervalSeconds = 86401;
-      };
-    }
-    {
       name = "server-allowed-host-blank";
       service = {
         server.allowedHosts = [ "   " ];
@@ -1325,11 +1268,6 @@ let
       grep --quiet "default_relay: relay" ${lib.escapeShellArg systemConfigArg}
       grep --quiet "trusted_relay: true" ${lib.escapeShellArg systemConfigArg}
       grep --quiet "relay_for_nodes:" ${lib.escapeShellArg systemConfigArg}
-      grep --quiet "max_concurrent_peers: 4" ${lib.escapeShellArg systemConfigArg}
-      grep --quiet "request_timeout_ms: 5000" ${lib.escapeShellArg systemConfigArg}
-      grep --quiet "initial_backoff_ms: 250" ${lib.escapeShellArg systemConfigArg}
-      grep --quiet "max_backoff_ms: 15000" ${lib.escapeShellArg systemConfigArg}
-      grep --quiet "relay_pull_interval_seconds: 15" ${lib.escapeShellArg systemConfigArg}
       grep --quiet "secret_file: /run/agentelegraph-secrets/laptop-2.secret" ${lib.escapeShellArg systemConfigArg}
       ! grep --quiet "syncTitle" ${lib.escapeShellArg systemConfigArg}
       ! grep --quiet "timeoutMs" ${lib.escapeShellArg systemConfigArg}
@@ -1367,11 +1305,9 @@ let
       ! grep --quiet "sweepInterval" ${lib.escapeShellArg goStorageSystemConfigArg}
       ! grep --quiet "compactAfterArchive" ${lib.escapeShellArg goStorageSystemConfigArg}
       ! grep --quiet "compactMinReclaimRatio" ${lib.escapeShellArg goStorageSystemConfigArg}
-      ${lib.optionalString (goPackage != null) ''
-        HOME="$TMPDIR" XDG_CONFIG_HOME="$TMPDIR/xdg" \
-          ${lib.getExe goPackage} config check \
-          --system-config ${lib.escapeShellArg goStorageSystemConfigArg}
-      ''}
+      HOME="$TMPDIR" XDG_CONFIG_HOME="$TMPDIR/xdg" \
+        ${lib.getExe resolvedPackage} config check \
+        --system-config ${lib.escapeShellArg goStorageSystemConfigArg}
 
       HOME="$TMPDIR" XDG_CONFIG_HOME="$TMPDIR/xdg" \
         ${lib.getExe resolvedPackage} config check \
@@ -1694,11 +1630,9 @@ let
       ! grep --quiet "compactAfterArchive" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
       ! grep --quiet "compactMinReclaimRatio" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
       ! grep --quiet "/nix/store" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
-      ${lib.optionalString (goPackage != null) ''
-        HOME="$TMPDIR" XDG_CONFIG_HOME="$TMPDIR/xdg" \
-          ${lib.getExe goPackage} config check \
-          --system-config ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
-      ''}
+      HOME="$TMPDIR" XDG_CONFIG_HOME="$TMPDIR/xdg" \
+        ${lib.getExe expectedPackage} config check \
+        --system-config ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
     '';
 
   nspawnNodesEval =
@@ -1709,10 +1643,6 @@ let
       # Pure NixOS system evaluation matching `pkgs.testers.runNixOSTest`'s `containers.<name>` base modules.
       nspawnNodesForGuest = import ../../nix/nspawn/federation-nodes.nix {
         nixosModule = resolvedNixosModule;
-      };
-      nspawnNatsNodesForGuest = import ../../nix/nspawn/federation-nodes.nix {
-        nixosModule = resolvedNixosModule;
-        transport = "nats";
       };
 
       evalNspawnContainer =
@@ -1739,10 +1669,6 @@ let
       relayNixos = evalNspawnContainer "relay" nspawnNodesForGuest.relay;
       laptop1Nixos = evalNspawnContainer "laptop1" nspawnNodesForGuest.laptop1;
       laptop2Nixos = evalNspawnContainer "laptop2" nspawnNodesForGuest.laptop2;
-
-      relayNatsNixos = evalNspawnContainer "relay" nspawnNatsNodesForGuest.relay;
-      laptop1NatsNixos = evalNspawnContainer "laptop1" nspawnNatsNodesForGuest.laptop1;
-      laptop2NatsNixos = evalNspawnContainer "laptop2" nspawnNatsNodesForGuest.laptop2;
 
       assertCommonNodeInvariants =
         nodeName: evalResult: expectedMode:
@@ -1799,11 +1725,6 @@ let
         nixosModule = resolvedNixosModule;
         package = expectedPackage;
       };
-      hostNatsNodes = import ../../nix/nspawn/federation-nodes.nix {
-        nixosModule = resolvedNixosModule;
-        package = if goPackage != null then goPackage else expectedPackage;
-        transport = "nats";
-      };
       mkHostNodeSystemConfig =
         nodeModule:
         let
@@ -1827,28 +1748,19 @@ let
       relayYaml = mkHostNodeSystemConfig hostNodes.relay;
       laptop1Yaml = mkHostNodeSystemConfig hostNodes.laptop1;
       laptop2Yaml = mkHostNodeSystemConfig hostNodes.laptop2;
-
-      relayNatsYaml = mkHostNodeSystemConfig hostNatsNodes.relay;
-      laptop1NatsYaml = mkHostNodeSystemConfig hostNatsNodes.laptop1;
-      laptop2NatsYaml = mkHostNodeSystemConfig hostNatsNodes.laptop2;
     in
     assert assertCommonNodeInvariants "relay" relayNixos "relay";
     assert assertCommonNodeInvariants "laptop1" laptop1Nixos "peer";
     assert assertCommonNodeInvariants "laptop2" laptop2Nixos "peer";
-    assert assertCommonNodeInvariants "relay" relayNatsNixos "relay";
-    assert assertCommonNodeInvariants "laptop1" laptop1NatsNixos "peer";
-    assert assertCommonNodeInvariants "laptop2" laptop2NatsNixos "peer";
-    assert lib.assertMsg
-      (
-        builtins.elem 7422 relayNatsNixos.config.networking.firewall.allowedTCPPorts
-        && builtins.elem 7422 laptop1NatsNixos.config.networking.firewall.allowedTCPPorts
-        && builtins.elem 7422 laptop2NatsNixos.config.networking.firewall.allowedTCPPorts
-        && !relayNatsNixos.config.services.agentelegraph.tailscale.enabled
-        && !laptop1NatsNixos.config.services.agentelegraph.tailscale.enabled
-        && !laptop2NatsNixos.config.services.agentelegraph.tailscale.enabled
-        && !(builtins.elem "AF_NETLINK" relayNatsNixos.config.systemd.services.agentelegraph.serviceConfig.RestrictAddressFamilies)
-      )
-      "NATS-mode nspawn containers must open TCP port 7422 and keep tailscale disabled without AF_NETLINK";
+    assert lib.assertMsg (
+      builtins.elem 7422 relayNixos.config.networking.firewall.allowedTCPPorts
+      && builtins.elem 7422 laptop1Nixos.config.networking.firewall.allowedTCPPorts
+      && builtins.elem 7422 laptop2Nixos.config.networking.firewall.allowedTCPPorts
+      && !relayNixos.config.services.agentelegraph.tailscale.enabled
+      && !laptop1Nixos.config.services.agentelegraph.tailscale.enabled
+      && !laptop2Nixos.config.services.agentelegraph.tailscale.enabled
+      && !(builtins.elem "AF_NETLINK" relayNixos.config.systemd.services.agentelegraph.serviceConfig.RestrictAddressFamilies)
+    ) "nspawn containers must open TCP port 7422 and keep tailscale disabled without AF_NETLINK";
     assert lib.assertMsg (
       builtins.attrNames relayNixos.config.services.agentelegraph.federation.peers == [
         "laptop1"
@@ -1890,26 +1802,12 @@ let
       grep --quiet "enforce: true" ${lib.escapeShellArg "${laptop2Yaml}"}
       grep --quiet "wake_command:" ${lib.escapeShellArg "${laptop2Yaml}"}
       grep --quiet "/var/lib/agentelegraph/agnes-woke" ${lib.escapeShellArg "${laptop2Yaml}"}
+      grep --quiet "leaf_port: 7422" ${lib.escapeShellArg "${relayYaml}"}
+      grep --quiet "leaf_url: nats://relay:7422" ${lib.escapeShellArg "${laptop1Yaml}"}
+      grep --quiet "leaf_url: nats://relay:7422" ${lib.escapeShellArg "${laptop2Yaml}"}
       ! grep --quiet "secret_file: /nix/store" ${lib.escapeShellArg "${relayYaml}"}
       ! grep --quiet "secret_file: /nix/store" ${lib.escapeShellArg "${laptop1Yaml}"}
       ! grep --quiet "secret_file: /nix/store" ${lib.escapeShellArg "${laptop2Yaml}"}
-      ${lib.optionalString (goPackage != null) ''
-        HOME="$TMPDIR" XDG_CONFIG_HOME="$TMPDIR/xdg" \
-          ${lib.getExe goPackage} config check \
-          --system-config ${lib.escapeShellArg "${relayNatsYaml}"}
-
-        HOME="$TMPDIR" XDG_CONFIG_HOME="$TMPDIR/xdg" \
-          ${lib.getExe goPackage} config check \
-          --system-config ${lib.escapeShellArg "${laptop1NatsYaml}"}
-
-        HOME="$TMPDIR" XDG_CONFIG_HOME="$TMPDIR/xdg" \
-          ${lib.getExe goPackage} config check \
-          --system-config ${lib.escapeShellArg "${laptop2NatsYaml}"}
-
-        grep --quiet "leaf_port: 7422" ${lib.escapeShellArg "${relayNatsYaml}"}
-        grep --quiet "leaf_url: nats://relay:7422" ${lib.escapeShellArg "${laptop1NatsYaml}"}
-        grep --quiet "leaf_url: nats://relay:7422" ${lib.escapeShellArg "${laptop2NatsYaml}"}
-      ''}
 
       printf 'relay\nlaptop1\nlaptop2\n' > "$out"
     '';

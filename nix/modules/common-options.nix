@@ -35,13 +35,6 @@ let
     syncTitle = "sync_title";
   };
 
-  defaultFederationInitialBackoffMs = 500;
-  defaultFederationMaxBackoffMs = 30000;
-  maxFederationConcurrentPeers = 256;
-  maxFederationRequestTimeoutMs = 300000;
-  maxFederationBackoffMs = 3600000;
-  maxFederationRelayPullIntervalSeconds = 86400;
-
   isNonEmptyStr = value: builtins.isString value && builtins.match "[[:space:]]*" value == null;
 
   hasNoWhitespaceOrControl =
@@ -599,21 +592,6 @@ let
     // optionalAttrs (federation.defaultRelay != null) {
       default_relay = federation.defaultRelay;
     }
-    // optionalAttrs (federation.maxConcurrentPeers != null) {
-      max_concurrent_peers = federation.maxConcurrentPeers;
-    }
-    // optionalAttrs (federation.requestTimeoutMs != null) {
-      request_timeout_ms = federation.requestTimeoutMs;
-    }
-    // optionalAttrs (federation.initialBackoffMs != null) {
-      initial_backoff_ms = federation.initialBackoffMs;
-    }
-    // optionalAttrs (federation.maxBackoffMs != null) {
-      max_backoff_ms = federation.maxBackoffMs;
-    }
-    // optionalAttrs (federation.relayPullIntervalSeconds != null) {
-      relay_pull_interval_seconds = federation.relayPullIntervalSeconds;
-    }
     // optionalAttrs (renderedNats != { }) {
       nats = renderedNats;
     };
@@ -1098,12 +1076,6 @@ let
       mode = federation.mode or null;
       peers = federation.peers or { };
       federationEnabled = mode != null && mode != "disabled";
-      initialBackoffMs = federation.initialBackoffMs or null;
-      maxBackoffMs = federation.maxBackoffMs or null;
-      effectiveInitialBackoffMs =
-        if initialBackoffMs != null then initialBackoffMs else defaultFederationInitialBackoffMs;
-      effectiveMaxBackoffMs =
-        if maxBackoffMs != null then maxBackoffMs else defaultFederationMaxBackoffMs;
     in
     optional (localNodeId != null) {
       assertion = isValidNodeId localNodeId;
@@ -1112,30 +1084,6 @@ let
     ++ optional federationEnabled {
       assertion = localNodeId != null;
       message = "services.agentelegraph.node.id must be set when `services.agentelegraph.federation.mode` is \"${toString mode}\".";
-    }
-    ++ optional ((federation.maxConcurrentPeers or null) != null) {
-      assertion = federation.maxConcurrentPeers <= maxFederationConcurrentPeers;
-      message = "services.agentelegraph.federation.maxConcurrentPeers must be <= ${toString maxFederationConcurrentPeers}.";
-    }
-    ++ optional ((federation.requestTimeoutMs or null) != null) {
-      assertion = federation.requestTimeoutMs <= maxFederationRequestTimeoutMs;
-      message = "services.agentelegraph.federation.requestTimeoutMs must be <= ${toString maxFederationRequestTimeoutMs}.";
-    }
-    ++ optional (initialBackoffMs != null) {
-      assertion = initialBackoffMs <= maxFederationBackoffMs;
-      message = "services.agentelegraph.federation.initialBackoffMs must be <= ${toString maxFederationBackoffMs}.";
-    }
-    ++ optional (maxBackoffMs != null) {
-      assertion = maxBackoffMs <= maxFederationBackoffMs;
-      message = "services.agentelegraph.federation.maxBackoffMs must be <= ${toString maxFederationBackoffMs}.";
-    }
-    ++ optional (initialBackoffMs != null || maxBackoffMs != null) {
-      assertion = effectiveInitialBackoffMs <= effectiveMaxBackoffMs;
-      message = "services.agentelegraph.federation.maxBackoffMs (${toString effectiveMaxBackoffMs}) must be >= initialBackoffMs (${toString effectiveInitialBackoffMs}).";
-    }
-    ++ optional ((federation.relayPullIntervalSeconds or null) != null) {
-      assertion = federation.relayPullIntervalSeconds <= maxFederationRelayPullIntervalSeconds;
-      message = "services.agentelegraph.federation.relayPullIntervalSeconds must be <= ${toString maxFederationRelayPullIntervalSeconds}.";
     }
     ++ optional (((federation.nats or { }).storeDir or null) != null) {
       assertion = isNonEmptyStr (toString federation.nats.storeDir);
@@ -1563,36 +1511,6 @@ in
             type = types.nullOr types.str;
             default = null;
             description = "Optional default relay peer alias from federation.peers used as fallback when a peer has no explicit via.";
-          };
-
-          maxConcurrentPeers = mkOption {
-            type = types.nullOr types.ints.positive;
-            default = null;
-            description = "Maximum number of peers forwarded concurrently by the background outbox worker (1..=256).";
-          };
-
-          requestTimeoutMs = mkOption {
-            type = types.nullOr types.ints.positive;
-            default = null;
-            description = "Per-request HTTP timeout in milliseconds for outbound federation requests (1..=300000).";
-          };
-
-          initialBackoffMs = mkOption {
-            type = types.nullOr types.ints.positive;
-            default = null;
-            description = "Initial exponential backoff delay in milliseconds after a retryable peer delivery failure (1..=3600000).";
-          };
-
-          maxBackoffMs = mkOption {
-            type = types.nullOr types.ints.positive;
-            default = null;
-            description = "Maximum exponential backoff delay in milliseconds between retry attempts (1..=3600000; >= initialBackoffMs).";
-          };
-
-          relayPullIntervalSeconds = mkOption {
-            type = types.nullOr types.ints.positive;
-            default = null;
-            description = "Periodic interval in seconds between outbound relay pull sweeps against configured relays (1..=86400).";
           };
 
           nats = mkOption {

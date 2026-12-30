@@ -1,7 +1,5 @@
 {
   pkgs,
-  craneLib,
-  craneBuild,
   goBuild,
   agentelegraph,
   muxE2eApp,
@@ -12,9 +10,6 @@
   harnessPermissions,
 }:
 let
-  rustChecks = import ./rust.nix {
-    inherit pkgs craneLib craneBuild;
-  };
   goChecks = import ./go.nix {
     inherit pkgs goBuild agentelegraph;
   };
@@ -31,7 +26,6 @@ let
       homeManagerModule
       darwinModule
       ;
-    goPackage = goBuild.package;
   };
   harnessPermissionsCheck = import ./harness-permissions.nix {
     inherit pkgs harnessPermissions;
@@ -81,6 +75,7 @@ let
 in
 {
   inherit agentelegraph;
+  agentelegraph-slim = goBuild.slimPackage;
   agentelegraph-mux-e2e = muxE2eApp;
   claude-plugin = pluginPackages.plugin;
   antigravity-plugin = pluginPackages.antigravity-plugin;
@@ -89,7 +84,6 @@ in
   harness-permissions = harnessPermissionsCheck;
   plugin-proxy-wiring = pluginProxyWiringCheck;
 }
-// rustChecks
 // goChecks
 // shellChecks
 // moduleChecks

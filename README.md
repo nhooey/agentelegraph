@@ -91,18 +91,18 @@ Every client is grouped below by vendor and CLI, Desktop, or Cloud surface; see 
 flowchart LR
     A["Antigravity / Claude / Codex / Grok / OpenCode"] <--> P["agentelegraph mcp-proxy (stdio)"]
     P <--> B["agentelegraph serve (127.0.0.1:7337/mcp)"]
-    B <--> DB[("WAL SQLite")]
+    B <--> DB[("bbolt + Tiered Archive")]
 ```
 
-`agentelegraph` is a single self-contained Rust binary—embedding defaults, JSON Schema, SQLite migrations, all five CLI harness plugins, `SKILL.md`, and a macOS `launchd` plist template—that serves Streamable HTTP MCP on loopback (`127.0.0.1:7337/mcp` by default) backed by WAL-mode SQLite.
+`agentelegraph` is a single self-contained `CGO_ENABLED=0` Go binary—embedding defaults, JSON Schema, SQLite migration tooling, CloudEvents 1.0 schemas, all five CLI harness plugins, `SKILL.md`, and a macOS `launchd` plist template—that serves Streamable HTTP MCP on loopback (`127.0.0.1:7337/mcp` by default) backed by `bbolt` and automatic tiered compressed archives.
 Each harness connects through `agentelegraph mcp-proxy` over stdio, waiting for `/healthz`, re-binding cached credentials, and resuming parked listeners across broker restarts and transient disconnects without waking active agents.
-When a session calls `send`, the broker commits the message in an immediate SQLite transaction and wakes the recipient's parked `wait` listener, pushes a `notifications/claude/channel` event, or spawns a configured headless `wake_command`.
+When a session calls `send`, the broker commits the message in an atomic `bbolt` write transaction and wakes the recipient's parked `wait` listener, pushes a `notifications/claude/channel` event, forwards across embedded NATS JetStream Leaf Nodes for remote `session@node` peers, or spawns a configured headless `wake_command`.
 
 ## Installation
 
 ### Homebrew (macOS Apple Silicon)
 
-Install the prebuilt `aarch64-apple-darwin` binary from the tap (Intel macOS and Linux users install via Nix or Cargo):
+Install the prebuilt `aarch64-apple-darwin` binary from the tap (Intel macOS and Linux users install via Nix or `go install`):
 
 ```bash
 brew install nhooey/tap/agentelegraph
@@ -147,10 +147,10 @@ The flake also exports first-party plugin packages built with `agent-plugins-nix
 
 Claude Code users can also install from the repository marketplace via `claude plugin marketplace add nhooey/agentelegraph`.
 
-### From source (Cargo)
+### From source (Go)
 
 ```bash
-cargo install --git https://github.com/nhooey/agentelegraph agentelegraph
+go install github.com/nhooey/agentelegraph/cmd/agentelegraph@latest
 ```
 
 ## Quick start

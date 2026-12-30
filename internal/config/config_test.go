@@ -347,17 +347,12 @@ func TestFederationNATSConfigOverlayAndLeafURL(t *testing.T) {
 	if natsDef.LeafPort != 7422 || natsDef.MaxBytes != 268435456 || natsDef.DupWindowSeconds != 120 || natsDef.StoreDir == "" {
 		t.Fatalf("unexpected default federation.nats: %+v", natsDef)
 	}
-	if got := config.OverriddenInertFederationKeys(effDefaults.Config.Federation); len(got) != 0 {
-		t.Fatalf("expected zero overridden inert keys on defaults, got %v", got)
-	}
 
 	validYAML := `
 node:
   id: laptop-a
 federation:
   mode: peer
-  max_concurrent_peers: 16
-  relay_pull_interval_seconds: 60
   nats:
     leaf_port: 7522
     store_dir: "/tmp/agentelegraph-nats-a"
@@ -397,11 +392,6 @@ federation:
 	gotRelay, err := config.ResolvePeerLeafURL(eff.Config.Federation.Peers["relay-1"], eff.Config.Federation.NATS.LeafPort)
 	if err != nil || gotRelay != "tls://relay-1.tailnet:7422" {
 		t.Fatalf("ResolvePeerLeafURL(relay-1) = (%q, %v), want tls://relay-1.tailnet:7422", gotRelay, err)
-	}
-
-	inert := config.OverriddenInertFederationKeys(eff.Config.Federation)
-	if len(inert) != 2 || inert[0] != "federation.max_concurrent_peers" || inert[1] != "federation.relay_pull_interval_seconds" {
-		t.Fatalf("unexpected overridden inert keys: %v", inert)
 	}
 
 	invalidCases := []struct {
@@ -491,6 +481,10 @@ federation:
 		{
 			name: "zero federation.nats.dup_window_seconds",
 			yaml: "federation:\n  nats:\n    dup_window_seconds: 0\n",
+		},
+		{
+			name: "removed inert HTTP outbox key rejected",
+			yaml: "federation:\n  max_concurrent_peers: 8\n",
 		},
 	}
 	for _, tc := range invalidCases {

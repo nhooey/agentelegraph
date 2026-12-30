@@ -14,16 +14,6 @@ var DefaultsYAML []byte
 //go:embed config/schema.yaml
 var SchemaYAML []byte
 
-// GoExtensionsYAML holds Go-only coexistence configuration defaults from config/go-extensions.yaml.
-//
-//go:embed config/go-extensions.yaml
-var GoExtensionsYAML []byte
-
-// GoExtensionsSchemaYAML holds Go-only coexistence Draft 2020-12 schema extensions from config/go-extensions.schema.yaml.
-//
-//go:embed config/go-extensions.schema.yaml
-var GoExtensionsSchemaYAML []byte
-
 // MigrationsFS embeds the SQLite schema migrations under migrations/*.sql verbatim.
 //
 //go:embed migrations/*.sql

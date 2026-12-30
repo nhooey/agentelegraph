@@ -14,11 +14,9 @@ import json
 import secrets
 import shlex
 import socket
-import sqlite3
 import subprocess
 import time
-import uuid
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -30,16 +28,14 @@ from typing import Any
 
 FEDERATION_PORT = 7337
 NATS_LEAF_PORT = 7422
-TRANSPORT = str(globals().get("FEDERATION_TRANSPORT", "http"))
-CHAOS_DROP_PORT = NATS_LEAF_PORT if TRANSPORT == "nats" else FEDERATION_PORT
+CHAOS_DROP_PORT = NATS_LEAF_PORT
 LOCAL_BASE_URL = f"http://127.0.0.1:{FEDERATION_PORT}"
 SECRETS_DIR = "/run/agentelegraph-secrets"
 AGNES_WAKE_MARKER = "/var/lib/agentelegraph/agnes-woke"
-BROKER_DB_RELPATH = Path("var/lib/agentelegraph/broker.sqlite3")
 BROKER_BBOLT_RELPATHS = (
     Path("var/lib/agentelegraph/broker.bbolt"),
     Path("var/lib/agentelegraph/.local/share/agentelegraph/broker.bbolt"),
-    BROKER_DB_RELPATH,
+    Path("var/lib/agentelegraph/broker.sqlite3"),
 )
 NATS_STORE_RELPATH = Path("var/lib/agentelegraph/nats")
 BBOLT_META_MAGIC = 0xED0CDAED
@@ -70,72 +66,10 @@ class HttpResult:
 
 
 @dataclass(frozen=True, slots=True)
-class OutboxRow:
-    outbox_id: int
-    envelope_kind: str
-    target_node: str
-    next_hop_node: str
-    origin_node: str
-    origin_message_id: int | None
-    local_message_id: int | None
-    envelope_id: str
-    payload_json: str
-    state: str
-    attempts: int
-
-
-@dataclass(frozen=True, slots=True)
-class FederationMessagePayload:
-    from_session: str
-    to_session: str
-    thread_id: str
-    body: str
-    metadata: Mapping[str, str] = MappingProxyType({})
-    require_ack: bool = False
-    ack_timeout_seconds: int | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class FederationEnvelope:
-    envelope_id: str
-    origin_node: str
-    target_node: str
-    origin_message_id: int
-    kind: str
-    payload: FederationMessagePayload
-
-
-@dataclass(frozen=True, slots=True)
-class SpoofCaseSpec:
-    label: str
-    peer_node: str
-    bearer_secret: str
-    origin_node: str
-    target_node: str
-    from_session: str
-    to_session: str
-    body: str
-    expected_statuses: frozenset[int]
-    metadata: Mapping[str, str] = MappingProxyType({})
-
-
-@dataclass(frozen=True, slots=True)
-class SpoofCase:
-    label: str
-    peer_node: str
-    bearer_secret: str
-    envelope: FederationEnvelope
-    expected_statuses: frozenset[int]
-
-
-@dataclass(frozen=True, slots=True)
 class PollAttempt:
     succeeded: bool
     value: Any = None
     error: Exception | None = None
-
-
-SPOOF_CASE_COUNT = 7
 
 
 def to_json_value(value: Any) -> Any:
@@ -311,149 +245,6 @@ def parse_container_ipv4(ip_addr_output: str) -> str:
             f"no global IPv4 address found in `ip addr` output:\n{ip_addr_output}"
         )
     return addr
-
-
-def build_federation_message_envelope(
-    envelope_id: str,
-    origin_node: str,
-    target_node: str,
-    from_session: str,
-    to_session: str,
-    body: str,
-    thread_id: str,
-    metadata: Mapping[str, str] = MappingProxyType({}),
-    origin_message_id: int = 9001,
-) -> FederationEnvelope:
-    """Build an immutable `FederationEnvelope` for `/federation/ingest`."""
-    return FederationEnvelope(
-        envelope_id=envelope_id,
-        origin_node=origin_node,
-        target_node=target_node,
-        origin_message_id=origin_message_id,
-        kind="message",
-        payload=FederationMessagePayload(
-            from_session=from_session,
-            to_session=to_session,
-            thread_id=thread_id,
-            body=body,
-            metadata=MappingProxyType(dict(metadata)),
-            require_ack=False,
-            ack_timeout_seconds=None,
-        ),
-    )
-
-
-def build_spoof_case_specs(
-    runtime_secrets: RuntimeSecrets,
-) -> tuple[SpoofCaseSpec, ...]:
-    """Return the declarative specification table of adversarial `/federation/ingest` cases."""
-    return (
-        SpoofCaseSpec(
-            label="forged-origin-rogue",
-            peer_node="laptop1",
-            bearer_secret=runtime_secrets.l1_l2,
-            origin_node="rogue",
-            target_node="laptop2",
-            from_session="hank",
-            to_session="agnes",
-            body="spoofed-origin-rogue",
-            expected_statuses=frozenset({403}),
-        ),
-        SpoofCaseSpec(
-            label="forged-origin-impersonate-self",
-            peer_node="laptop1",
-            bearer_secret=runtime_secrets.l1_l2,
-            origin_node="laptop2",
-            target_node="laptop2",
-            from_session="hank",
-            to_session="agnes",
-            body="spoofed-origin-self",
-            expected_statuses=frozenset({403}),
-        ),
-        SpoofCaseSpec(
-            label="forged-broker-sender",
-            peer_node="laptop1",
-            bearer_secret=runtime_secrets.l1_l2,
-            origin_node="laptop1",
-            target_node="laptop2",
-            from_session="_broker",
-            to_session="agnes",
-            body="spoofed-broker-alert",
-            expected_statuses=frozenset({403}),
-        ),
-        SpoofCaseSpec(
-            label="forged-reserved-metadata",
-            peer_node="laptop1",
-            bearer_secret=runtime_secrets.l1_l2,
-            origin_node="laptop1",
-            target_node="laptop2",
-            from_session="hank",
-            to_session="agnes",
-            body="spoofed-metadata",
-            expected_statuses=frozenset({403}),
-            metadata=MappingProxyType({"agentelegraph.kind": "unread_timeout"}),
-        ),
-        SpoofCaseSpec(
-            label="invalid-bearer-token",
-            peer_node="laptop1",
-            bearer_secret="definitely-invalid-peer-secret",
-            origin_node="laptop1",
-            target_node="laptop2",
-            from_session="hank",
-            to_session="agnes",
-            body="wrong-token",
-            expected_statuses=frozenset({401}),
-        ),
-        SpoofCaseSpec(
-            label="unknown-peer-node",
-            peer_node="rogue-peer",
-            bearer_secret=runtime_secrets.l1_l2,
-            origin_node="rogue-peer",
-            target_node="laptop2",
-            from_session="hank",
-            to_session="agnes",
-            body="unknown-peer",
-            expected_statuses=frozenset({401}),
-        ),
-        SpoofCaseSpec(
-            label="policy-denied-sender",
-            peer_node="laptop1",
-            bearer_secret=runtime_secrets.l1_l2,
-            origin_node="laptop1",
-            target_node="laptop2",
-            from_session="mallory",
-            to_session="agnes",
-            body="unauthorized-sender",
-            expected_statuses=frozenset({403}),
-        ),
-    )
-
-
-def build_spoof_cases(
-    runtime_secrets: RuntimeSecrets,
-    envelope_ids: Sequence[str],
-) -> tuple[SpoofCase, ...]:
-    """Build immutable adversarial `/federation/ingest` cases paired with caller-provided envelope IDs."""
-    specs = build_spoof_case_specs(runtime_secrets)
-    return tuple(
-        SpoofCase(
-            label=spec.label,
-            peer_node=spec.peer_node,
-            bearer_secret=spec.bearer_secret,
-            envelope=build_federation_message_envelope(
-                envelope_id=envelope_id,
-                origin_node=spec.origin_node,
-                target_node=spec.target_node,
-                from_session=spec.from_session,
-                to_session=spec.to_session,
-                body=spec.body,
-                thread_id="s6-spoof",
-                metadata=spec.metadata,
-            ),
-            expected_statuses=spec.expected_statuses,
-        )
-        for spec, envelope_id in zip(specs, envelope_ids, strict=True)
-    )
 
 
 def find_pending_outbound_entry(
@@ -663,45 +454,6 @@ def wait_for_healthz(machine: NspawnMachine, timeout_seconds: float = 30.0) -> N
     wait_for(
         f"{machine.name} /healthz ok", check_health, timeout_seconds=timeout_seconds
     )
-
-
-def read_outbox_rows(machine: NspawnMachine) -> tuple[OutboxRow, ...]:
-    """Read `federation_outbox` rows from `machine`'s WAL SQLite database in read-only mode."""
-    db_path = machine.state_dir / BROKER_DB_RELPATH
-    conn = sqlite3.connect(str(db_path), timeout=5.0)
-    try:
-        conn.execute("PRAGMA query_only = ON")
-        cursor = conn.execute(
-            "SELECT id, envelope_kind, target_node, next_hop_node, origin_node, "
-            "origin_message_id, local_message_id, envelope_id, payload_json, state, attempts "
-            "FROM federation_outbox ORDER BY id ASC"
-        )
-        return tuple(OutboxRow(*row) for row in cursor.fetchall())
-    finally:
-        conn.close()
-
-
-def read_message_rows(
-    machine: NspawnMachine, thread_id: str | None = None
-) -> tuple[tuple[int, str, str, str | None, str, str, str], ...]:
-    """Read `(id, from_session, to_session, thread_id, body, delivery_state, ack_state)` rows."""
-    db_path = machine.state_dir / BROKER_DB_RELPATH
-    base_sql = (
-        "SELECT id, from_session, to_session, thread_id, body, delivery_state, ack_state "
-        "FROM messages"
-    )
-    query_sql, params = (
-        (f"{base_sql} ORDER BY id ASC", ())
-        if thread_id is None
-        else (f"{base_sql} WHERE thread_id = ? ORDER BY id ASC", (thread_id,))
-    )
-    conn = sqlite3.connect(str(db_path), timeout=5.0)
-    try:
-        conn.execute("PRAGMA query_only = ON")
-        cursor = conn.execute(query_sql, params)
-        return tuple(cursor.fetchall())
-    finally:
-        conn.close()
 
 
 def register_session(
@@ -973,15 +725,14 @@ def provision_and_start_cluster(
         machine.wait_for_unit("agentelegraph.service", timeout=dt.timedelta(seconds=30))
         wait_for_healthz(machine)
 
-    if TRANSPORT == "nats":
-        for peer_machine in (laptop1, laptop2):
-            wait_for(
-                f"{peer_machine.name} NATS LeafNode connected to relay",
-                lambda m=peer_machine: (
-                    (st := federation_status(m))["nats"]["running"] is True
-                    and find_peer_status(st, "relay")["connected"] is True
-                ),
-            )
+    for peer_machine in (laptop1, laptop2):
+        wait_for(
+            f"{peer_machine.name} NATS LeafNode connected to relay",
+            lambda m=peer_machine: (
+                (st := federation_status(m))["nats"]["running"] is True
+                and find_peer_status(st, "relay")["connected"] is True
+            ),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1147,10 +898,9 @@ def scenario_2_hard_partition_and_guaranteed_local_revoke(
     # Drop `laptop2-eth1` and `relay-eth1` so `laptop1` cannot reach either direct peer or relay,
     # keeping outbound messages strictly local in `queued_for_peer` for guaranteed pre-handoff revoke.
     with link_down("laptop2-eth1"), link_down("relay-eth1"):
-        if TRANSPORT == "nats":
-            # Allow any pre-partition 500ms JetStream pull request from `relay` to expire
-            # before sending local-only messages so pre-handoff revoke stays strictly local.
-            time.sleep(0.7)
+        # Allow any pre-partition 500ms JetStream pull request from `relay` to expire
+        # before sending local-only messages so pre-handoff revoke stays strictly local.
+        time.sleep(0.7)
         keep_resp = send_message(
             laptop1,
             "hank",
@@ -1201,28 +951,15 @@ def scenario_2_hard_partition_and_guaranteed_local_revoke(
         )
         assert keep_awareness.get("recipient_status") is None
 
-        # `keep_id` has the lower outbox ID and occupies `laptop1`'s single per-hop worker during
-        # its initial direct+relay timeout window (`6s`, i.e. 2 x `requestTimeoutMs = 3000`), so
-        # `revoke_message` executes immediately while `revoked_id` stays strictly pre-handoff.
         revoked = revoke_message(laptop1, "hank", hank_secret, revoked_id)
         assert revoked.get("remote_revoke_queued", False) is False, (
             f"expected guaranteed local revoke (remote_revoke_queued=false): {revoked}"
         )
         assert revoked["message"]["state"] == "revoked"
-        if TRANSPORT == "nats":
-            fed_st = federation_status(laptop1)
-            assert fed_st["nats"]["fed_out_messages"] == 1, (
-                f"expected 1 remaining message in laptop1 FED_OUT after local revoke: {fed_st}"
-            )
-        else:
-            cancelled_rows = tuple(
-                row
-                for row in read_outbox_rows(laptop1)
-                if row.local_message_id == revoked_id and row.state == "cancelled"
-            )
-            assert len(cancelled_rows) == 1, (
-                f"expected cancelled outbox row for {revoked_id}"
-            )
+        fed_st = federation_status(laptop1)
+        assert fed_st["nats"]["fed_out_messages"] == 1, (
+            f"expected 1 remaining message in laptop1 FED_OUT after local revoke: {fed_st}"
+        )
 
     # Links restored: `keep_id` delivers once, while `revoked_id` never reaches `laptop2`.
     drained = wait_messages(laptop2, "agnes", agnes_secret, timeout_seconds=20)
@@ -1239,22 +976,16 @@ def scenario_2_hard_partition_and_guaranteed_local_revoke(
     )
     extra_drain = wait_messages(laptop2, "agnes", agnes_secret, timeout_seconds=1)
     assert not extra_drain["messages"], f"s2 unexpected extra_drain: {extra_drain}"
-    if TRANSPORT == "nats":
-        s2_items = query_message_items(
-            laptop2,
-            thread_id="s2-partition",
-            session_id="agnes",
-            session_secret=agnes_secret,
-            include_body=True,
-        )
-        assert len(s2_items) == 1 and s2_items[0]["body"] == "s2-keep-after-partition", (
-            f"revoked message leaked or duplicated on laptop2: {s2_items}"
-        )
-    else:
-        s2_dest_rows = read_message_rows(laptop2, thread_id="s2-partition")
-        assert len(s2_dest_rows) == 1 and s2_dest_rows[0][4] == "s2-keep-after-partition", (
-            f"revoked message leaked or duplicated on laptop2: {s2_dest_rows}"
-        )
+    s2_items = query_message_items(
+        laptop2,
+        thread_id="s2-partition",
+        session_id="agnes",
+        session_secret=agnes_secret,
+        include_body=True,
+    )
+    assert len(s2_items) == 1 and s2_items[0]["body"] == "s2-keep-after-partition", (
+        f"revoked message leaked or duplicated on laptop2: {s2_items}"
+    )
 
 
 def scenario_3_disjoint_sleep_windows_via_relay(
@@ -1267,11 +998,7 @@ def scenario_3_disjoint_sleep_windows_via_relay(
     """Scenario 3: strictly zero simultaneous laptop uptime across `laptop1 -> relay -> laptop2`."""
     try:
         # Window 1: `laptop2` asleep (`laptop2-eth1` DOWN), `laptop1` + `relay` awake.
-        relay_baseline_w1 = (
-            int(federation_status(relay)["nats"]["fed_relay_messages"])
-            if TRANSPORT == "nats"
-            else 0
-        )
+        relay_baseline_w1 = int(federation_status(relay)["nats"]["fed_relay_messages"])
         run_host_command(("ip", "link", "set", "laptop2-eth1", "down"))
         sent = send_message(
             laptop1,
@@ -1285,44 +1012,20 @@ def scenario_3_disjoint_sleep_windows_via_relay(
         )
         origin_msg_id = int(sent["message"]["id"])
 
-        if TRANSPORT == "nats":
-            wait_for(
-                "laptop1 drains FED_OUT to relay and relay holds FED_RELAY custody",
-                lambda: (
-                    federation_status(laptop1)["nats"]["fed_out_messages"] == 0
-                    and int(federation_status(relay)["nats"]["fed_relay_messages"])
-                    >= relay_baseline_w1 + 1
-                ),
-            )
-            assert get_message(laptop1, "hank", hank_secret, origin_msg_id)[
-                "state"
-            ] in ("queued_for_peer", "pending")
-            relay_baseline_w2 = int(
-                federation_status(relay)["nats"]["fed_relay_messages"]
-            )
-        else:
-            wait_for(
-                "laptop1 hands off to relay and relay holds pending custody for laptop2",
-                lambda: (
-                    any(
-                        row.local_message_id == origin_msg_id and row.state == "relayed"
-                        for row in read_outbox_rows(laptop1)
-                    )
-                    and any(
-                        row.envelope_kind == "message"
-                        and row.origin_node == "laptop1"
-                        and row.target_node == "laptop2"
-                        and row.state == "pending"
-                        and "across-disjoint-sleep-window" in row.payload_json
-                        for row in read_outbox_rows(relay)
-                    )
-                ),
-            )
-            assert (
-                get_message(laptop1, "hank", hank_secret, origin_msg_id)["state"]
-                == "queued_for_peer"
-            )
-            relay_baseline_w2 = 0
+        wait_for(
+            "laptop1 drains FED_OUT to relay and relay holds FED_RELAY custody",
+            lambda: (
+                federation_status(laptop1)["nats"]["fed_out_messages"] == 0
+                and int(federation_status(relay)["nats"]["fed_relay_messages"])
+                >= relay_baseline_w1 + 1
+            ),
+        )
+        assert get_message(laptop1, "hank", hank_secret, origin_msg_id)[
+            "state"
+        ] in ("queued_for_peer", "pending")
+        relay_baseline_w2 = int(
+            federation_status(relay)["nats"]["fed_relay_messages"]
+        )
 
         # Transition: put `laptop1` to sleep BEFORE waking `laptop2` (zero overlap!).
         run_host_command(("ip", "link", "set", "laptop1-eth1", "down"))
@@ -1348,40 +1051,15 @@ def scenario_3_disjoint_sleep_windows_via_relay(
             "done while laptop1 slept",
         )
 
-        if TRANSPORT == "nats":
-            wait_for(
-                "laptop2 drains reverse receipt and acks into relay FED_RELAY",
-                lambda: (
-                    federation_status(laptop2)["nats"]["fed_out_messages"] == 0
-                    and int(federation_status(relay)["nats"]["fed_relay_messages"])
-                    >= relay_baseline_w2 + 3
-                ),
-                timeout_seconds=35.0,
-            )
-        else:
-            wait_for(
-                "relay holds buffered reverse delivery_receipt and finished ack for laptop1",
-                lambda: (
-                    (rows := read_outbox_rows(relay))
-                    and any(
-                        row.envelope_kind == "delivery_receipt"
-                        and row.target_node == "laptop1"
-                        and row.origin_message_id == origin_msg_id
-                        and row.state == "pending"
-                        for row in rows
-                    )
-                    and any(
-                        row.envelope_kind == "ack"
-                        and row.target_node == "laptop1"
-                        and row.origin_message_id == origin_msg_id
-                        and row.state == "pending"
-                        and '"finished"' in row.payload_json
-                        and "done while laptop1 slept" in row.payload_json
-                        for row in rows
-                    )
-                ),
-                timeout_seconds=35.0,
-            )
+        wait_for(
+            "laptop2 drains reverse receipt and acks into relay FED_RELAY",
+            lambda: (
+                federation_status(laptop2)["nats"]["fed_out_messages"] == 0
+                and int(federation_status(relay)["nats"]["fed_relay_messages"])
+                >= relay_baseline_w2 + 3
+            ),
+            timeout_seconds=35.0,
+        )
 
         # Transition: put `laptop2` back to sleep BEFORE waking `laptop1` (zero overlap!).
         run_host_command(("ip", "link", "set", "laptop2-eth1", "down"))
@@ -1425,48 +1103,23 @@ def scenario_4_asymmetric_nft_drop_and_netem_dedup(
         )
         origin_msg_id = int(sent["message"]["id"])
 
-        if TRANSPORT == "nats":
-            # Wait until `nft bridge` drops port-7422 return packets to `laptop1-eth1`
-            # while the outbound message remains unacked in `laptop1` FED_OUT.
-            wait_for(
-                "nft drops NATS port-7422 return packets while laptop1 awaits ack",
-                lambda: (
-                    parse_nft_drop_packets(
-                        run_host_command(
-                            ("nft", "list", "table", "bridge", NFT_ASYM_TABLE)
-                        ).stdout
-                    )
-                    > 0
-                    and federation_status(laptop1)["nats"]["fed_out_messages"] >= 1
-                ),
-                timeout_seconds=35.0,
-            )
-            # Hold the asymmetric drop briefly so NATS retries/redelivers under impairment.
-            time.sleep(1.0)
-        else:
-            # Wait until:
-            # 1) `laptop2` already committed the inbound message,
-            # 2) `nft bridge` dropped response packets back to `laptop1-eth1`, AND
-            # 3) `laptop1` timed out and scheduled a retry (`attempts >= 1`, still `pending`).
-            wait_for(
-                "laptop2 commits while nft drops responses and laptop1 retries",
-                lambda: (
-                    len(read_message_rows(laptop2, thread_id="s4-asym-dedup")) == 1
-                    and parse_nft_drop_packets(
-                        run_host_command(
-                            ("nft", "list", "table", "bridge", NFT_ASYM_TABLE)
-                        ).stdout
-                    )
-                    > 0
-                    and any(
-                        row.local_message_id == origin_msg_id
-                        and row.state == "pending"
-                        and row.attempts >= 1
-                        for row in read_outbox_rows(laptop1)
-                    )
-                ),
-                timeout_seconds=35.0,
-            )
+        # Wait until `nft bridge` drops port-7422 return packets to `laptop1-eth1`
+        # while the outbound message remains unacked in `laptop1` FED_OUT.
+        wait_for(
+            "nft drops NATS port-7422 return packets while laptop1 awaits ack",
+            lambda: (
+                parse_nft_drop_packets(
+                    run_host_command(
+                        ("nft", "list", "table", "bridge", NFT_ASYM_TABLE)
+                    ).stdout
+                )
+                > 0
+                and federation_status(laptop1)["nats"]["fed_out_messages"] >= 1
+            ),
+            timeout_seconds=35.0,
+        )
+        # Hold the asymmetric drop briefly so NATS retries/redelivers under impairment.
+        time.sleep(1.0)
 
     # Faults cleared: `laptop1` retries, deduplicates, and converges.
     wait_for(
@@ -1491,21 +1144,15 @@ def scenario_4_asymmetric_nft_drop_and_netem_dedup(
     )
     extra = wait_messages(laptop2, "agnes", agnes_secret, timeout_seconds=1)
     assert not extra["messages"]
-    if TRANSPORT == "nats":
-        s4_items = query_message_items(
-            laptop2,
-            thread_id="s4-asym-dedup",
-            session_id="agnes",
-            session_secret=agnes_secret,
-        )
-        assert len(s4_items) == 1, (
-            f"expected exactly 1 row on laptop2, found duplicates: {s4_items}"
-        )
-    else:
-        s4_rows = read_message_rows(laptop2, thread_id="s4-asym-dedup")
-        assert len(s4_rows) == 1, (
-            f"expected exactly 1 row on laptop2, found duplicates: {s4_rows}"
-        )
+    s4_items = query_message_items(
+        laptop2,
+        thread_id="s4-asym-dedup",
+        session_id="agnes",
+        session_secret=agnes_secret,
+    )
+    assert len(s4_items) == 1, (
+        f"expected exactly 1 row on laptop2, found duplicates: {s4_items}"
+    )
 
 
 def is_bbolt_header(header_bytes: bytes) -> bool:
@@ -1557,8 +1204,7 @@ def scenario_5_sigkill_crash_idempotency(
 ) -> None:
     """Scenario 5: `SIGKILL` all three brokers mid-transfer and verify durable storage recovery.
 
-    Verifies WAL SQLite recovery under `transport == "http"` and `bbolt` + embedded NATS
-    JetStream FileStorage recovery under `transport == "nats"`.
+    Verifies `bbolt` and embedded NATS JetStream FileStorage recovery across all three nodes.
     """
     expected_bodies = (
         "s5-msg-0-ingested",
@@ -1591,16 +1237,10 @@ def scenario_5_sigkill_crash_idempotency(
                 )
             )
             == 1
-            if TRANSPORT == "nats"
-            else len(read_message_rows(laptop2, thread_id="s5-sigkill")) == 1
         ),
     )
 
-    relay_baseline_s5 = (
-        int(federation_status(relay)["nats"]["fed_relay_messages"])
-        if TRANSPORT == "nats"
-        else 0
-    )
+    relay_baseline_s5 = int(federation_status(relay)["nats"]["fed_relay_messages"])
 
     with link_down("laptop2-eth1"):
         # Messages 1 & 2: handed off into `relay` while `laptop2` is down.
@@ -1612,30 +1252,14 @@ def scenario_5_sigkill_crash_idempotency(
             )
             for body in expected_bodies[1:3]
         )
-        if TRANSPORT == "nats":
-            wait_for(
-                "relay buffers s5-msg-1 and s5-msg-2 in FED_RELAY before SIGKILL",
-                lambda: (
-                    federation_status(laptop1)["nats"]["fed_out_messages"] == 0
-                    and int(federation_status(relay)["nats"]["fed_relay_messages"])
-                    >= relay_baseline_s5 + 2
-                ),
-            )
-        else:
-            wait_for(
-                "relay buffers s5-msg-1 and s5-msg-2 before SIGKILL",
-                lambda: (
-                    sum(
-                        1
-                        for row in read_outbox_rows(relay)
-                        if row.envelope_kind == "message"
-                        and row.target_node == "laptop2"
-                        and row.state == "pending"
-                        and "s5-msg-" in row.payload_json
-                    )
-                    >= 2
-                ),
-            )
+        wait_for(
+            "relay buffers s5-msg-1 and s5-msg-2 in FED_RELAY before SIGKILL",
+            lambda: (
+                federation_status(laptop1)["nats"]["fed_out_messages"] == 0
+                and int(federation_status(relay)["nats"]["fed_relay_messages"])
+                >= relay_baseline_s5 + 2
+            ),
+        )
 
         # Messages 3 & 4: queued locally on `laptop1` while both peers are down.
         with link_down("relay-eth1"):
@@ -1656,9 +1280,8 @@ def scenario_5_sigkill_crash_idempotency(
 
             # Crash all three brokers abruptly with `SIGKILL` while state spans all three stores.
             all_nodes = (laptop1, relay, laptop2)
-            if TRANSPORT == "nats":
-                for node in all_nodes:
-                    assert_bbolt_and_nats_storage(node)
+            for node in all_nodes:
+                assert_bbolt_and_nats_storage(node)
             old_pids = MappingProxyType(
                 {
                     node.name: node.get_unit_property(
@@ -1686,8 +1309,7 @@ def scenario_5_sigkill_crash_idempotency(
                     functools.partial(has_fresh_pid, node, old_pids[node.name]),
                 )
                 wait_for_healthz(node)
-                if TRANSPORT == "nats":
-                    assert_bbolt_and_nats_storage(node)
+                assert_bbolt_and_nats_storage(node)
 
     # Connectivity restored: wait for all 5 messages to reach `laptop2` with zero loss or dupes.
     wait_for(
@@ -1701,9 +1323,6 @@ def scenario_5_sigkill_crash_idempotency(
                     session_secret=agnes_secret,
                 )
             )
-            == len(expected_bodies)
-            if TRANSPORT == "nats"
-            else len(read_message_rows(laptop2, thread_id="s5-sigkill"))
             == len(expected_bodies)
         ),
         timeout_seconds=35.0,
@@ -1726,21 +1345,15 @@ def scenario_5_sigkill_crash_idempotency(
     assert not wait_messages(laptop2, "agnes", agnes_secret, timeout_seconds=1)[
         "messages"
     ]
-    if TRANSPORT == "nats":
-        final_items = query_message_items(
-            laptop2,
-            thread_id="s5-sigkill",
-            session_id="agnes",
-            session_secret=agnes_secret,
-        )
-        assert len(final_items) == len(expected_bodies), (
-            f"duplicate rows after SIGKILL: {final_items}"
-        )
-    else:
-        final_rows = read_message_rows(laptop2, thread_id="s5-sigkill")
-        assert len(final_rows) == len(expected_bodies), (
-            f"duplicate rows after SIGKILL: {final_rows}"
-        )
+    final_items = query_message_items(
+        laptop2,
+        thread_id="s5-sigkill",
+        session_id="agnes",
+        session_secret=agnes_secret,
+    )
+    assert len(final_items) == len(expected_bodies), (
+        f"duplicate rows after SIGKILL: {final_items}"
+    )
 
 
 def scenario_6_rogue_spoofing_and_policy_denial(
@@ -1750,150 +1363,79 @@ def scenario_6_rogue_spoofing_and_policy_denial(
     agnes_secret: str,
 ) -> None:
     """Scenario 6: reject forged `origin_node`, `_broker`, reserved metadata, bad auth, and policy denials."""
-    if TRANSPORT == "nats":
-        baseline_count = len(
-            query_message_items(
-                laptop2, session_id="agnes", session_secret=agnes_secret
-            )
+    baseline_count = len(
+        query_message_items(
+            laptop2, session_id="agnes", session_secret=agnes_secret
         )
+    )
 
-        # 6a. Direct adversarial NATS LeafNode probes against `laptop2:7422` and verify
-        #     legacy HTTP `/federation/ingest` is absent (404).
-        laptop2_ip = resolve_container_ipv4(laptop2)
+    # 6a. Direct adversarial NATS LeafNode probes against `laptop2:7422` and verify
+    #     legacy HTTP `/federation/ingest` is absent (404).
+    laptop2_ip = resolve_container_ipv4(laptop2)
 
-        bad_auth_resp = run_nats_leaf_probe(
-            laptop2_ip,
-            NATS_LEAF_PORT,
-            "laptop1",
-            "definitely-invalid-peer-secret",
-        )
-        assert "-ERR" in bad_auth_resp and "Authorization" in bad_auth_resp, (
-            f"expected NATS Authorization Violation for invalid secret, got: {bad_auth_resp!r}"
-        )
+    bad_auth_resp = run_nats_leaf_probe(
+        laptop2_ip,
+        NATS_LEAF_PORT,
+        "laptop1",
+        "definitely-invalid-peer-secret",
+    )
+    assert "-ERR" in bad_auth_resp and "Authorization" in bad_auth_resp, (
+        f"expected NATS Authorization Violation for invalid secret, got: {bad_auth_resp!r}"
+    )
 
-        unknown_peer_resp = run_nats_leaf_probe(
-            laptop2_ip,
-            NATS_LEAF_PORT,
-            "rogue-peer",
-            runtime_secrets.l1_l2,
-        )
-        assert "-ERR" in unknown_peer_resp and "Authorization" in unknown_peer_resp, (
-            f"expected NATS Authorization Violation for unknown peer, got: {unknown_peer_resp!r}"
-        )
+    unknown_peer_resp = run_nats_leaf_probe(
+        laptop2_ip,
+        NATS_LEAF_PORT,
+        "rogue-peer",
+        runtime_secrets.l1_l2,
+    )
+    assert "-ERR" in unknown_peer_resp and "Authorization" in unknown_peer_resp, (
+        f"expected NATS Authorization Violation for unknown peer, got: {unknown_peer_resp!r}"
+    )
 
-        forged_origin_resp = run_nats_leaf_probe(
-            laptop2_ip,
-            NATS_LEAF_PORT,
-            "laptop1",
-            runtime_secrets.l1_l2,
-            publish_subject="ag.fed.rogue.laptop2.message",
-        )
-        assert '"auth_required":true' in forged_origin_resp, (
-            f"expected auth_required=true on laptop2 LeafNode INFO: {forged_origin_resp!r}"
-        )
-        assert "LS+ ag.events." not in forged_origin_resp, (
-            f"ag.events.> must stay strictly local and never export over LeafNode: {forged_origin_resp!r}"
-        )
-        assert "LS+ ag.fed.rogue." not in forged_origin_resp, (
-            f"rogue origin subject must not be exported over LeafNode: {forged_origin_resp!r}"
-        )
+    forged_origin_resp = run_nats_leaf_probe(
+        laptop2_ip,
+        NATS_LEAF_PORT,
+        "laptop1",
+        runtime_secrets.l1_l2,
+        publish_subject="ag.fed.rogue.laptop2.message",
+    )
+    assert '"auth_required":true' in forged_origin_resp, (
+        f"expected auth_required=true on laptop2 LeafNode INFO: {forged_origin_resp!r}"
+    )
+    assert "LS+ ag.events." not in forged_origin_resp, (
+        f"ag.events.> must stay strictly local and never export over LeafNode: {forged_origin_resp!r}"
+    )
+    assert "LS+ ag.fed.rogue." not in forged_origin_resp, (
+        f"rogue origin subject must not be exported over LeafNode: {forged_origin_resp!r}"
+    )
 
-        # Also attempt forged LMSG to ag.events.>; LeafNode ACLs drop it silently with zero side effects.
-        run_nats_leaf_probe(
-            laptop2_ip,
-            NATS_LEAF_PORT,
-            "laptop1",
-            runtime_secrets.l1_l2,
-            publish_subject="ag.events.message.sent.v1",
-        )
+    # Also attempt forged LMSG to ag.events.>; LeafNode ACLs drop it silently with zero side effects.
+    run_nats_leaf_probe(
+        laptop2_ip,
+        NATS_LEAF_PORT,
+        "laptop1",
+        runtime_secrets.l1_l2,
+        publish_subject="ag.events.message.sent.v1",
+    )
 
-        legacy_ingest = container_http(
-            machine=laptop1,
-            method="POST",
-            url=f"http://laptop2:{FEDERATION_PORT}/federation/ingest",
-            payload=MappingProxyType({}),
-        )
-        assert legacy_ingest.status == 404, (
-            f"expected HTTP 404 for removed /federation/ingest on Go, got {legacy_ingest.status}"
-        )
-
-        # 6b. Real outbound send from unauthorized `mallory@laptop1` -> `agnes@laptop2`:
-        #     destination `policy.grants` rejects and terminates immediately with zero retry loops.
-        dead_letter_before = int(
-            find_peer_status(federation_status(laptop2), "relay")["dead_lettered"]
-        )
-        mallory_secret = register_session(laptop1, "mallory")
-        send_message(
-            laptop1,
-            "mallory",
-            mallory_secret,
-            "agnes@laptop2",
-            "policy-denied-end-to-end",
-            "s6-policy-denied",
-        )
-
-        wait_for(
-            "laptop2 dead-letters permanent policy denial from mallory@laptop1",
-            lambda: (
-                int(
-                    find_peer_status(federation_status(laptop2), "relay")[
-                        "dead_lettered"
-                    ]
-                )
-                >= dead_letter_before + 1
-            ),
-        )
-
-        # Confirm zero retry loops continue after permanent Term() dead-lettering.
-        time.sleep(1.5)
-        dead_letter_after = int(
-            find_peer_status(federation_status(laptop2), "relay")["dead_lettered"]
-        )
-        assert dead_letter_after == dead_letter_before + 1, (
-            f"unexpected retry loop on permanent policy denial: before={dead_letter_before}, after={dead_letter_after}"
-        )
-
-        final_count = len(
-            query_message_items(
-                laptop2, session_id="agnes", session_secret=agnes_secret
-            )
-        )
-        assert final_count == baseline_count, (
-            f"laptop2 message count changed from {baseline_count} to {final_count}"
-        )
-        assert not wait_messages(laptop2, "agnes", agnes_secret, timeout_seconds=0)[
-            "messages"
-        ]
-        return
-
-    baseline_count = len(read_message_rows(laptop2))
-    ingest_url = f"http://laptop2:{FEDERATION_PORT}/federation/ingest"
-
-    # 6a. Direct adversarial HTTP calls to `laptop2`'s `/federation/ingest`.
-    envelope_ids = tuple(str(uuid.uuid4()) for _ in range(SPOOF_CASE_COUNT))
-    for case in build_spoof_cases(runtime_secrets, envelope_ids):
-        result = container_http(
-            machine=laptop1,
-            method="POST",
-            url=ingest_url,
-            payload=MappingProxyType({"envelope": case.envelope}),
-            headers=MappingProxyType(
-                {
-                    "X-Agentelegraph-Node-Id": case.peer_node,
-                    "Authorization": f"Bearer {case.bearer_secret}",
-                }
-            ),
-        )
-        assert result.status in case.expected_statuses, (
-            f"spoof case {case.label!r} returned HTTP {result.status} "
-            f"(expected {sorted(case.expected_statuses)}): {result.body_text}"
-        )
+    legacy_ingest = container_http(
+        machine=laptop1,
+        method="POST",
+        url=f"http://laptop2:{FEDERATION_PORT}/federation/ingest",
+        payload=MappingProxyType({}),
+    )
+    assert legacy_ingest.status == 404, (
+        f"expected HTTP 404 for removed /federation/ingest on Go, got {legacy_ingest.status}"
+    )
 
     # 6b. Real outbound send from unauthorized `mallory@laptop1` -> `agnes@laptop2`:
-    #     destination `policy.grants` rejects with permanent 403, so `laptop1` dead-letters on
-    #     attempt 1 with zero retry loops.
+    #     destination `policy.grants` rejects and terminates immediately with zero retry loops.
+    dead_letter_before = int(
+        find_peer_status(federation_status(laptop2), "relay")["dead_lettered"]
+    )
     mallory_secret = register_session(laptop1, "mallory")
-    denied_send = send_message(
+    send_message(
         laptop1,
         "mallory",
         mallory_secret,
@@ -1901,34 +1443,35 @@ def scenario_6_rogue_spoofing_and_policy_denial(
         "policy-denied-end-to-end",
         "s6-policy-denied",
     )
-    denied_msg_id = int(denied_send["message"]["id"])
 
     wait_for(
-        "laptop1 dead-letters permanent 403 policy denial on first attempt",
-        lambda: any(
-            row.local_message_id == denied_msg_id
-            and row.state == "dead_letter"
-            and row.attempts == 1
-            for row in read_outbox_rows(laptop1)
+        "laptop2 dead-letters permanent policy denial from mallory@laptop1",
+        lambda: (
+            int(
+                find_peer_status(federation_status(laptop2), "relay")[
+                    "dead_lettered"
+                ]
+            )
+            >= dead_letter_before + 1
         ),
     )
 
-    # Confirm zero retry loops continue after permanent 403 dead-lettering.
+    # Confirm zero retry loops continue after permanent Term() dead-lettering.
     time.sleep(1.5)
-    denied_outbox = tuple(
-        row
-        for row in read_outbox_rows(laptop1)
-        if row.local_message_id == denied_msg_id
+    dead_letter_after = int(
+        find_peer_status(federation_status(laptop2), "relay")["dead_lettered"]
     )
-    assert len(denied_outbox) == 1
-    assert denied_outbox[0].state == "dead_letter"
-    assert denied_outbox[0].attempts == 1, (
-        f"unexpected retry loop on permanent 403: {denied_outbox}"
+    assert dead_letter_after == dead_letter_before + 1, (
+        f"unexpected retry loop on permanent policy denial: before={dead_letter_before}, after={dead_letter_after}"
     )
 
-    # Zero new rows written on `laptop2` across all spoofing and policy-denial attempts.
-    assert len(read_message_rows(laptop2)) == baseline_count, (
-        f"laptop2 message count changed from {baseline_count} to {len(read_message_rows(laptop2))}"
+    final_count = len(
+        query_message_items(
+            laptop2, session_id="agnes", session_secret=agnes_secret
+        )
+    )
+    assert final_count == baseline_count, (
+        f"laptop2 message count changed from {baseline_count} to {final_count}"
     )
     assert not wait_messages(laptop2, "agnes", agnes_secret, timeout_seconds=0)[
         "messages"

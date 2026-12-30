@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - dual-binary-black-box-wire-conformance-suite
   - live-mux-agent-and-nspawn-chaos-integration-parity

@@ -43,85 +43,25 @@ var (
 	compiledSchemaErr  error
 )
 
-func mergedSchema() (*jsonschema.Schema, error) {
+func compiledConfigSchema() (*jsonschema.Schema, error) {
 	compiledSchemaOnce.Do(func() {
-		baseDoc, err := parseYAMLMap(agentelegraph.SchemaYAML, "embedded config/schema.yaml")
+		doc, err := parseYAMLMap(agentelegraph.SchemaYAML, "embedded config/schema.yaml")
 		if err != nil {
 			compiledSchemaErr = err
 			return
 		}
-		extDoc, err := parseYAMLMap(agentelegraph.GoExtensionsSchemaYAML, "embedded config/go-extensions.schema.yaml")
-		if err != nil {
-			compiledSchemaErr = err
-			return
-		}
-		merged := mergeSchemaDocs(baseDoc, extDoc)
 		compiler := jsonschema.NewCompiler()
 		const schemaURL = "https://agentelegraph.local/schema.json"
-		if err := compiler.AddResource(schemaURL, merged); err != nil {
-			compiledSchemaErr = &ConfigError{Reason: "failed to add merged JSON schema resource", Cause: err}
+		if err := compiler.AddResource(schemaURL, doc); err != nil {
+			compiledSchemaErr = &ConfigError{Reason: "failed to add JSON schema resource", Cause: err}
 			return
 		}
 		compiledSchema, compiledSchemaErr = compiler.Compile(schemaURL)
 		if compiledSchemaErr != nil {
-			compiledSchemaErr = &ConfigError{Reason: "failed to compile merged Draft 2020-12 JSON schema", Cause: compiledSchemaErr}
+			compiledSchemaErr = &ConfigError{Reason: "failed to compile Draft 2020-12 JSON schema", Cause: compiledSchemaErr}
 		}
 	})
 	return compiledSchema, compiledSchemaErr
-}
-
-// mergeSchemaDocs merges Go coexistence schema properties and $defs onto config/schema.yaml
-// without mutating either input map. When both schemas define the same $defs.<Name> object,
-// their `properties` maps are deep-merged so base fields and `additionalProperties: false`
-// are preserved.
-func mergeSchemaDocs(base, ext map[string]any) map[string]any {
-	out := deepCopyMap(base)
-	if extProps, ok := ext["properties"].(map[string]any); ok {
-		baseProps, _ := out["properties"].(map[string]any)
-		if baseProps == nil {
-			baseProps = map[string]any{}
-		}
-		for k, v := range extProps {
-			baseProps[k] = deepCopyAny(v)
-		}
-		out["properties"] = baseProps
-	}
-	if extDefs, ok := ext["$defs"].(map[string]any); ok {
-		baseDefs, _ := out["$defs"].(map[string]any)
-		if baseDefs == nil {
-			baseDefs = map[string]any{}
-		}
-		for k, v := range extDefs {
-			extDef, extIsMap := v.(map[string]any)
-			baseDef, baseIsMap := baseDefs[k].(map[string]any)
-			if extIsMap && baseIsMap {
-				baseDefs[k] = mergeSchemaDef(baseDef, extDef)
-				continue
-			}
-			baseDefs[k] = deepCopyAny(v)
-		}
-		out["$defs"] = baseDefs
-	}
-	return out
-}
-
-func mergeSchemaDef(baseDef, extDef map[string]any) map[string]any {
-	out := deepCopyMap(baseDef)
-	for k, v := range extDef {
-		if k == "properties" {
-			extProps, extIsMap := v.(map[string]any)
-			baseProps, baseIsMap := out["properties"].(map[string]any)
-			if extIsMap && baseIsMap {
-				for pk, pv := range extProps {
-					baseProps[pk] = deepCopyAny(pv)
-				}
-				out["properties"] = baseProps
-				continue
-			}
-		}
-		out[k] = deepCopyAny(v)
-	}
-	return out
 }
 
 // LoadShippedDefaults loads and validates the embedded shipped defaults with no overrides.
@@ -135,7 +75,7 @@ func LoadConfig(userYAML *NamedYAML, envVars map[string]string, flags FlagOverri
 }
 
 // LoadConfigLayers loads and merges configuration in precedence order:
-// shipped defaults (+ go-extensions) → system YAML → user YAML → AGENTELEGRAPH__* env → CLI flags.
+// shipped defaults → system YAML → user YAML → AGENTELEGRAPH__* env → CLI flags.
 func LoadConfigLayers(
 	systemYAML *NamedYAML,
 	userYAML *NamedYAML,
@@ -148,14 +88,6 @@ func LoadConfigLayers(
 	}
 	provenance := map[string]keyProvenance{}
 	recordProvenance(merged, "", keyProvenance{rank: rankDefaults, label: "defaults"}, provenance)
-
-	extDefaults, err := parseYAMLMap(agentelegraph.GoExtensionsYAML, "go-extensions")
-	if err != nil {
-		return EffectiveConfig{}, err
-	}
-	if len(extDefaults) > 0 {
-		mergeMaps(merged, extDefaults, "", keyProvenance{rank: rankDefaults, label: "go-extensions"}, provenance)
-	}
 
 	if systemYAML != nil {
 		sysMap, err := parseYAMLMap([]byte(systemYAML.YAML), systemYAML.Label)
@@ -179,7 +111,7 @@ func LoadConfigLayers(
 
 	applyFlagOverrides(merged, flags, provenance)
 
-	schema, err := mergedSchema()
+	schema, err := compiledConfigSchema()
 	if err != nil {
 		return EffectiveConfig{}, err
 	}

@@ -2,7 +2,7 @@
   description = "Lightweight local Streamable HTTP MCP broker for peer-to-peer messaging across interactive AI coding agent sessions";
 
   inputs = {
-    # Tracks nixos-unstable for current Rust, rmcp, and AI agent CLI toolchains.
+    # Tracks nixos-unstable for current Go and AI agent CLI toolchains.
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
     flake-parts = {
@@ -21,17 +21,6 @@
         flake-parts.follows = "flake-parts";
       };
     };
-
-    crane.url = "github:ipetkov/crane";
-
-    cli-plugins = {
-      url = "github:nhooey/cli-plugins";
-      inputs = {
-        nixpkgs.follows = "nixpkgs";
-        flake-parts.follows = "flake-parts";
-        systems.follows = "systems";
-      };
-    };
   };
 
   outputs =
@@ -39,7 +28,6 @@
       self,
       flake-parts,
       systems,
-      crane,
       ...
     }:
     let
@@ -103,17 +91,11 @@
           ...
         }:
         let
-          craneLib = crane.mkLib pkgs;
-          craneBuild = import ./nix/crane.nix {
-            inherit pkgs lib craneLib;
-            inherit (inputs) cli-plugins;
-          };
           goBuild = import ./nix/go.nix {
             inherit pkgs lib;
           };
 
-          agentelegraph = craneBuild.package;
-          agentelegraph-go = goBuild.package;
+          agentelegraph = goBuild.package;
           agentelegraph-slim = goBuild.slimPackage;
 
           agentelegraphBin = pkgs.lib.getExe agentelegraph;
@@ -122,6 +104,7 @@
             name = "agentelegraph-mux-e2e";
             runtimeInputs = [
               agentelegraph
+              goBuild.muxE2e
               pkgs.git
               pkgs.tmux
             ]
@@ -134,7 +117,7 @@
           checkAgyWorkaroundsApp = pkgs.writeShellApplication {
             name = "check-agy-workarounds";
             runtimeInputs = [
-              craneBuild.checkAgyWorkarounds
+              goBuild.checkAgyWorkarounds
               pkgs.git
               pkgs.tmux
             ];
@@ -147,6 +130,7 @@
             name = "agentelegraph-integration-test";
             runtimeInputs = [
               agentelegraph
+              goBuild.liveTest
               pkgs.git
               pkgs.claude-code
               pkgs.antigravity-cli
@@ -219,7 +203,7 @@
           };
 
           packages = {
-            inherit agentelegraph agentelegraph-go agentelegraph-slim;
+            inherit agentelegraph agentelegraph-slim;
             agentelegraph-mux-e2e = muxE2eApp;
             default = agentelegraph;
           };

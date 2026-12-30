@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - go-cutover-and-rust-retirement-gate
 touches:
