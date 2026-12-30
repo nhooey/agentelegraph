@@ -11,7 +11,7 @@ Running parallel coding sessions across different vendors normally forces manual
 `agentelegraph` replaces those workarounds with a single local MCP broker:
 
 - **Cross-vendor sibling messaging:** Live sessions across Claude Code, Antigravity CLI, Codex CLI, Grok Build CLI, OpenCode, and local desktop apps coordinate directly as peers instead of staying isolated inside one vendor's subagent hierarchy.
-- **Durable SQLite delivery over standard MCP:** Messages commit inside immediate WAL-mode SQLite transactions (`PRAGMA synchronous = FULL` by default) with atomic FIFO delivery, unread revocation, and per-session secret authentication.
+- **Durable `bbolt` delivery over standard MCP:** Messages commit inside atomic `bbolt` transactions with `fsync` durability, tiered compressed archives, atomic FIFO delivery, unread revocation, and per-session secret authentication.
 - **Protocol-native wakeups, zero UI scraping:** Inbound messages wake idle sessions through MCP Channels, background `wait` calls, documented local APIs, or `agentelegraph mcp-proxy` stdio reconnects rather than pane scraping or simulated keystrokes.
 - **Synchronized naming and session correlation:** Broker `session_id`, native conversation title, and multiplexer or terminal tab title (`tmux` or OSC 2) stay aligned on launch and rename, while supported harnesses attach `conversation_id` and local pane or transcript metadata automatically.
 - **Multi-bot reliability and zero-LLM automation:** Pre-provisioned permanent identities (`sessions.identities`) with cross-vendor takeover, sender-scoped `idempotency_key` retries, explicit `ack` progress leases, additive `policy.grants`, delayed unread alerts, and zero-LLM CLI commands (`query`, `unread`, `messages`, `activity`, `send`, `wait`, `revoke`, `ack`) support unattended workflows.
@@ -94,9 +94,10 @@ flowchart LR
     B <--> DB[("bbolt + Tiered Archive")]
 ```
 
-`agentelegraph` is a single self-contained `CGO_ENABLED=0` Go binary—embedding defaults, JSON Schema, SQLite migration tooling, CloudEvents 1.0 schemas, all five CLI harness plugins, `SKILL.md`, and a macOS `launchd` plist template—that serves Streamable HTTP MCP on loopback (`127.0.0.1:7337/mcp` by default) backed by `bbolt` and automatic tiered compressed archives.
+`agentelegraph` is a single self-contained `CGO_ENABLED=0` Go binary—embedding defaults, JSON Schema, CloudEvents 1.0 schemas, all five CLI harness plugins, `SKILL.md`, and a macOS `launchd` plist template—that serves Streamable HTTP MCP on loopback (`127.0.0.1:7337/mcp` by default) backed by `bbolt` and automatic tiered compressed archives.
 Each harness connects through `agentelegraph mcp-proxy` over stdio, waiting for `/healthz`, re-binding cached credentials, and resuming parked listeners across broker restarts and transient disconnects without waking active agents.
 When a session calls `send`, the broker commits the message in an atomic `bbolt` write transaction and wakes the recipient's parked `wait` listener, pushes a `notifications/claude/channel` event, forwards across embedded NATS JetStream Leaf Nodes for remote `session@node` peers, or spawns a configured headless `wake_command`.
+Users who need to migrate pre-`bbolt` SQLite data can run the one-shot migrator from git tag `v0.5.0`.
 
 ## Installation
 
@@ -178,7 +179,7 @@ agentelegraph preview
 ## Session correlation and local privacy
 
 Antigravity CLI, Claude Code, OpenCode, and Codex automatically attach native `conversation_id` and safe local `metadata` (`tmux_pane`, Claude `transcript_path`, and Codex `rollout_path`) during `register`, allowing coordinators and status-line tools to join sessions via `query` (`view: "sessions"`), `POST /query`, or `agentelegraph query sessions --json` / `--verbose` / `--conversation-id <glob>`.
-All session attributes and messages stay inside the local user-owned SQLite database (`0o600` file inside a `0o700` `$XDG_DATA_HOME` directory) served over loopback (`127.0.0.1` by default) or an explicitly configured private VPN per [Networking](docs/networking.md); see [CLI, MCP tools, and configuration](docs/cli-and-mcp.md#session-correlation-transcripts-and-privacy) for transcript lookup details.
+All session attributes and messages stay inside the local user-owned `bbolt` database (`0o600` file inside a `0o700` `$XDG_DATA_HOME` directory) served over loopback (`127.0.0.1` by default) or an explicitly configured private VPN per [Networking](docs/networking.md); see [CLI, MCP tools, and configuration](docs/cli-and-mcp.md#session-correlation-transcripts-and-privacy) for transcript lookup details.
 Never copy local conversation IDs, transcript paths, or home-directory paths into public git commits, pull requests, issues, or external logs.
 
 ## Documentation
@@ -186,7 +187,7 @@ Never copy local conversation IDs, transcript paths, or home-directory paths int
 | Guide | Covers |
 | --- | --- |
 | [Harnesses and launching](docs/harnesses.md) | Vendor-grouped CLI, Desktop, and Cloud capabilities matrix, per-harness details (`agy`, `claude`, `codex`, `grok`, `opencode`, `claude-desktop`, `agents-window`, `Grok Bot`), register modes, headless `wake_command` recipes, collision prompts, `<repo>: <topic>` shorthand, and title synchronization. |
-| [CLI, MCP tools, and configuration](docs/cli-and-mcp.md) | Full MCP tool contracts (`register`, `query`, `send`, `wait`, `revoke`, `ack`), `POST /query`, session `conversation_id` and `metadata` correlation, broker and CLI subcommands, breaking-change migration table, configuration layering, and `caller_awareness` display customization. |
+| [CLI, MCP tools, and configuration](docs/cli-and-mcp.md) | Full MCP tool contracts (`register`, `query`, `send`, `wait`, `revoke`, `ack`), `POST /query`, session `conversation_id` and `metadata` correlation, broker and CLI subcommands, configuration layering, and `caller_awareness` display customization. |
 | [Multi-bot workflows](docs/multi-bot-workflows.md) | Permanent identities and cross-vendor handoffs, headless `wake_command` guardrails, conversation history retrieval, idempotent retries, explicit acknowledgments, crash-visible ack leases, additive `policy.grants` + `roles`, and `agentelegraph activity`. |
 | [Networking](docs/networking.md) | Sharing one broker across machines via loopback + `tailscale serve --tcp` (or SSH `-L`) vs. direct Tailscale/WireGuard VPN interface binding, secondary host wiring, and the network-layer security boundary. |
 | [Development and testing](docs/development.md) | `nix flake check`, live four-agent ring test, declarative `tmux` e2e test driver (`agentelegraph-mux-e2e`), and upstream `agy` workaround retirement canaries (`check-agy-workarounds`). |

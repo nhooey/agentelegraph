@@ -57,9 +57,9 @@ func DefaultMuxTitleOptions() MuxTitleOptions {
 	return MuxTitleOptions{SyncMuxTitle: true}
 }
 
-// MuxTitleOptionsFromConfig projects LaunchConfig into MuxTitleOptions.
-func MuxTitleOptionsFromConfig(cfg config.LaunchConfig) MuxTitleOptions {
-	return MuxTitleOptions{SyncMuxTitle: cfg.SyncMuxTitle}
+// MuxTitleOptionsFromConfig projects MultiplexerPluginDomainConfig into MuxTitleOptions.
+func MuxTitleOptionsFromConfig(cfg config.MultiplexerPluginDomainConfig) MuxTitleOptions {
+	return MuxTitleOptions{SyncMuxTitle: cfg.SyncTitle}
 }
 
 // MuxCommand describes an external command planned for a multiplexer title update.
@@ -198,11 +198,11 @@ func SyncMuxTitle(title string, options MuxTitleOptions) {
 	SyncMuxTitleWith(title, MuxEnvFromEnv(), options, NewSystemMuxTitleSink())
 }
 
-// SyncMuxTitleFromEnv performs a best-effort mux title update using effective launch config.
+// SyncMuxTitleFromEnv performs a best-effort mux title update using effective multiplexer config.
 func SyncMuxTitleFromEnv(title string) {
 	opts := DefaultMuxTitleOptions()
 	if effective, err := config.LoadFromEnvironment(nil, config.FlagOverrides{}); err == nil {
-		opts = MuxTitleOptionsFromConfig(effective.Config.Launch)
+		opts = MuxTitleOptionsFromConfig(effective.Config.Plugins.Multiplexer)
 	}
 	SyncMuxTitle(title, opts)
 }

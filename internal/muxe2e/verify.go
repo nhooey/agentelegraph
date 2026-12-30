@@ -168,8 +168,8 @@ func VerifyCheckpointPass(
 		PeersVerified:  peerCount,
 		PairsVerified:  len(roundTrips),
 		MCPTools:       probe.Tools,
-		SessionsCount:  len(finalObs.SQLite.Sessions),
-		MessageCounts:  finalObs.SQLite.MessageCounts,
+		SessionsCount:  len(finalObs.Store.Sessions),
+		MessageCounts:  finalObs.Store.MessageCounts,
 		Timings: VerifyTimings{
 			MCPProbeMs:     mcpProbeMs,
 			ToolsAuditMs:   toolsAuditMs,

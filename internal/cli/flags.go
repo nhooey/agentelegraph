@@ -27,7 +27,6 @@ type ServeOverrides struct {
 	PortSet        bool
 	MCPPath        string
 	StorageBackend string
-	DBPath         string
 	TTLSeconds     uint64
 	TTLSet         bool
 	LogLevel       string
@@ -43,7 +42,6 @@ func (s *ServeOverrides) AddFlags(fs *pflag.FlagSet) {
 	fs.Uint16Var(&s.Port, "port", 0, "TCP port to bind (overrides server.port)")
 	fs.StringVar(&s.MCPPath, "mcp-path", "", "HTTP mount path for the Streamable HTTP MCP endpoint")
 	fs.StringVar(&s.StorageBackend, "storage-backend", "", "Storage backend alias to activate")
-	fs.StringVar(&s.DBPath, "db-path", "", "SQLite database path or \":memory:\"")
 	fs.Uint64Var(&s.TTLSeconds, "ttl-seconds", 0, "Session TTL in seconds")
 	fs.StringVar(&s.LogLevel, "log-level", "", "Log level filter (overrides logging.level)")
 }
@@ -62,7 +60,6 @@ func (s *ServeOverrides) ProvidedFlags() []string {
 		"port",
 		"mcp-path",
 		"storage-backend",
-		"db-path",
 		"ttl-seconds",
 		"log-level",
 	} {
@@ -95,10 +92,6 @@ func (s *ServeOverrides) ToFlagOverrides() config.FlagOverrides {
 	if s.flagChanged("storage-backend") || s.StorageBackend != "" {
 		v := s.StorageBackend
 		out.StorageBackend = &v
-	}
-	if s.flagChanged("db-path") || s.DBPath != "" {
-		v := s.DBPath
-		out.DBPath = &v
 	}
 	if s.flagChanged("ttl-seconds") || s.TTLSet {
 		v := s.TTLSeconds

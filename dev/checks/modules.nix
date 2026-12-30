@@ -276,10 +276,10 @@ let
       };
     }
     {
-      name = "sqlite-backend-with-external-fields";
+      name = "bbolt-backend-with-external-fields";
       service = {
-        plugins.storage.backends.sqlite = {
-          kind = "sqlite";
+        plugins.storage.backends.bbolt = {
+          kind = "bbolt";
           package = dummyPlugin;
         };
       };
@@ -1147,7 +1147,6 @@ let
             enable = true;
             storage = {
               bboltPath = "/var/lib/agentelegraph/broker.bbolt";
-              autoMigrateSqlite = true;
               archive = {
                 enabled = true;
                 dir = "/var/lib/agentelegraph/archive";
@@ -1283,7 +1282,6 @@ let
       ! grep --quiet "^storage:" ${lib.escapeShellArg systemConfigArg}
 
       grep --quiet "bbolt_path: /var/lib/agentelegraph/broker.bbolt" ${lib.escapeShellArg goStorageSystemConfigArg}
-      grep --quiet "auto_migrate_sqlite: true" ${lib.escapeShellArg goStorageSystemConfigArg}
       grep --quiet "dir: /var/lib/agentelegraph/archive" ${lib.escapeShellArg goStorageSystemConfigArg}
       grep --quiet "include_in_queries: true" ${lib.escapeShellArg goStorageSystemConfigArg}
       grep --quiet "min_age: 12h" ${lib.escapeShellArg goStorageSystemConfigArg}
@@ -1300,7 +1298,6 @@ let
       grep --quiet "when_count: 5000" ${lib.escapeShellArg goStorageSystemConfigArg}
       grep --quiet "when_size_bytes: 1048576" ${lib.escapeShellArg goStorageSystemConfigArg}
       ! grep --quiet "bboltPath" ${lib.escapeShellArg goStorageSystemConfigArg}
-      ! grep --quiet "autoMigrateSqlite" ${lib.escapeShellArg goStorageSystemConfigArg}
       ! grep --quiet "includeInQueries" ${lib.escapeShellArg goStorageSystemConfigArg}
       ! grep --quiet "sweepInterval" ${lib.escapeShellArg goStorageSystemConfigArg}
       ! grep --quiet "compactAfterArchive" ${lib.escapeShellArg goStorageSystemConfigArg}
@@ -1373,7 +1370,6 @@ let
             enable = true;
             user = "custom-broker";
             group = "custom-group";
-            dbPath = "/var/lib/agentelegraph/custom.sqlite3";
             port = 7444;
             openFirewall = true;
           };
@@ -1455,7 +1451,6 @@ let
             };
             storage = {
               bboltPath = "/var/lib/agentelegraph/broker.bbolt";
-              autoMigrateSqlite = true;
               archive = {
                 enabled = true;
                 dir = "/var/lib/agentelegraph/archive";
@@ -1509,10 +1504,6 @@ let
       builtins.hasAttr "agentelegraph" baseEval.config.users.users
       && builtins.hasAttr "agentelegraph" baseEval.config.users.groups
     ) "${name} must provision the default agentelegraph system user and group";
-    assert lib.assertMsg (
-      lib.hasInfix "--db-path" baseService.serviceConfig.ExecStart
-      && lib.hasInfix "/var/lib/agentelegraph/broker.sqlite3" baseService.serviceConfig.ExecStart
-    ) "${name} must default --db-path to /var/lib/agentelegraph/broker.sqlite3 when dbPath is null";
     assert lib.assertMsg (
       !(lib.hasInfix "--system-config" baseService.serviceConfig.ExecStart)
     ) "${name} must omit --system-config when structured config sections are empty";
@@ -1569,9 +1560,8 @@ let
       && !(builtins.hasAttr "agentelegraph" customUserEval.config.users.groups)
       && customService.serviceConfig.User == "custom-broker"
       && customService.serviceConfig.Group == "custom-group"
-      && lib.hasInfix "/var/lib/agentelegraph/custom.sqlite3" customService.serviceConfig.ExecStart
       && customUserEval.config.networking.firewall.allowedTCPPorts == [ 7444 ]
-    ) "${name} must honor custom user, group, dbPath, and firewall port";
+    ) "${name} must honor custom user, group, and firewall port";
     assert lib.assertMsg (builtins.any (a: !a.assertion)
       storeEnvFileEval.config.assertions
     ) "${name} must reject environmentFile paths inside the Nix store";
@@ -1581,7 +1571,6 @@ let
       printf '%s\n' ${lib.escapeShellArg fullService.serviceConfig.ExecStart} > "$out"
       grep --quiet -- "--system-config" "$out"
       grep --quiet -- "--config" "$out"
-      grep --quiet -- "--db-path" "$out"
 
       HOME="$TMPDIR" XDG_CONFIG_HOME="$TMPDIR/xdg" \
         ${lib.getExe expectedPackage} config check \
@@ -1611,7 +1600,6 @@ let
       grep --quiet "max_size_mb: 32" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
       grep --quiet "stream: AG_EVENTS" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
       grep --quiet "bbolt_path: /var/lib/agentelegraph/broker.bbolt" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
-      grep --quiet "auto_migrate_sqlite: true" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
       grep --quiet "dir: /var/lib/agentelegraph/archive" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
       grep --quiet "include_in_queries: true" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
       grep --quiet "mode: all" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
@@ -1625,7 +1613,6 @@ let
       ! grep --quiet "eventLog" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
       ! grep --quiet "maxSizeMb" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
       ! grep --quiet "bboltPath" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
-      ! grep --quiet "autoMigrateSqlite" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
       ! grep --quiet "sweepInterval" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
       ! grep --quiet "compactAfterArchive" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}
       ! grep --quiet "compactMinReclaimRatio" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}

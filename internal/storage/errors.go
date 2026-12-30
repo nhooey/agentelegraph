@@ -12,7 +12,6 @@ type ErrorKind string
 
 const (
 	ErrKindDomain              ErrorKind = "domain"
-	ErrKindSqlite              ErrorKind = "sqlite"
 	ErrKindSerialization       ErrorKind = "serialization"
 	ErrKindIo                  ErrorKind = "io"
 	ErrKindSchemaVersionTooNew ErrorKind = "schema_version_too_new"
@@ -60,15 +59,6 @@ func NewDomainError(err error) *StorageError {
 		Kind:    ErrKindDomain,
 		Err:     err,
 		Message: err.Error(),
-	}
-}
-
-// NewSqliteError wraps a SQLite driver or SQL execution error as ErrKindSqlite.
-func NewSqliteError(err error) *StorageError {
-	return &StorageError{
-		Kind:    ErrKindSqlite,
-		Err:     err,
-		Message: fmt.Sprintf("sqlite error: %v", err),
 	}
 }
 

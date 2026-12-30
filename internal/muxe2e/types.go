@@ -45,7 +45,7 @@ type DesiredSpec struct {
 	Transport      TransportArg      `json:"transport"`
 	Workflows      []WorkflowKind    `json:"workflows"`
 	RunDir         string            `json:"run_dir"`
-	DBPath         string            `json:"db_path"`
+	BboltPath      string            `json:"bbolt_path"`
 	Host           string            `json:"host"`
 	TimeoutSeconds uint64            `json:"timeout_seconds"`
 	Checkpoints    []CheckpointSpec  `json:"checkpoints"`
@@ -121,7 +121,7 @@ type BrokerObserved struct {
 	Sessions      []query.SessionQueryRow  `json:"sessions"`
 }
 
-// StoreSessionRow holds one session row projected from POST /query (wire-compatible with sqlite.sessions).
+// StoreSessionRow holds one session row projected from POST /query.
 type StoreSessionRow struct {
 	SessionID      string `json:"session_id"`
 	Vendor         string `json:"vendor"`
@@ -145,18 +145,18 @@ type StoreSummary struct {
 
 // PeerObserved captures live observed state for one peer.
 type PeerObserved struct {
-	Role               string  `json:"role"`
-	SessionID          string  `json:"session_id"`
-	WorkDirExists      bool    `json:"work_dir_exists"`
-	ConfigReady        bool    `json:"config_ready"`
-	PaneExists         bool    `json:"pane_exists"`
-	PaneAlive          bool    `json:"pane_alive"`
-	PID                *uint32 `json:"pid"`
-	PIDAlive           bool    `json:"pid_alive"`
-	PIDMatchesRun      bool    `json:"pid_matches_run"`
-	RegisteredInHTTP   bool    `json:"registered_in_http"`
-	ListeningInHTTP    bool    `json:"listening_in_http"`
-	RegisteredInSQLite bool    `json:"registered_in_sqlite"`
+	Role              string  `json:"role"`
+	SessionID         string  `json:"session_id"`
+	WorkDirExists     bool    `json:"work_dir_exists"`
+	ConfigReady       bool    `json:"config_ready"`
+	PaneExists        bool    `json:"pane_exists"`
+	PaneAlive         bool    `json:"pane_alive"`
+	PID               *uint32 `json:"pid"`
+	PIDAlive          bool    `json:"pid_alive"`
+	PIDMatchesRun     bool    `json:"pid_matches_run"`
+	RegisteredInHTTP  bool    `json:"registered_in_http"`
+	ListeningInHTTP   bool    `json:"listening_in_http"`
+	RegisteredInStore bool    `json:"registered_in_store"`
 }
 
 // ObservedState is the full observed state snapshot emitted by `observe`.
@@ -168,7 +168,7 @@ type ObservedState struct {
 	Workspace WorkspaceObserved `json:"workspace"`
 	Mux       MuxObservedState  `json:"mux"`
 	Broker    BrokerObserved    `json:"broker"`
-	SQLite    StoreSummary      `json:"sqlite"`
+	Store     StoreSummary      `json:"store"`
 	Peers     []PeerObserved    `json:"peers"`
 }
 

@@ -30,7 +30,7 @@ func TestConfigSubcommands(t *testing.T) {
 	// 3. config check (valid) -> exit 0
 	validCfg := renderFixture(t, "basic.yaml",
 		"__PORT__", "7337",
-		"__DB_PATH__", filepath.Join(root, "broker.sqlite3"),
+		"__BBOLT_PATH__", filepath.Join(root, "broker.bbolt"),
 		"__ADMIN_TOKEN_ENV__", testAdminTokenEnv,
 	)
 	_, stderr, code = runCLI(t, bin, root, map[string]string{testAdminTokenEnv: testAdminTokenVal}, "", "config", "check", "--config", validCfg)
@@ -48,7 +48,7 @@ func TestConfigSubcommands(t *testing.T) {
 	// 5. config show -> reflects overridden port and never prints secret value
 	overrideCfg := renderFixture(t, "basic.yaml",
 		"__PORT__", "7447",
-		"__DB_PATH__", filepath.Join(root, "broker.sqlite3"),
+		"__BBOLT_PATH__", filepath.Join(root, "broker.bbolt"),
 		"__ADMIN_TOKEN_ENV__", testAdminTokenEnv,
 	)
 	stdout, stderr, code = runCLI(t, bin, root, map[string]string{testAdminTokenEnv: testAdminTokenVal}, "", "config", "show", "--config", overrideCfg)

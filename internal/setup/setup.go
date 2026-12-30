@@ -537,17 +537,6 @@ func LaunchdPlistPath(homeDir string) string {
 	return filepath.Join(homeDir, "Library", "LaunchAgents", "io.github.nhooey.agentelegraph.plist")
 }
 
-// IsTemporaryBuildPath returns true when path looks like a Cargo target/debug/ build artifact.
-func IsTemporaryBuildPath(path string) bool {
-	parts := strings.Split(filepath.Clean(path), string(filepath.Separator))
-	for i := 0; i+1 < len(parts); i++ {
-		if parts[i] == "target" && parts[i+1] == "debug" {
-			return true
-		}
-	}
-	return false
-}
-
 // ShellQuote wraps raw in POSIX single quotes if needed.
 func ShellQuote(raw string) string {
 	if raw == "" {

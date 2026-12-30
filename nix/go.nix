@@ -14,7 +14,6 @@ let
       ../internal
       ../config/defaults.yaml
       ../config/schema.yaml
-      ../migrations
       ../schemas
       ../skills/agentelegraph/SKILL.md
       ../plugins
@@ -25,7 +24,7 @@ let
   };
 
   version = "0.5.0";
-  vendorHash = "sha256-EvBg7WjDjc3y+JhRI4XsNByuee2msn7M+pVjUCgaZAs=";
+  vendorHash = "sha256-bPLdXDMOxT1YFG6RoGj/UrR1y2cW9Ji3wNy1aZs+gZ4=";
 
   tsOmitTags = [
     "ts_omit_ssh"

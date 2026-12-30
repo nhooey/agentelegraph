@@ -22,7 +22,7 @@ import (
 
 func execArchiveCLI(t *testing.T, args ...string) (string, error) {
 	t.Helper()
-	root := cli.NewRootCmd(newMigrateSqliteCmd(), newArchiveCmd())
+	root := cli.NewRootCmd(newArchiveCmd())
 	var stdout, stderr bytes.Buffer
 	root.SetOut(&stdout)
 	root.SetErr(&stderr)

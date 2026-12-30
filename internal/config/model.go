@@ -63,14 +63,6 @@ func (s ServerConfig) AdminTokenSource() (*SecretSource, error) {
 	return SecretSourceFromOptionalPair(s.AdminTokenEnv, s.AdminTokenFile)
 }
 
-// SqliteSynchronous configures SQLite PRAGMA synchronous durability mode.
-type SqliteSynchronous string
-
-const (
-	SqliteSynchronousFull   SqliteSynchronous = "full"
-	SqliteSynchronousNormal SqliteSynchronous = "normal"
-)
-
 // ArchiveRetentionMode controls how age and active-set watermarks combine.
 type ArchiveRetentionMode string
 
@@ -107,12 +99,8 @@ type StorageArchiveConfig struct {
 
 // StorageConfig configures storage persistence and tiered archival.
 type StorageConfig struct {
-	DBPath            string               `yaml:"db_path" json:"db_path"`
-	BusyTimeoutMs     uint64               `yaml:"busy_timeout_ms" json:"busy_timeout_ms"`
-	Synchronous       SqliteSynchronous    `yaml:"synchronous" json:"synchronous"`
-	BboltPath         string               `yaml:"bbolt_path" json:"bbolt_path"`
-	AutoMigrateSqlite bool                 `yaml:"auto_migrate_sqlite" json:"auto_migrate_sqlite"`
-	Archive           StorageArchiveConfig `yaml:"archive" json:"archive"`
+	BboltPath string               `yaml:"bbolt_path" json:"bbolt_path"`
+	Archive   StorageArchiveConfig `yaml:"archive" json:"archive"`
 }
 
 // StaticIdentityConfig configures a permanent bot identity under sessions.identities.<session_id>.
@@ -232,11 +220,10 @@ const (
 	PromptNameNever       PromptNamePolicy = "never"
 )
 
-// LaunchConfig configures launch UX and multiplexer title synchronization.
+// LaunchConfig configures launch UX.
 type LaunchConfig struct {
 	PromptName      PromptNamePolicy `yaml:"prompt_name" json:"prompt_name"`
 	NameShorthand   bool             `yaml:"name_shorthand" json:"name_shorthand"`
-	SyncMuxTitle    bool             `yaml:"sync_mux_title" json:"sync_mux_title"`
 	HookPreRegister bool             `yaml:"hook_pre_register" json:"hook_pre_register"`
 }
 
@@ -265,24 +252,16 @@ type StoragePluginDomainConfig struct {
 	Backends map[string]StorageBackendConfig `yaml:"backends" json:"backends"`
 }
 
-// SqliteBackendOptions configures built-in SQLite storage options.
-type SqliteBackendOptions struct {
-	DBPath        string            `yaml:"db_path" json:"db_path"`
-	BusyTimeoutMs uint64            `yaml:"busy_timeout_ms" json:"busy_timeout_ms"`
-	Synchronous   SqliteSynchronous `yaml:"synchronous" json:"synchronous"`
-}
-
-// StorageBackendConfig represents either a built-in sqlite backend or an external plugin.
+// StorageBackendConfig represents either the built-in bbolt backend or an external plugin.
 type StorageBackendConfig struct {
-	Kind          string                `yaml:"kind" json:"kind"`
-	SqliteOptions *SqliteBackendOptions `yaml:"options,omitempty" json:"-"`
-	Command       string                `yaml:"command,omitempty" json:"command,omitempty"`
-	Args          []string              `yaml:"args,omitempty" json:"args,omitempty"`
-	Env           map[string]string     `yaml:"env,omitempty" json:"env,omitempty"`
-	TimeoutMs     *uint64               `yaml:"timeout_ms,omitempty" json:"timeout_ms,omitempty"`
-	Startup       string                `yaml:"startup,omitempty" json:"startup,omitempty"`
-	RestartPolicy string                `yaml:"restart_policy,omitempty" json:"restart_policy,omitempty"`
-	RawOptions    map[string]any        `yaml:"-" json:"-"`
+	Kind          string            `yaml:"kind" json:"kind"`
+	Command       string            `yaml:"command,omitempty" json:"command,omitempty"`
+	Args          []string          `yaml:"args,omitempty" json:"args,omitempty"`
+	Env           map[string]string `yaml:"env,omitempty" json:"env,omitempty"`
+	TimeoutMs     *uint64           `yaml:"timeout_ms,omitempty" json:"timeout_ms,omitempty"`
+	Startup       string            `yaml:"startup,omitempty" json:"startup,omitempty"`
+	RestartPolicy string            `yaml:"restart_policy,omitempty" json:"restart_policy,omitempty"`
+	RawOptions    map[string]any    `yaml:"-" json:"-"`
 }
 
 // MultiplexerFallback configures fallback terminal title behavior.
@@ -430,33 +409,15 @@ type FlagOverrides struct {
 	Port                    *uint16
 	MCPPath                 *string
 	StorageBackend          *string
-	DBPath                  *string
 	TTLSeconds              *uint64
 	LogLevel                *string
 	PromptName              *PromptNamePolicy
 	ReconnectTimeoutSeconds *uint64
 }
 
-// ConfigWarning represents a non-fatal deprecation or compatibility warning produced during config loading.
-type ConfigWarning struct {
-	LegacyKey    string
-	CanonicalKey string
-	Source       string
-	Detail       string
-}
-
-func (w ConfigWarning) String() string {
-	base := fmt.Sprintf("deprecated config key `%s` (from %s); use `%s` instead", w.LegacyKey, w.Source, w.CanonicalKey)
-	if w.Detail != "" {
-		return base + " (" + w.Detail + ")"
-	}
-	return base
-}
-
-// EffectiveConfig holds the validated AppConfig plus any non-fatal warnings.
+// EffectiveConfig holds the validated AppConfig.
 type EffectiveConfig struct {
-	Config   AppConfig
-	Warnings []ConfigWarning
+	Config AppConfig
 }
 
 // ConfigError represents a configuration parse, schema, I/O, or semantic validation failure.

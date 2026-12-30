@@ -3,7 +3,6 @@ package config
 import (
 	"errors"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -20,21 +19,6 @@ import (
 type NamedYAML struct {
 	Label string
 	YAML  string
-}
-
-type layerRank int
-
-const (
-	rankDefaults layerRank = iota
-	rankSystem
-	rankUser
-	rankEnv
-	rankFlag
-)
-
-type keyProvenance struct {
-	rank  layerRank
-	label string
 }
 
 var (
@@ -86,15 +70,13 @@ func LoadConfigLayers(
 	if err != nil {
 		return EffectiveConfig{}, err
 	}
-	provenance := map[string]keyProvenance{}
-	recordProvenance(merged, "", keyProvenance{rank: rankDefaults, label: "defaults"}, provenance)
 
 	if systemYAML != nil {
 		sysMap, err := parseYAMLMap([]byte(systemYAML.YAML), systemYAML.Label)
 		if err != nil {
 			return EffectiveConfig{}, err
 		}
-		mergeMaps(merged, sysMap, "", keyProvenance{rank: rankSystem, label: systemYAML.Label}, provenance)
+		mergeMaps(merged, sysMap)
 	}
 
 	if userYAML != nil {
@@ -102,14 +84,14 @@ func LoadConfigLayers(
 		if err != nil {
 			return EffectiveConfig{}, err
 		}
-		mergeMaps(merged, userMap, "", keyProvenance{rank: rankUser, label: userYAML.Label}, provenance)
+		mergeMaps(merged, userMap)
 	}
 
-	if err := applyEnvOverrides(merged, envVars, provenance); err != nil {
+	if err := applyEnvOverrides(merged, envVars); err != nil {
 		return EffectiveConfig{}, err
 	}
 
-	applyFlagOverrides(merged, flags, provenance)
+	applyFlagOverrides(merged, flags)
 
 	schema, err := compiledConfigSchema()
 	if err != nil {
@@ -127,11 +109,10 @@ func LoadConfigLayers(
 		return EffectiveConfig{}, err
 	}
 
-	bridged, warnings := bridgeLegacyKeys(cfg, provenance, flags)
-	if err := ValidateConfig(bridged); err != nil {
+	if err := ValidateConfig(cfg); err != nil {
 		return EffectiveConfig{}, err
 	}
-	return EffectiveConfig{Config: bridged, Warnings: warnings}, nil
+	return EffectiveConfig{Config: cfg}, nil
 }
 
 // DefaultUserConfigPath resolves $XDG_CONFIG_HOME/agentelegraph/config.yaml (or ~/.config/agentelegraph/config.yaml).
@@ -248,41 +229,19 @@ func normalizeYAMLValue(v any) any {
 	}
 }
 
-func recordProvenance(m map[string]any, prefix string, prov keyProvenance, out map[string]keyProvenance) {
-	for k, v := range m {
-		path := k
-		if prefix != "" {
-			path = prefix + "." + k
-		}
-		out[path] = prov
-		if sub, ok := v.(map[string]any); ok {
-			recordProvenance(sub, path, prov, out)
-		}
-	}
-}
-
-func mergeMaps(dst, src map[string]any, prefix string, prov keyProvenance, out map[string]keyProvenance) {
+func mergeMaps(dst, src map[string]any) {
 	for k, v := range src {
-		path := k
-		if prefix != "" {
-			path = prefix + "." + k
-		}
 		srcMap, srcIsMap := v.(map[string]any)
 		dstMap, dstIsMap := dst[k].(map[string]any)
 		if srcIsMap && dstIsMap {
-			out[path] = prov
-			mergeMaps(dstMap, srcMap, path, prov, out)
+			mergeMaps(dstMap, srcMap)
 			continue
 		}
 		dst[k] = deepCopyAny(v)
-		out[path] = prov
-		if srcIsMap {
-			recordProvenance(srcMap, path, prov, out)
-		}
 	}
 }
 
-func applyEnvOverrides(dst map[string]any, envVars map[string]string, provenance map[string]keyProvenance) error {
+func applyEnvOverrides(dst map[string]any, envVars map[string]string) error {
 	if len(envVars) == 0 {
 		return nil
 	}
@@ -317,7 +276,7 @@ func applyEnvOverrides(dst map[string]any, envVars map[string]string, provenance
 				Cause:  err,
 			}
 		}
-		setNestedValue(dst, lowerParts, val, keyProvenance{rank: rankEnv, label: "env: " + envKey}, provenance)
+		setNestedValue(dst, lowerParts, val)
 	}
 	return nil
 }
@@ -330,54 +289,34 @@ func parseEnvScalarOrYAML(raw string) (any, error) {
 	return normalizeYAMLValue(v), nil
 }
 
-func applyFlagOverrides(dst map[string]any, flags FlagOverrides, provenance map[string]keyProvenance) {
-	setFlag := func(path []string, flagName string, val any) {
-		setNestedValue(dst, path, val, keyProvenance{rank: rankFlag, label: "cli: " + flagName}, provenance)
-	}
+func applyFlagOverrides(dst map[string]any, flags FlagOverrides) {
 	if flags.Host != nil {
-		setFlag([]string{"server", "host"}, "--host", *flags.Host)
+		setNestedValue(dst, []string{"server", "host"}, *flags.Host)
 	}
 	if flags.Port != nil {
-		setFlag([]string{"server", "port"}, "--port", int(*flags.Port))
+		setNestedValue(dst, []string{"server", "port"}, int(*flags.Port))
 	}
 	if flags.MCPPath != nil {
-		setFlag([]string{"server", "mcp_path"}, "--mcp-path", *flags.MCPPath)
+		setNestedValue(dst, []string{"server", "mcp_path"}, *flags.MCPPath)
 	}
 	if flags.StorageBackend != nil {
-		setFlag([]string{"plugins", "storage", "backend"}, "--storage-backend", *flags.StorageBackend)
-	}
-	if flags.DBPath != nil {
-		setFlag([]string{"plugins", "storage", "backends", "sqlite", "options", "db_path"}, "--db-path", *flags.DBPath)
-		rawDBPath := strings.TrimSpace(*flags.DBPath)
-		if rawDBPath != "" && rawDBPath != ":memory:" {
-			bboltProv, hasBboltProv := provenance["storage.bbolt_path"]
-			bboltIsDefault := !hasBboltProv || bboltProv.rank == rankDefaults
-			autoMigrate := false
-			if storageMap, ok := dst["storage"].(map[string]any); ok {
-				if v, ok := storageMap["auto_migrate_sqlite"].(bool); ok {
-					autoMigrate = v
-				}
-			}
-			if bboltIsDefault && !autoMigrate {
-				setFlag([]string{"storage", "bbolt_path"}, "--db-path", *flags.DBPath)
-			}
-		}
+		setNestedValue(dst, []string{"plugins", "storage", "backend"}, *flags.StorageBackend)
 	}
 	if flags.TTLSeconds != nil {
-		setFlag([]string{"sessions", "ttl_seconds"}, "--ttl-seconds", *flags.TTLSeconds)
+		setNestedValue(dst, []string{"sessions", "ttl_seconds"}, *flags.TTLSeconds)
 	}
 	if flags.LogLevel != nil {
-		setFlag([]string{"logging", "level"}, "--log-level", *flags.LogLevel)
+		setNestedValue(dst, []string{"logging", "level"}, *flags.LogLevel)
 	}
 	if flags.PromptName != nil {
-		setFlag([]string{"launch", "prompt_name"}, "--prompt-name", string(*flags.PromptName))
+		setNestedValue(dst, []string{"launch", "prompt_name"}, string(*flags.PromptName))
 	}
 	if flags.ReconnectTimeoutSeconds != nil {
-		setFlag([]string{"proxy", "reconnect_timeout_seconds"}, "--reconnect-timeout-seconds", *flags.ReconnectTimeoutSeconds)
+		setNestedValue(dst, []string{"proxy", "reconnect_timeout_seconds"}, *flags.ReconnectTimeoutSeconds)
 	}
 }
 
-func setNestedValue(dst map[string]any, parts []string, val any, prov keyProvenance, provenance map[string]keyProvenance) {
+func setNestedValue(dst map[string]any, parts []string, val any) {
 	cur := dst
 	for i := 0; i < len(parts)-1; i++ {
 		seg := parts[i]
@@ -389,8 +328,6 @@ func setNestedValue(dst map[string]any, parts []string, val any, prov keyProvena
 		cur = next
 	}
 	cur[parts[len(parts)-1]] = val
-	dotted := strings.Join(parts, ".")
-	provenance[dotted] = prov
 }
 
 func decodeAppConfig(merged map[string]any) (AppConfig, error) {
@@ -418,7 +355,7 @@ func decodeAppConfig(merged map[string]any) (AppConfig, error) {
 		cfg.Storage.Archive.Rules = []ArchiveRetentionRuleConfig{}
 	}
 
-	// Hydrate StorageBackendConfig.SqliteOptions vs RawOptions from merged map.
+	// Hydrate StorageBackendConfig.RawOptions from merged map.
 	if pluginsMap, ok := merged["plugins"].(map[string]any); ok {
 		if storageMap, ok := pluginsMap["storage"].(map[string]any); ok {
 			if backendsMap, ok := storageMap["backends"].(map[string]any); ok {
@@ -428,24 +365,8 @@ func decodeAppConfig(merged map[string]any) (AppConfig, error) {
 						continue
 					}
 					backend := cfg.Plugins.Storage.Backends[alias]
-					switch backend.Kind {
-					case "sqlite":
-						if optMap, ok := bMap["options"].(map[string]any); ok {
-							optYAML, err := yaml.Marshal(optMap)
-							if err != nil {
-								return AppConfig{}, &ConfigError{Reason: "failed to marshal sqlite options", Cause: err}
-							}
-							opts := SqliteBackendOptions{Synchronous: SqliteSynchronousFull}
-							if err := yaml.Unmarshal(optYAML, &opts); err != nil {
-								return AppConfig{}, &ConfigError{Reason: "failed to decode sqlite options", Cause: err}
-							}
-							backend.SqliteOptions = &opts
-						}
-					case "external":
-						if optMap, ok := bMap["options"].(map[string]any); ok {
-							backend.RawOptions = deepCopyMap(optMap)
-						}
-						backend.SqliteOptions = nil
+					if optMap, ok := bMap["options"].(map[string]any); ok {
+						backend.RawOptions = deepCopyMap(optMap)
 					}
 					cfg.Plugins.Storage.Backends[alias] = backend
 				}
@@ -454,145 +375,6 @@ func decodeAppConfig(merged map[string]any) (AppConfig, error) {
 	}
 
 	return cfg, nil
-}
-
-type legacyMapping struct {
-	legacyPath    string
-	canonicalPath string
-	isStorage     bool
-	applyLegacy   func(cfg *AppConfig) string
-	applyCanon    func(cfg *AppConfig, flags FlagOverrides)
-}
-
-var legacyMappings = []legacyMapping{
-	{
-		legacyPath:    "storage.db_path",
-		canonicalPath: "plugins.storage.backends.sqlite.options.db_path",
-		isStorage:     true,
-		applyLegacy: func(cfg *AppConfig) string {
-			b, ok := cfg.Plugins.Storage.Backends["sqlite"]
-			if !ok {
-				return "not applied because `plugins.storage.backends.sqlite` is not defined"
-			}
-			if b.Kind != "sqlite" || b.SqliteOptions == nil {
-				return "not applied because `plugins.storage.backends.sqlite` is overridden with `kind: external`"
-			}
-			opts := *b.SqliteOptions
-			opts.DBPath = cfg.Storage.DBPath
-			b.SqliteOptions = &opts
-			cfg.Plugins.Storage.Backends["sqlite"] = b
-			return ""
-		},
-		applyCanon: func(cfg *AppConfig, flags FlagOverrides) {
-			if opts := activeOrDefaultSqliteOptions(*cfg); opts != nil {
-				cfg.Storage.DBPath = opts.DBPath
-			} else if flags.DBPath != nil {
-				cfg.Storage.DBPath = *flags.DBPath
-			}
-		},
-	},
-	{
-		legacyPath:    "storage.busy_timeout_ms",
-		canonicalPath: "plugins.storage.backends.sqlite.options.busy_timeout_ms",
-		isStorage:     true,
-		applyLegacy: func(cfg *AppConfig) string {
-			b, ok := cfg.Plugins.Storage.Backends["sqlite"]
-			if !ok {
-				return "not applied because `plugins.storage.backends.sqlite` is not defined"
-			}
-			if b.Kind != "sqlite" || b.SqliteOptions == nil {
-				return "not applied because `plugins.storage.backends.sqlite` is overridden with `kind: external`"
-			}
-			opts := *b.SqliteOptions
-			opts.BusyTimeoutMs = cfg.Storage.BusyTimeoutMs
-			b.SqliteOptions = &opts
-			cfg.Plugins.Storage.Backends["sqlite"] = b
-			return ""
-		},
-		applyCanon: func(cfg *AppConfig, _ FlagOverrides) {
-			if opts := activeOrDefaultSqliteOptions(*cfg); opts != nil {
-				cfg.Storage.BusyTimeoutMs = opts.BusyTimeoutMs
-			}
-		},
-	},
-	{
-		legacyPath:    "storage.synchronous",
-		canonicalPath: "plugins.storage.backends.sqlite.options.synchronous",
-		isStorage:     true,
-		applyLegacy: func(cfg *AppConfig) string {
-			b, ok := cfg.Plugins.Storage.Backends["sqlite"]
-			if !ok {
-				return "not applied because `plugins.storage.backends.sqlite` is not defined"
-			}
-			if b.Kind != "sqlite" || b.SqliteOptions == nil {
-				return "not applied because `plugins.storage.backends.sqlite` is overridden with `kind: external`"
-			}
-			opts := *b.SqliteOptions
-			opts.Synchronous = cfg.Storage.Synchronous
-			b.SqliteOptions = &opts
-			cfg.Plugins.Storage.Backends["sqlite"] = b
-			return ""
-		},
-		applyCanon: func(cfg *AppConfig, _ FlagOverrides) {
-			if opts := activeOrDefaultSqliteOptions(*cfg); opts != nil {
-				cfg.Storage.Synchronous = opts.Synchronous
-			}
-		},
-	},
-	{
-		legacyPath:    "launch.sync_mux_title",
-		canonicalPath: "plugins.multiplexer.sync_title",
-		isStorage:     false,
-		applyLegacy: func(cfg *AppConfig) string {
-			cfg.Plugins.Multiplexer.SyncTitle = cfg.Launch.SyncMuxTitle
-			return ""
-		},
-		applyCanon: func(cfg *AppConfig, _ FlagOverrides) {
-			cfg.Launch.SyncMuxTitle = cfg.Plugins.Multiplexer.SyncTitle
-		},
-	},
-}
-
-func activeOrDefaultSqliteOptions(cfg AppConfig) *SqliteBackendOptions {
-	if b, ok := cfg.Plugins.Storage.Backends[cfg.Plugins.Storage.Backend]; ok && b.Kind == "sqlite" && b.SqliteOptions != nil {
-		return b.SqliteOptions
-	}
-	if b, ok := cfg.Plugins.Storage.Backends["sqlite"]; ok && b.Kind == "sqlite" && b.SqliteOptions != nil {
-		return b.SqliteOptions
-	}
-	return nil
-}
-
-func bridgeLegacyKeys(cfg AppConfig, provenance map[string]keyProvenance, flags FlagOverrides) (AppConfig, []ConfigWarning) {
-	out := cfg
-	out.Plugins.Storage.Backends = make(map[string]StorageBackendConfig, len(cfg.Plugins.Storage.Backends))
-	maps.Copy(out.Plugins.Storage.Backends, cfg.Plugins.Storage.Backends)
-
-	var warnings []ConfigWarning
-	for _, m := range legacyMappings {
-		legacyProv := provenance[m.legacyPath]
-		canonProv := provenance[m.canonicalPath]
-		var detail string
-		if legacyProv.rank > canonProv.rank {
-			detail = m.applyLegacy(&out)
-		} else {
-			m.applyCanon(&out, flags)
-		}
-		if legacyProv.rank > rankDefaults {
-			if detail == "" && m.isStorage {
-				if active, ok := out.Plugins.Storage.Backends[out.Plugins.Storage.Backend]; ok && active.Kind == "external" {
-					detail = fmt.Sprintf("active storage backend `%s` has `kind: external`, so SQLite-specific settings are not applied to it", out.Plugins.Storage.Backend)
-				}
-			}
-			warnings = append(warnings, ConfigWarning{
-				LegacyKey:    m.legacyPath,
-				CanonicalKey: m.canonicalPath,
-				Source:       legacyProv.label,
-				Detail:       detail,
-			})
-		}
-	}
-	return out, warnings
 }
 
 func deepCopyMap(m map[string]any) map[string]any {

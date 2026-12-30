@@ -19,16 +19,8 @@ server:
   # admin_token_file: "~/.config/agentelegraph/admin.token"
 
 storage:
-  # Path to the SQLite database file (WAL mode).
-  db_path: "~/.local/share/agentelegraph/broker.sqlite3"
-  # SQLite busy timeout in milliseconds when waiting for a write lock.
-  busy_timeout_ms: 5000
-  # SQLite PRAGMA synchronous durability mode (`full` for strict power-loss ACID durability, or `normal`).
-  synchronous: full
   # Path to the primary bbolt embedded key-value database file.
   bbolt_path: "~/.local/share/agentelegraph/broker.bbolt"
-  # Opt-in flag to automatically migrate an existing SQLite database into bbolt on startup.
-  auto_migrate_sqlite: false
   # Automatic archival and retention policy for terminal messages.
   archive:
     # Master toggle for automatic background archival of terminal messages.
@@ -131,8 +123,6 @@ launch:
   prompt_name: on-collision
   # Expands bare prompt input `<topic>` into `<cwd-basename>: <topic>` unless prefixed with `=`, containing `:`, or already starting with `<cwd-basename>`.
   name_shorthand: true
-  # Synchronizes `tmux` window title or OSC 2 terminal title with the resolved session name.
-  sync_mux_title: true
   # Skips startup `/agentelegraph register` prompt injection for Antigravity `on-demand` and `send-only` launches when `SessionStart` HTTP pre-registration is active.
   hook_pre_register: true
 
@@ -154,21 +144,15 @@ plugins:
   # Storage backend selection and named storage backend definitions.
   storage:
     # Active storage backend alias selected from `plugins.storage.backends`.
-    backend: sqlite
+    backend: bbolt
     # Named storage backend definitions keyed by alias.
     backends:
-      # Built-in zero-IPC SQLite persistence backend.
-      sqlite:
-        # Storage backend kind (`sqlite` for built-in SQLite, `external` for stdio JSON-RPC plugins).
-        kind: sqlite
-        # Built-in SQLite backend options.
-        options:
-          # Path to the SQLite database file (WAL mode).
-          db_path: "~/.local/share/agentelegraph/broker.sqlite3"
-          # SQLite busy timeout in milliseconds when waiting for a write lock.
-          busy_timeout_ms: 5000
-          # SQLite PRAGMA synchronous durability mode (`full` for strict power-loss ACID durability, or `normal`).
-          synchronous: full
+      # Built-in zero-IPC bbolt persistence backend.
+      bbolt:
+        # Storage backend kind (`bbolt` for built-in bbolt, `external` for stdio JSON-RPC plugins).
+        kind: bbolt
+        # Built-in bbolt backend options.
+        options: {}
   # Multiplexer plugin ordering, fallback behavior, and named plugin definitions.
   multiplexer:
     # Synchronizes the terminal or multiplexer title with the resolved session name.

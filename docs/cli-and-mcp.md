@@ -2,7 +2,7 @@
 
 ## Running and inspecting the broker
 
-Start the broker with its shipped defaults (`127.0.0.1:7337`, `/mcp`, WAL-mode SQLite):
+Start the broker with its shipped defaults (`127.0.0.1:7337`, `/mcp`, `bbolt` storage):
 
 ```bash
 agentelegraph serve
@@ -41,7 +41,7 @@ agentelegraph wait --timeout 0
 agentelegraph revoke <message_id>
 ```
 
-Cancel parked `wait` listeners on demand while leaving pending messages intact in SQLite (scoped cancellation requires `session_secret`, and `--all` requires an operator admin token configured via `server.admin_token_env` or `server.admin_token_file`):
+Cancel parked `wait` listeners on demand while leaving pending messages intact in `bbolt` (scoped cancellation requires `session_secret`, and `--all` requires an operator admin token configured via `server.admin_token_env` or `server.admin_token_file`):
 
 ```bash
 agentelegraph cancel-waiter <session_id> --secret "$AGENTELEGRAPH_SESSION_SECRET"
@@ -63,7 +63,7 @@ Alongside Streamable HTTP MCP at `server.mcp_path` (default `/mcp`), the broker 
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /healthz` | Liveness, SQLite readiness, active session count, pending message count, and channel subscriber count. |
+| `GET /healthz` | Liveness, `bbolt` store readiness, active session count, pending message count, and channel subscriber count. |
 | `POST /query` | Uniform read-only query endpoint across `sessions`, `messages`, `threads`, and `summary` views (`CommandEnvelope<QueryResponse>`, filtering sessions by `conversation_id` and projecting `conversation_id` / `metadata` when present; header auth required when `include_body: true` on `messages`). |
 | `POST /sessions/register` | Hook/wrapper session registration accepting optional `conversation_id`, bounded string `metadata`, and `include_recent_messages`. |
 | `GET /messages/{id}` | Authenticated single-message delivery and acknowledgment status scoped to `from_session` or `to_session` (header auth required). |
@@ -81,24 +81,8 @@ Every MCP tool returns a uniform `CommandEnvelope<T>` JSON payload carrying opti
 - **`query`:** Uniform read-only query tool accepting a flat `view` (`sessions`, `messages`, `threads`, or `summary`, defaulting to `sessions`), session globs and facets (`session_id`, `conversation_id`, `vendor`, `workspace`, `mode`, `status`, `exclude_self`, `ttl_seconds`), message filters (`from_session`, `to_session`, `thread_id`, `state`, `ack_state`, `ack_expired`, `min_age_seconds`, `max_age_seconds`, `created_after_ms`, `created_before_ms`), plus `group_by`, `sort`, `limit`, and `include_body`; returns `conversation_id` and `metadata` on session rows when present and never marks `pending` messages as `delivered`.
 - **`send`:** Persists a message to `to_session` (or multiple matching peers via `to_filter`—including `conversation_id` globs—with required `max_recipients` and optional `min_recipients`/`dry_run`), supports sender-scoped `idempotency_key` deduplication (single-recipient only), opt-in `require_ack` / `ack_timeout_seconds` crash-visible leases, delayed unread alerts via `notify_if_unread_after_seconds` (defaulting to `messages.default_unread_alert_after_seconds`, `0` for fire-and-forget), and single-call synchronous replies via `wait_reply_seconds`, enforces additive `policy.grants` when configured, rejects sender spoofing, immediately wakes any parked `wait` listener or Claude Code channel stream (completing a bounded `<= 50 ms` in-broker delivery handoff so immediately-consumed sends return `state: "delivered"` with zero `pending_outbound`), and triggers a configured `sessions.identities.<id>.wake_command` when the recipient is idle.
 - **`wait`:** Returns pending messages immediately (`timeout_seconds: 0`) or blocks until messages arrive or `timeout_seconds` expires (`-1` or omitted waits indefinitely) for the connection's bound session (or an explicit `session_id` + `session_secret` on a secondary connection), atomically marking returned messages delivered (and re-queueing expired pre-start `unacked`/`accepted` `require_ack` messages first when `messages.redeliver_on_ack_timeout` is enabled, never auto-requeueing `started` messages).
-- **`revoke`:** Cancels an unread pending message by `message_id` while preserving the audit record in SQLite.
+- **`revoke`:** Cancels an unread pending message by `message_id` while preserving the audit record in `bbolt`.
 - **`ack`:** Reports recipient acknowledgment progress (`accepted`, `started`, `finished`, `failed`) with an optional `note` (`<= 500` UTF-8 bytes) for `message_id`, atomically promoting a still-`pending` message (such as one pushed via MCP Channels) to `delivered` without draining other queued messages; on `require_ack` messages, `accepted` and `started` (including repeated heartbeats) renew `ack_deadline_at_ms`, while `finished` and `failed` clear it.
-
-## Breaking-change migration
-
-The consolidated six-tool MCP surface, uniform `POST /query` endpoint, and `agentelegraph query` CLI replace legacy read endpoints and verbose tool names with zero backwards-compatibility shims:
-
-| Surface | Legacy name | Consolidated replacement |
-| --- | --- | --- |
-| MCP tool | `list_sessions` | `query` (`view: "sessions"`) |
-| MCP tool | `send_message` | `send` |
-| MCP tool | `revoke_message` | `revoke` |
-| MCP tool | `wait_for_message` | `wait` |
-| MCP tool | `ack_message` | `ack` |
-| HTTP route | `GET /sessions` | `POST /query` (`{"view": "sessions"}`) |
-| HTTP route | `GET /messages` | `POST /query` (`{"view": "messages", ...}` with session auth headers) |
-| HTTP route | `GET /activity` | `POST /query` (`{"view": "messages", "include_body": false, ...}`) |
-| CLI subcommand | `agentelegraph sessions` / `agentelegraph list` | `agentelegraph query` (plus `messages`, `unread`, and `activity` shortcuts) |
 
 ## Configuration
 
@@ -117,14 +101,15 @@ Configuration layers merge in order:
 2. Optional system YAML (`/etc/agentelegraph/config.yaml`, or overridden by `AGENTELEGRAPH_SYSTEM_CONFIG` / `--system-config`).
 3. Sparse user overrides (`$XDG_CONFIG_HOME/agentelegraph/config.yaml`).
 4. Environment variables (`AGENTELEGRAPH__<SECTION>__<KEY>`).
-5. CLI flags (`--host`, `--port`, `--mcp-path`, `--storage-backend`, `--db-path`, `--ttl-seconds`, `--log-level`).
+5. CLI flags (`--host`, `--port`, `--mcp-path`, `--ttl-seconds`, `--log-level`).
 
 The auto-generated JSON Schema serialized in YAML (`config/schema.yaml`, also printed by `agentelegraph config schema`) enables live editor autocomplete, hover docs, and validation via `yaml-language-server`.
 
 ### Multi-bot reliability, policy, and networking sections
 
 - **`server`:** Configures `server.host` (loopback or private VPN IPv4/IPv6 address), `server.port`, `server.mcp_path`, `server.allowed_hosts` (additional allowed HTTP `Host` headers such as Tailscale MagicDNS hostnames), `server.allowed_origins` (fail-closed when empty), and opt-in `server.admin_token_env` / `server.admin_token_file` for `POST /waiters/cancel` with `all: true`; see [Networking](networking.md) for Tailscale and WireGuard topologies.
-- **`plugins`:** Configures canonical storage backends under `plugins.storage.backend` and `plugins.storage.backends.sqlite.options.{db_path,busy_timeout_ms,synchronous}`, plus multiplexer title synchronization under `plugins.multiplexer.{sync_title,fallback,order}` (legacy `storage.*` and `launch.sync_mux_title` keys remain deprecated compatibility bridges).
+- **`storage`:** Configures the embedded `bbolt` store (`storage.bbolt_path`) and automatic tiered compressed archive retention under `storage.archive.*`; see [Storage and tiered archive](storage-and-archive.md).
+- **`plugins`:** Configures multiplexer title synchronization under `plugins.multiplexer.{sync_title,fallback,order,plugins}`.
 - **`sessions.identities`:** Declares permanent named bot identities backed by `secret_env` or `secret_file` (never inline plaintext), optional `description`, `allow_takeover` (default `true`), `roles`, and operator-only idle wake settings (`wake_command` `argv` array, `wake_cooldown_seconds` default `30`, `wake_timeout_seconds` default `300`, and optional `wake_working_dir`).
 - **`messages`:** Configures `default_ack_timeout_seconds` (default `60`), opt-in `redeliver_on_ack_timeout` (default `false`), `max_delivery_attempts` (default `3`), `default_unread_alert_after_seconds` (default `300`, `0` disables broker-wide), and `unread_alert_poll_interval_ms` (default `1000`, which also polls expired `started` ack leases even when `default_unread_alert_after_seconds` is `0`); `query` and `messages` return up to `100` rows by default and allow `--limit` up to `1000`.
 - **`launch` and `hooks`:** Configure `launch.prompt_name` (`on-collision`), `launch.name_shorthand` (`true`), `launch.hook_pre_register` (`true`), `hooks.antigravity_pre_invocation_terminate` (`false`), and `hooks.antigravity_stop_repark` (`false`).
@@ -136,13 +121,9 @@ Example canonical sparse user configuration (`$XDG_CONFIG_HOME/agentelegraph/con
 server:
   allowed_hosts: ["broker.tailnet.ts.net"]
   admin_token_env: "AGENTELEGRAPH_ADMIN_TOKEN"
+storage:
+  bbolt_path: "~/.local/share/agentelegraph/broker.bbolt"
 plugins:
-  storage:
-    backends:
-      sqlite:
-        kind: sqlite
-        options:
-          synchronous: full
   multiplexer:
     sync_title: true
     fallback: osc2
@@ -155,15 +136,15 @@ See [Multi-bot workflows](multi-bot-workflows.md) for complete YAML examples and
 
 ### Storage durability and permissions
 
-The SQLite database runs in WAL mode with `PRAGMA foreign_keys = ON` and `PRAGMA synchronous = FULL` by default (`plugins.storage.backends.sqlite.options.synchronous: full`, configurable to `normal` for lower per-commit fsync latency).
-The database directory and file are restricted to the owning user (`u=rwx,go=` and `u=rw,go=`) on Unix.
+The embedded `bbolt` database (`storage.bbolt_path`, default `~/.local/share/agentelegraph/broker.bbolt`) commits every state transition atomically with shadow-page copy-on-write transactions and `fsync`, paired with automatic tiered `zstd`-compressed monthly archives under `storage.archive.dir`; see [Storage and tiered archive](storage-and-archive.md).
+The database directory and file are restricted to the owning user (`0700` and `0600`) on Unix.
 
 ### Display customization and piggybacked awareness footers
 
 Message prefixes, emoji denoters, separators, header underlines, card framing (`display.frame_body`), and adaptive rule widths (`display.rule_max_width` capped at 120 columns when terminal width is known, and `display.rule_fallback_width` defaulting to 80 columns when unknown) are configurable under `display` in `$XDG_CONFIG_HOME/agentelegraph/config.yaml`.
 Framed message cards preserve sender newlines verbatim without manual hard wrapping so terminals and chat harnesses wrap paragraphs naturally.
 Every authenticated broker command attaches optional `caller_awareness` data to `CommandEnvelope<T>` and appends a single compact awareness footer line when non-empty, giving callers synchronous visibility into still-pending outbound messages (before any timeout fires), mid-turn inbound unread counts, and one-time `resolved_outbound` closures for previously surfaced unread warnings.
-Whenever a pending outbound message is actually displayed in an `⏳ Unread outbound` footer or emitted as a fired `⏳ ❯` unread-timeout alert, the broker records `unread_surfaced_at` in SQLite and emits a one-time `caller_awareness.resolved_outbound` entry (`✅ Read: #<id> → <peer>[: <thread>] (after <duration>)` for delivered messages or `↩️ Revoked: #<id> → <peer>[: <thread>]` for revoked messages) on the sender's next broker command (including across broker restarts and even when `display.outbound_unread_footer` is `false`), while silently delivered messages that were never shown as unread emit zero read-receipt noise.
+Whenever a pending outbound message is actually displayed in an `⏳ Unread outbound` footer or emitted as a fired `⏳ ❯` unread-timeout alert, the broker records `unread_surfaced_at` in `bbolt` and emits a one-time `caller_awareness.resolved_outbound` entry (`✅ Read: #<id> → <peer>[: <thread>] (after <duration>)` for delivered messages or `↩️ Revoked: #<id> → <peer>[: <thread>]` for revoked messages) on the sender's next broker command (including across broker restarts and even when `display.outbound_unread_footer` is `false`), while silently delivered messages that were never shown as unread emit zero read-receipt noise.
 Structured `caller_awareness.pending_outbound` JSON reports unconsumed pending outbound messages immediately regardless of age so agents know right away when a peer is `idle`, `stale`, `on-demand`, or mid-turn, while `display.outbound_unread_min_age_seconds` (default `30`, overridable to `0`) gates only the rendered human-facing footer so `0s ago` noise does not clutter terminal output:
 
 | Config key | Default | Purpose |
@@ -216,6 +197,6 @@ Local coordinators and status-line tools inspect peers via `query` (`view: "sess
 ### Local privacy guardrails
 
 > [!IMPORTANT]
-> `conversation_id` and session `metadata` stay inside the local user-owned SQLite database (`0o600` file inside a `0o700` `$XDG_DATA_HOME` directory) served over loopback (`127.0.0.1` by default, or an explicitly configured private VPN per [Networking](networking.md)).
+> `conversation_id` and session `metadata` stay inside the local user-owned `bbolt` database (`0o600` file inside a `0o700` `$XDG_DATA_HOME` directory) served over loopback (`127.0.0.1` by default, or an explicitly configured private VPN per [Networking](networking.md)).
 > Broker `tracing` logs never dump arbitrary session `metadata` values or `session_secret` values at `INFO` level.
 > Never copy local conversation IDs, transcript paths, or home-directory paths into public git commits, pull requests, issues, or external logs.

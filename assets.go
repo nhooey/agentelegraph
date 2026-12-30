@@ -1,5 +1,5 @@
 // Package agentelegraph embeds shared tracked repository assets used by the Go
-// broker without duplicating tracked configuration, schema, migration, or skill files.
+// broker without duplicating tracked configuration, schema, or skill files.
 package agentelegraph
 
 import "embed"
@@ -13,11 +13,6 @@ var DefaultsYAML []byte
 //
 //go:embed config/schema.yaml
 var SchemaYAML []byte
-
-// MigrationsFS embeds the SQLite schema migrations under migrations/*.sql verbatim.
-//
-//go:embed migrations/*.sql
-var MigrationsFS embed.FS
 
 // EventSchemasFS embeds the Draft 2020-12 CloudEvents payload schemas under schemas/events/v1/*.schema.json.
 //

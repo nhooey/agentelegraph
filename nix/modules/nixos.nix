@@ -24,10 +24,6 @@ let
 
   cfg = config.services.agentelegraph;
   stateDir = "/var/lib/agentelegraph";
-  defaultDbPath = "${stateDir}/broker.sqlite3";
-  effectiveCfg = cfg // {
-    dbPath = if cfg.dbPath != null then cfg.dbPath else defaultDbPath;
-  };
   effectivePort = if cfg.port != null then cfg.port else 7337;
   federationEnabled = cfg.federation.mode != null && cfg.federation.mode != "disabled";
   effectiveLeafPort =
@@ -102,7 +98,7 @@ in
         StateDirectory = "agentelegraph";
         StateDirectoryMode = "0700";
         WorkingDirectory = stateDir;
-        ExecStart = utils.escapeSystemdExecArgs (common.mkProgramArguments effectiveCfg);
+        ExecStart = utils.escapeSystemdExecArgs (common.mkProgramArguments cfg);
         Restart = "on-failure";
         RestartSec = "1s";
         EnvironmentFile = mkIf (cfg.environmentFile != null) [ (toString cfg.environmentFile) ];

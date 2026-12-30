@@ -7,8 +7,8 @@ import (
 )
 
 // escapeNonWildcardGlobMeta escapes gobwas/glob metacharacters other than '*' and '?'
-// so GlobMatch matches Rust wildmatch 2 semantics exactly: '*' matches zero or more
-// runes including '/', '?' matches any single rune, and all other characters match literally.
+// so CompileGlob treats '*' as zero or more runes including '/', '?' as any single rune,
+// and all other characters literally.
 func escapeNonWildcardGlobMeta(pattern string) string {
 	var b strings.Builder
 	b.Grow(len(pattern))

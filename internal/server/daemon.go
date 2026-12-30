@@ -24,7 +24,6 @@ import (
 	"github.com/nhooey/agentelegraph/internal/natsfed"
 	"github.com/nhooey/agentelegraph/internal/storage/archive"
 	"github.com/nhooey/agentelegraph/internal/storage/bbolt"
-	"github.com/nhooey/agentelegraph/internal/storage/migrate"
 	"github.com/nhooey/agentelegraph/internal/storage/tiered"
 	"github.com/nhooey/agentelegraph/internal/tailnet"
 )
@@ -53,9 +52,9 @@ type DaemonOptions struct {
 	OnReady              func(addr net.Addr)
 }
 
-// RunDaemon starts the local agentelegraph broker daemon wired onto Plan 19's
-// TieredStore(BboltStore, ArchiveReader), running optional SQLite-to-bbolt auto-migration,
-// archive.Sweeper, AlertSweeper, and configured event-log sinks until ctx is cancelled.
+// RunDaemon starts the local agentelegraph broker daemon wired onto
+// TieredStore(BboltStore, ArchiveReader), running archive.Sweeper, AlertSweeper,
+// and configured event-log sinks until ctx is cancelled.
 func RunDaemon(ctx context.Context, cfg config.AppConfig) error {
 	return RunDaemonWithOptions(ctx, cfg, DaemonOptions{})
 }
@@ -71,23 +70,7 @@ func RunDaemonWithOptions(ctx context.Context, cfg config.AppConfig, opts Daemon
 	}
 	homeDir, _ := os.UserHomeDir()
 
-	// 1. Optional one-shot SQLite-to-bbolt auto-migration when configured.
-	migRes, err := migrate.AutoMigrateIfNeeded(cfg.Storage)
-	if err != nil {
-		return fmt.Errorf("auto-migrate sqlite to bbolt: %w", err)
-	}
-	if migRes.Migrated && migRes.Summary != nil {
-		logger.Info(
-			"migrated legacy SQLite database to bbolt",
-			"source", migRes.Summary.SourcePath,
-			"destination", migRes.Summary.DestinationPath,
-			"sessions", migRes.Summary.Sessions,
-			"messages", migRes.Summary.Messages,
-			"mcp_sessions", migRes.Summary.McpSessions,
-		)
-	}
-
-	// 2. Open active BboltStore and wrap with manifest-pruned ArchiveReader in TieredStore.
+	// 1. Open active BboltStore and wrap with manifest-pruned ArchiveReader in TieredStore.
 	bboltPath := config.ExpandTildePath(cfg.Storage.BboltPath, homeDir)
 	activeStore, err := bbolt.Open(bboltPath, nil)
 	if err != nil {

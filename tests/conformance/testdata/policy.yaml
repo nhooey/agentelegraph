@@ -5,7 +5,7 @@ server:
   admin_token_env: "__ADMIN_TOKEN_ENV__"
 
 storage:
-  db_path: "__DB_PATH__"
+  bbolt_path: "__BBOLT_PATH__"
 
 sessions:
   identities:

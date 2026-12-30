@@ -336,7 +336,7 @@ func ObserveState(ctx context.Context, cfg *RunConfig, desired DesiredSpec) Obse
 	runDirInfo, err := os.Stat(cfg.RunDir)
 	runDirExists := err == nil && runDirInfo.IsDir()
 
-	dbInfo, dbErr := os.Stat(desired.DBPath)
+	dbInfo, dbErr := os.Stat(desired.BboltPath)
 	dbExists := dbErr == nil && !dbInfo.IsDir()
 
 	launcherExists := false
@@ -435,18 +435,18 @@ func ObserveState(ctx context.Context, cfg *RunConfig, desired DesiredSpec) Obse
 		listenHTTP := SessionIsListening(httpSessions, p.SessionID)
 
 		peers[i] = PeerObserved{
-			Role:               p.Role,
-			SessionID:          p.SessionID,
-			WorkDirExists:      wdErr == nil && wdInfo.IsDir(),
-			ConfigReady:        cmErr == nil && !cmInfo.IsDir(),
-			PaneExists:         paneExists,
-			PaneAlive:          paneAlive,
-			PID:                proc.PID,
-			PIDAlive:           proc.PIDAlive,
-			PIDMatchesRun:      proc.PIDMatchesRun,
-			RegisteredInHTTP:   regHTTP,
-			ListeningInHTTP:    listenHTTP,
-			RegisteredInSQLite: regHTTP,
+			Role:              p.Role,
+			SessionID:         p.SessionID,
+			WorkDirExists:     wdErr == nil && wdInfo.IsDir(),
+			ConfigReady:       cmErr == nil && !cmInfo.IsDir(),
+			PaneExists:        paneExists,
+			PaneAlive:         paneAlive,
+			PID:               proc.PID,
+			PIDAlive:          proc.PIDAlive,
+			PIDMatchesRun:     proc.PIDMatchesRun,
+			RegisteredInHTTP:  regHTTP,
+			ListeningInHTTP:   listenHTTP,
+			RegisteredInStore: regHTTP,
 		}
 	}
 
@@ -458,7 +458,7 @@ func ObserveState(ctx context.Context, cfg *RunConfig, desired DesiredSpec) Obse
 		Workspace: ws,
 		Mux:       mux,
 		Broker:    brokerObs,
-		SQLite:    storeSummary,
+		Store:     storeSummary,
 		Peers:     peers,
 	}
 }

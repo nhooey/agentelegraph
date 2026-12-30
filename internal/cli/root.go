@@ -51,7 +51,7 @@ func ExitCode(err error) int {
 }
 
 // NewRootCmd constructs the complete `agentelegraph` Cobra command tree.
-// Additional subcommands (such as Plan 19's `migrate-sqlite`) can be attached via extraCmds.
+// Additional subcommands (such as `archive`) can be attached via extraCmds.
 func NewRootCmd(extraCmds ...*cobra.Command) *cobra.Command {
 	var rootOverrides ServeOverrides
 
@@ -80,7 +80,6 @@ func NewRootCmd(extraCmds ...*cobra.Command) *cobra.Command {
 
 	rootCmd.SetVersionTemplate("agentelegraph {{.Version}}\n")
 	rootOverrides.AddFlags(rootCmd.PersistentFlags())
-	// Match Rust clap's `-V` / `--version` shorthand.
 	rootCmd.Flags().BoolP("version", "V", false, "Print version")
 
 	rootCmd.AddCommand(
@@ -136,9 +135,6 @@ func runServe(parentCtx context.Context, overrides *ServeOverrides) error {
 	effective, err := config.LoadFromEnvironment(cfgPath, overrides.ToFlagOverrides())
 	if err != nil {
 		return fmt.Errorf("config error: %w", err)
-	}
-	for _, w := range effective.Warnings {
-		fmt.Fprintf(os.Stderr, "config warning: %s\n", w.String())
 	}
 
 	if parentCtx == nil {

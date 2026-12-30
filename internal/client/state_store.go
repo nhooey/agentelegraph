@@ -21,7 +21,6 @@ const (
 	StateRecordSchemaVersion uint32 = 1
 
 	locksSubdir               = ".locks"
-	maxLegacyFallbackStemLen  = 240
 	maxSanitizedStemPrefixLen = 128
 )
 
@@ -148,8 +147,8 @@ func FNV1a64(parts ...[]byte) uint64 {
 	return h
 }
 
-// FNV1a128 computes a deterministic 128-bit FNV-1a hash returned as a 32-char lowercase hex string,
-// matching Rust's fnv1a_128 over slices separated by 0x00.
+// FNV1a128Hex computes a deterministic 128-bit FNV-1a hash returned as a 32-char lowercase hex string
+// over parts separated by 0x00.
 func FNV1a128Hex(parts ...[]byte) string {
 	// 128-bit FNV-1a offset basis = 0x6c62272e07bb0142_62b821756295c58d
 	// 128-bit FNV-1a prime        = 0x0000000001000000_000000000000013b
@@ -189,31 +188,7 @@ func isSafeFilenameByte(b byte) bool {
 		b == '-' || b == '_' || b == '.'
 }
 
-// LegacySanitizeFilenameComponent replaces unsafe characters with '_' without hash disambiguation.
-func LegacySanitizeFilenameComponent(raw string) (string, bool) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return "", false
-	}
-	var b strings.Builder
-	b.Grow(len(trimmed))
-	for i := 0; i < len(trimmed); i++ {
-		ch := trimmed[i]
-		if isSafeFilenameByte(ch) {
-			b.WriteByte(ch)
-		} else {
-			b.WriteByte('_')
-		}
-	}
-	out := b.String()
-	if out == "." || out == ".." || strings.Trim(out, ".") == "" {
-		return "", false
-	}
-	return out, true
-}
-
-// SanitizeFilenameComponent produces a collision-resistant, path-traversal-safe filename stem
-// matching Rust's util::xdg::sanitize_filename_component.
+// SanitizeFilenameComponent produces a collision-resistant, path-traversal-safe filename stem.
 func SanitizeFilenameComponent(raw string) (string, bool) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -323,20 +298,6 @@ type SessionCredentialRecord struct {
 	UpdatedAtMs   int64   `json:"updated_at_ms"`
 }
 
-// UnmarshalJSON defaults missing schema_version to StateRecordSchemaVersion for legacy JSON compatibility.
-func (r *SessionCredentialRecord) UnmarshalJSON(data []byte) error {
-	type alias SessionCredentialRecord
-	var aux alias
-	if err := json.Unmarshal(data, &aux); err != nil {
-		return err
-	}
-	if aux.SchemaVersion == 0 {
-		aux.SchemaVersion = StateRecordSchemaVersion
-	}
-	*r = SessionCredentialRecord(aux)
-	return nil
-}
-
 // CredentialUpdate is a partial update merged into an existing SessionCredentialRecord.
 type CredentialUpdate struct {
 	SessionID     string
@@ -414,19 +375,6 @@ func EntryPath(dir, key string) (string, bool) {
 	return filepath.Join(dir, stem+".json"), true
 }
 
-// LegacyEntryPath resolves the legacy unsuffixed JSON path <dir>/<legacyStem>.json when different.
-func LegacyEntryPath(dir, key string) (string, bool) {
-	primary, ok := SanitizeFilenameComponent(key)
-	if !ok {
-		return "", false
-	}
-	legacy, ok := LegacySanitizeFilenameComponent(key)
-	if !ok || legacy == primary || len(legacy) > maxLegacyFallbackStemLen {
-		return "", false
-	}
-	return filepath.Join(dir, legacy+".json"), true
-}
-
 func lockFilePath(dir, stem string) string {
 	return filepath.Join(dir, locksSubdir, stem+".lock")
 }
@@ -480,29 +428,21 @@ func (l *fileLock) unlock() {
 	_ = l.file.Close()
 }
 
-func readJSONWithLegacyFallback[T any](dir, stem, key string) (T, bool) {
+func readJSONFile[T any](dir, stem string) (T, bool) {
 	var zero T
 	primary := filepath.Join(dir, stem+".json")
-	if raw, err := os.ReadFile(primary); err == nil {
-		var parsed T
-		if json.Unmarshal(raw, &parsed) == nil {
-			return parsed, true
-		}
+	raw, err := os.ReadFile(primary)
+	if err != nil {
 		return zero, false
 	}
-	if legacy, ok := LegacyEntryPath(dir, key); ok {
-		if raw, err := os.ReadFile(legacy); err == nil {
-			var parsed T
-			if json.Unmarshal(raw, &parsed) == nil {
-				return parsed, true
-			}
-		}
+	var parsed T
+	if json.Unmarshal(raw, &parsed) != nil {
+		return zero, false
 	}
-	return zero, false
+	return parsed, true
 }
 
-// ReadLockedJSON reads a JSON state entry for key under dir with a shared advisory lock
-// and legacy unsuffixed filename fallback.
+// ReadLockedJSON reads a JSON state entry for key under dir with a shared advisory lock.
 func ReadLockedJSON[T any](dir, key string) (T, bool) {
 	var zero T
 	stem, ok := SanitizeFilenameComponent(key)
@@ -511,7 +451,7 @@ func ReadLockedJSON[T any](dir, key string) (T, bool) {
 	}
 	lock := acquireSharedLockIfExists(dir, stem)
 	defer lock.unlock()
-	return readJSONWithLegacyFallback[T](dir, stem, key)
+	return readJSONFile[T](dir, stem)
 }
 
 // WriteLockedJSON atomically writes value as pretty JSON (0o600 in 0o700 dir) under an exclusive lock.
@@ -550,7 +490,7 @@ func UpdateLockedJSON[T any](dir, key string, mutate func(existing *T) *T) (*T, 
 	defer lock.unlock()
 
 	var existingPtr *T
-	if existing, found := readJSONWithLegacyFallback[T](dir, stem, key); found {
+	if existing, found := readJSONFile[T](dir, stem); found {
 		existingPtr = &existing
 	}
 	updated := mutate(existingPtr)

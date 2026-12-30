@@ -22,8 +22,7 @@ import (
 )
 
 const (
-	envBin       = "AGENTELEGRAPH_BIN"
-	envOracleBin = "AGENTELEGRAPH_ORACLE_BIN"
+	envBin = "AGENTELEGRAPH_BIN"
 
 	testAdminTokenEnv = "AGENTELEGRAPH_TEST_ADMIN_TOKEN"
 	testAdminTokenVal = "conformance-admin-token-001"
@@ -47,28 +46,6 @@ func binaryPath(t *testing.T) string {
 		t.Fatalf("stat AGENTELEGRAPH_BIN %q: %v", abs, err)
 	}
 	return abs
-}
-
-func oracleBinaryPath(t *testing.T) string {
-	t.Helper()
-	p := strings.TrimSpace(os.Getenv(envOracleBin))
-	if p == "" {
-		return ""
-	}
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		t.Fatalf("resolve AGENTELEGRAPH_ORACLE_BIN %q: %v", p, err)
-	}
-	if _, err := os.Stat(abs); err != nil {
-		t.Fatalf("stat AGENTELEGRAPH_ORACLE_BIN %q: %v", abs, err)
-	}
-	return abs
-}
-
-func isGoBinary(t *testing.T, bin string) bool {
-	t.Helper()
-	// Go binaries expose the tiered archive CLI subcommand (absent in pre-0.5.0 Rust binaries).
-	return exec.Command(bin, "archive", "--help").Run() == nil
 }
 
 func freeTCPPort(t *testing.T) int {
@@ -149,7 +126,6 @@ type brokerProcess struct {
 	port       int
 	baseURL    string
 	configPath string
-	dbPath     string
 	bboltPath  string
 	rootDir    string
 	cmd        *exec.Cmd
@@ -165,7 +141,6 @@ type startBrokerOptions struct {
 	Fixture      string
 	Port         int
 	RootDir      string
-	DBPath       string
 	BboltPath    string
 	ExtraPairs   []string
 	ExtraEnv     map[string]string
@@ -186,16 +161,11 @@ func startBroker(t *testing.T, opts startBrokerOptions) *brokerProcess {
 	if port == 0 {
 		port = freeTCPPort(t)
 	}
-	dbPath := opts.DBPath
-	if dbPath == "" {
-		dbPath = filepath.Join(root, "state", "broker.sqlite3")
-	}
 	bboltPath := opts.BboltPath
 	if bboltPath == "" {
 		bboltPath = filepath.Join(root, "state", "broker.bbolt")
 	}
 	archiveDir := filepath.Join(root, "state", "archive")
-	_ = os.MkdirAll(filepath.Dir(dbPath), 0o700)
 	_ = os.MkdirAll(filepath.Dir(bboltPath), 0o700)
 
 	fixture := opts.Fixture
@@ -205,7 +175,6 @@ func startBroker(t *testing.T, opts startBrokerOptions) *brokerProcess {
 
 	pairs := []string{
 		"__PORT__", strconv.Itoa(port),
-		"__DB_PATH__", dbPath,
 		"__BBOLT_PATH__", bboltPath,
 		"__ARCHIVE_DIR__", archiveDir,
 		"__ADMIN_TOKEN_ENV__", testAdminTokenEnv,
@@ -243,7 +212,6 @@ func startBroker(t *testing.T, opts startBrokerOptions) *brokerProcess {
 		port:       port,
 		baseURL:    fmt.Sprintf("http://127.0.0.1:%d", port),
 		configPath: cfgPath,
-		dbPath:     dbPath,
 		bboltPath:  bboltPath,
 		rootDir:    root,
 		cmd:        cmd,

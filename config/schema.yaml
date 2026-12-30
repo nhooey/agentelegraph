@@ -401,7 +401,7 @@ $defs:
         type: boolean
     additionalProperties: false
   LaunchConfig:
-    description: Launch UX and multiplexer title synchronization configuration.
+    description: Launch UX configuration.
     type: object
     properties:
       hook_pre_register:
@@ -413,9 +413,6 @@ $defs:
       prompt_name:
         description: Controls when `agentelegraph launch` prompts on `/dev/tty` for a session name.
         $ref: '#/$defs/PromptNamePolicy'
-      sync_mux_title:
-        description: Synchronizes `tmux` window title or OSC 2 terminal title with the resolved session name.
-        type: boolean
     additionalProperties: false
   LogLevel:
     description: Tracing filter level for broker logs written to stderr.
@@ -738,33 +735,6 @@ $defs:
         format: uint64
         minimum: 1
     additionalProperties: false
-  SqliteBackendOptions:
-    description: Built-in SQLite storage backend options under `plugins.storage.backends.<alias>.options`.
-    type: object
-    properties:
-      busy_timeout_ms:
-        description: SQLite busy timeout in milliseconds when waiting for a write lock (>= 1).
-        type: integer
-        format: uint64
-        minimum: 1
-      db_path:
-        description: Path to the WAL-mode SQLite database file (absolute path, "~/"-prefixed path, or ":memory:").
-        type: string
-        minLength: 1
-      synchronous:
-        description: SQLite `PRAGMA synchronous` durability mode (`full` or `normal`).
-        $ref: '#/$defs/SqliteSynchronous'
-        default: full
-    additionalProperties: false
-  SqliteSynchronous:
-    description: SQLite `PRAGMA synchronous` durability mode for WAL-mode persistence.
-    oneOf:
-    - description: Strict power-loss ACID durability (`PRAGMA synchronous = FULL`).
-      type: string
-      const: full
-    - description: Faster WAL commits with crash safety against process exit (`PRAGMA synchronous = NORMAL`).
-      type: string
-      const: normal
   StartupMode:
     description: Startup policy for long-lived supervised external plugins.
     oneOf:
@@ -849,15 +819,17 @@ $defs:
   StorageBackendConfig:
     description: Named storage backend definition under `plugins.storage.backends.<alias>`.
     anyOf:
-    - description: Built-in zero-IPC SQLite persistence backend.
+    - description: Built-in zero-IPC bbolt persistence backend.
       type: object
       properties:
         kind:
           type: string
-          const: sqlite
+          const: bbolt
         options:
-          description: Built-in SQLite backend options.
-          $ref: '#/$defs/SqliteBackendOptions'
+          description: Built-in bbolt backend options.
+          type: object
+          additionalProperties: true
+          default: {}
       additionalProperties: false
     - description: Out-of-process stdio JSON-RPC 2.0 storage plugin.
       type: object
@@ -966,25 +938,10 @@ $defs:
     properties:
       archive:
         $ref: '#/$defs/StorageArchiveConfig'
-      auto_migrate_sqlite:
-        description: Opt-in flag to automatically migrate an existing SQLite database into bbolt on startup.
-        type: boolean
       bbolt_path:
         description: Path to the primary bbolt embedded key-value database file.
         type: string
         minLength: 1
-      busy_timeout_ms:
-        description: SQLite busy timeout in milliseconds when waiting for a write lock (>= 1).
-        type: integer
-        format: uint64
-        minimum: 1
-      db_path:
-        description: Path to the WAL-mode SQLite database file (absolute path, "~/"-prefixed path, or ":memory:").
-        type: string
-        minLength: 1
-      synchronous:
-        description: SQLite `PRAGMA synchronous` durability mode (`full` or `normal`).
-        $ref: '#/$defs/SqliteSynchronous'
     additionalProperties: false
   StoragePluginDomainConfig:
     description: Storage plugin domain configuration under `plugins.storage`.

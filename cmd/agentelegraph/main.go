@@ -9,7 +9,7 @@ import (
 )
 
 func main() {
-	if err := cli.Execute(newMigrateSqliteCmd(), newArchiveCmd()); err != nil {
+	if err := cli.Execute(newArchiveCmd()); err != nil {
 		if msg := err.Error(); msg != "" {
 			fmt.Fprintf(os.Stderr, "error: %s\n", msg)
 		}

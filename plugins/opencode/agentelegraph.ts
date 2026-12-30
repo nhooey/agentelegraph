@@ -371,7 +371,7 @@ export function planMuxTitleCommands(title: string): PlannedMuxCommand[] {
   if (
     !trimmed ||
     !parseEnvBool(
-      ["AGENTELEGRAPH_LAUNCH_SYNC_MUX_TITLE", "AGENTELEGRAPH__LAUNCH__SYNC_MUX_TITLE"],
+      ["AGENTELEGRAPH__PLUGINS__MULTIPLEXER__SYNC_TITLE"],
       true,
     )
   ) {
