@@ -24,7 +24,7 @@ let
     ];
   };
 
-  version = "0.3.0";
+  version = "0.5.0";
   vendorHash = "sha256-EvBg7WjDjc3y+JhRI4XsNByuee2msn7M+pVjUCgaZAs=";
 
   tsOmitTags = [
