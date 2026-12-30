@@ -1,41 +1,16 @@
-# Project plans
+# Plans
 
-This directory holds version-controlled declarative plan graphs under `plans/<plan>/`, ordered with zero-padded prefixes in ideal implementation order.
-Each plan organizes work by domain rather than by task kind, keeping observed reality, timeless desired invariants, and concrete transition steps inside each node.
+Active multi-step plans for `agentelegraph` live under `plans/` as domain-first Markdown graphs ordered with zero-padded prefixes when sequencing matters.
+Run `plans status` for rollups and `plans ready` for unblocked work waves.
 
 ## Active plans
 
-| Plan | Ownership boundary |
-| --- | --- |
-| [06 Plugin runtime and config](06%20Plugin%20runtime%20and%20config/_0-overview.md) | General stdio JSON-RPC 2.0 / NDJSON wire contract and supervision (`plugin-wire-runtime`, introduced alongside the first consumer in Plan `07`/`08`), layered `plugins:` YAML validation over `cli-plugin-config`, and base `services.agentelegraph.plugins` Nix module wiring. |
-| [07 Multiplexer plugins](07%20Multiplexer%20plugins/_0-overview.md) | Bidirectional `multiplexer/*` capability contract (`detect`, `set_title`, optional `notify` and `status_badge`), bundled `tmux` plugin replacing hardcoded core/OpenCode invocations, `agentelegraph plugin verify` multiplexer conformance, and Nix module wiring. |
-| [08 Storage plugins](08%20Storage%20plugins/_0-overview.md) | `storage/*` capability contract aligned with the complete `BrokerStore` surface (`mcp_sessions`, uniform `query`/`caller_awareness`, unread alerts, session `conversation_id`/`metadata`, and multi-bot reliability/observability), async `StorageBackend` boundary with built-in `bbolt`, supervised `ExternalPluginStore`, storage conformance and differential property suite, Nix module wiring, and external plugin authoring guide. |
-| [09 Long-tail verification and formal methods](09%20Long-tail%20verification%20and%20formal%20methods/_0-overview.md) | Independent pick-and-choose deep verification investments placed intentionally last: protocol state-machine models, seeded virtual-clock Deterministic Simulation Testing, mutation testing in `devshells.analysis`, and fixture-based skill/hook evals. |
-| [11 Programmatic and low-turn messaging](11%20Programmatic%20and%20low-turn%20messaging/_0-overview.md) | Programmatic hook pre-registration, race-free reconnect proxying (`agentelegraph mcp-proxy`), single-call synchronous replies (`wait_reply_seconds`) and CLI fast paths, zero-echo programmatic rendering, multi-driver `PushChannelRegistry` with App sidecar bridge, and upstream-gated `antigravity-native-push-delivery`. |
-| [15 xAI Grok support and README restructure](15%20xAI%20Grok%20support%20and%20README%20restructure/_0-overview.md) | Preparatory setup, launch, credential, and lifecycle-hook refactorings, Day-1 xAI Grok Build CLI (`grok`) and Agents Window desktop support, a restructured `README.md` and vendor-grouped CLI/Desktop capabilities matrix with explicit networking and wakeup boundaries, and smoke-gated Phase 2 Grok lifecycle hooks, Nix permissions, and E2E coverage. |
+| Plan | Kind | Essence |
+| --- | --- | --- |
+| [11 Programmatic and low-turn messaging](11%20Programmatic%20and%20low-turn%20messaging/_0-overview.md) | Protocol / UX | Track low-turn registration, reconnect proxying, CLI fast paths, programmatic rendering, and the remaining upstream-gated Antigravity native push delivery compromise. |
+| [15 xAI Grok support and README restructure](15%20xAI%20Grok%20support%20and%20README%20restructure/_0-overview.md) | Feature / docs | Add Grok Build CLI and Agents Window desktop support alongside data-driven harness seams and a restructured vendor-grouped capabilities matrix. |
 
-## Portfolio dependency map
+## Boundaries & cross-plan order
 
-Plugin infrastructure (`06`–`07`) converges on `08 Storage plugins`, `09 Long-tail verification and formal methods` holds independent deeper verification leaves, `11 Programmatic and low-turn messaging` tracks the remaining upstream-gated native push delivery compromise, and `15 xAI Grok support and README restructure` runs independently:
-
-```mermaid
-flowchart LR
-  p06["06 Plugin runtime and config"]
-  p07["07 Multiplexer plugins"]
-  p08["08 Storage plugins"]
-  p09["09 Long-tail verification and formal methods"]
-  p11["11 Programmatic and low-turn messaging"]
-  p15["15 xAI Grok support and README restructure"]
-
-  p06 --> p07
-  p06 --> p08
-```
-
-## CLI commands
-
-```bash
-plans [-C <dir>] check  [plan] [--plans <dir>] [--json] [--stale]     # validate schema, links, lifecycle, order, cycles, and staleness
-plans [-C <dir>] ready  [plan] [--plans <dir>] [--json]               # group unblocked transitions into parallel waves
-plans [-C <dir>] status [plan] [--open] [--stale] [--plans <dir>] [--json] # render portfolio totals and domain rollups
-plans [-C <dir>] graph  [plan] [--plans <dir>] [--format mermaid|dot] # export the cross-plan dependency DAG
-```
+- **11 Programmatic and low-turn messaging:** Owns low-turn hook/proxy messaging paths and the upstream-gated `antigravity-native-push-delivery` compromise.
+- **15 xAI Grok support and README restructure:** Runs independently from Plan `11` and owns xAI Grok CLI/Desktop support plus the `README.md` / `docs/harnesses.md` capabilities restructure.
