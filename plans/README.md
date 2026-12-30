@@ -13,7 +13,6 @@ Each plan organizes work by domain rather than by task kind, keeping observed re
 | [09 Long-tail verification and formal methods](09%20Long-tail%20verification%20and%20formal%20methods/_0-overview.md) | Independent pick-and-choose deep verification investments placed intentionally last: adding `crates/agentelegraph-core` to the existing Cargo workspace, embedded `stateright` protocol models, seeded virtual-clock Deterministic Simulation Testing (reusing `src/broker/clock.rs`), and targeted `cargo-mutants` in `devshells.analysis` plus fixture-based skill/hook evals. |
 | [11 Programmatic and low-turn messaging](11%20Programmatic%20and%20low-turn%20messaging/_0-overview.md) | Programmatic hook pre-registration, race-free reconnect proxying (`agentelegraph mcp-proxy`), single-call synchronous replies (`wait_reply_seconds`) and CLI fast paths, zero-echo programmatic rendering, multi-driver `PushChannelRegistry` with App sidecar bridge, and upstream-gated `antigravity-native-push-delivery`. |
 | [15 xAI Grok support and README restructure](15%20xAI%20Grok%20support%20and%20README%20restructure/_0-overview.md) | Preparatory setup, launch, credential, and lifecycle-hook refactorings, Day-1 xAI Grok Build CLI (`grok`) and Agents Window desktop support, a restructured `README.md` and vendor-grouped CLI/Desktop capabilities matrix with explicit networking and wakeup boundaries, and smoke-gated Phase 2 Grok lifecycle hooks, Nix permissions, and E2E coverage. |
-| [19 bbolt storage and tiered archive](19%20bbolt%20storage%20and%20tiered%20archive/_0-overview.md) | Embedded `go.etcd.io/bbolt` active store replacing Go's runtime `modernc.org/sqlite` backend behind `BrokerStore`, paired with a one-time `broker.sqlite3` (`0001`–`0017`) importer, a flexible retention and monthly archive engine, transparent merged read queries, and downstream-agnostic archive `status`/`run`/`export`/`purge` commands. |
 
 ## SQLite migration reservations
 
@@ -22,11 +21,10 @@ Every active plan reserves non-overlapping sequential migration numbers after la
 | Migration(s) | Owner | Purpose |
 | --- | --- | --- |
 | `0001`–`0017` | Landed (`master`) | Initial schema, `mode`, `revoked` status, `mcp_sessions`, `exited_at_ms`, idempotency keys (`0007`), message history indexes (`0008`), ack status (`0009`), ack leases (`0010`), state-prefixed/`created_at` query indexes (`0011`), unread-timeout alert timestamps and partial index (`0012`), session `conversation_id`/`metadata_json` columns and index (`0013`), ack-expiry alert timestamps plus updated partial lease indexes (`0014`), monotonic `session_epoch` ownership binding on `sessions` and `mcp_sessions` (`0015`), `unread_surfaced_at_ms`/`unread_resolved_notified_at_ms` columns plus partial index for one-time closed-loop resolution of surfaced unread outbound messages (`0016`), and `messages` FK relaxation, `queued_for_peer` delivery state, `(origin_node, envelope_id)` correlation/deduplication columns, and `federation_outbox` queue table with retry indexes (`0017`). |
-| None (reads `0001`–`0017` on one-time import) | [19 bbolt storage and tiered archive](19%20bbolt%20storage%20and%20tiered%20archive/_0-overview.md) | Replaces Go's runtime SQLite store with embedded `go.etcd.io/bbolt` plus monthly compressed archive partitions while confining `modernc.org/sqlite` strictly to a one-time `broker.sqlite3` (`0001`–`0017`) importer. |
 
 ## Portfolio dependency map
 
-Plugin infrastructure (`06`–`07`) converges on `08 Storage plugins`, `09 Long-tail verification and formal methods` holds independent deeper verification leaves, `11 Programmatic and low-turn messaging` tracks the remaining upstream-gated native push delivery compromise, `15 xAI Grok support and README restructure` runs independently with zero SQLite schema migrations, and `19 bbolt storage and tiered archive` builds on the landed Go pure core and `BrokerStore` contract to replace Go's runtime SQLite store with `bbolt` plus tiered archiving:
+Plugin infrastructure (`06`–`07`) converges on `08 Storage plugins`, `09 Long-tail verification and formal methods` holds independent deeper verification leaves, `11 Programmatic and low-turn messaging` tracks the remaining upstream-gated native push delivery compromise, and `15 xAI Grok support and README restructure` runs independently with zero SQLite schema migrations:
 
 ```mermaid
 flowchart LR
@@ -36,7 +34,6 @@ flowchart LR
   p09["09 Long-tail verification and formal methods"]
   p11["11 Programmatic and low-turn messaging"]
   p15["15 xAI Grok support and README restructure"]
-  p19["19 bbolt storage and tiered archive"]
 
   p06 --> p07
   p06 --> p08
