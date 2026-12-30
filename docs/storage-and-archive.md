@@ -44,7 +44,7 @@ Once `broker.bbolt` exists, subsequent restarts skip auto-migration automaticall
 
 ## Archive retention policy
 
-When `storage.archive.enabled` is `true`, a background sweeper runs every `storage.archive.sweep_interval` and executes a strict two-phase archival cycle: it first seals and fsyncs eligible terminal messages into monthly gzip-compressed JSONL partitions (`YYYY-MM.jsonl.gz`) with sidecar JSON manifests (`YYYY-MM.manifest.json`), and only then deletes those sealed message IDs from `broker.bbolt`.
+When `storage.archive.enabled` is `true`, a background sweeper runs every `storage.archive.sweep_interval` and executes a strict two-phase archival cycle: it first seals and fsyncs eligible terminal messages into monthly `zstd`-compressed NDJSON partitions (`YYYY-MM.ndjson.zst`) with sidecar JSON manifests (`YYYY-MM.meta.json`), and only then deletes those sealed message IDs from `broker.bbolt`.
 Live or in-flight messages (such as `pending`, `queued_for_peer`, or unacknowledged `require_ack` messages) and messages younger than `storage.archive.min_age` are never archived.
 
 ### Configuration defaults
@@ -54,7 +54,7 @@ Live or in-flight messages (such as `pending`, `queued_for_peer`, or unacknowled
 | `storage.bbolt_path` | Path to the active `bbolt` database file. | `~/.local/share/agentelegraph/broker.bbolt` |
 | `storage.auto_migrate_sqlite` | Run one-shot SQLite migration on startup when `broker.bbolt` is absent. | `false` |
 | `storage.archive.enabled` | Master toggle for background archival sweeps. | `true` |
-| `storage.archive.dir` | Directory holding monthly `.jsonl.gz` partitions and `.manifest.json` sidecars. | `~/.local/share/agentelegraph/archive` |
+| `storage.archive.dir` | Directory holding monthly `.ndjson.zst` partitions and `.meta.json` sidecars. | `~/.local/share/agentelegraph/archive` |
 | `storage.archive.include_in_queries` | Include archived partitions in `POST /query` and `GET /messages/{id}` by default. | `true` |
 | `storage.archive.min_age` | Minimum age safety floor before any terminal message is eligible for archival. | `"24h"` |
 | `storage.archive.max_age` | Age threshold triggering time-based archival (supports `d` day suffix). | `"30d"` |
