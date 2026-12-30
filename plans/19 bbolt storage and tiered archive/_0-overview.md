@@ -44,7 +44,7 @@ Confine `modernc.org/sqlite` strictly to a one-time `broker.sqlite3` (`0001`–`
 ### Non-Goals
 
 - **External stdio JSON-RPC storage plugins:** Owned by [08 Storage plugins](../08%20Storage%20plugins/_0-overview.md).
-- **Embedded NATS JetStream federation, `tsnet`, MCP server, CLI hooks, and Rust cutover gate:** Owned by [18 Go single-binary rewrite with NATS, tsnet, and event log](../18%20Go%20single-binary%20rewrite%20with%20NATS,%20tsnet,%20and%20event%20log/_0-overview.md).
+- **Embedded NATS JetStream federation, `tsnet`, MCP server, CLI hooks, and Rust cutover gate:** Landed on `master` in the Go single-binary rewrite.
 - **External audit database adapters, remote object-storage uploaders (S3/GCS), or consumer-specific ingestion schemas:** The archive store and `archive export` remain strictly local and downstream-agnostic.
 - **Archiving live or non-terminal broker state:** Active sessions, `pending` or `queued_for_peer` messages, and unacknowledged `require_ack` leases remain exclusively in the active `bbolt` store.
 
