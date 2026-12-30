@@ -240,11 +240,11 @@ func runMockRoundTripHop(
 		return RoundTripTiming{}, err
 	}
 
-	pingCount, err := CountMatchingMessages(ctx, c, sender.SessionID, receiver.SessionID, "delivered", pingSubstr)
+	pingCount, err := CountMatchingMessages(ctx, c, cfg.RunDir, sender.SessionID, receiver.SessionID, "delivered", pingSubstr)
 	if err != nil {
 		return RoundTripTiming{}, RuntimeErr("query delivered ping: %v", err)
 	}
-	pongCount, err := CountMatchingMessages(ctx, c, receiver.SessionID, sender.SessionID, "delivered", pongSubstr)
+	pongCount, err := CountMatchingMessages(ctx, c, cfg.RunDir, receiver.SessionID, sender.SessionID, "delivered", pongSubstr)
 	if err != nil {
 		return RoundTripTiming{}, RuntimeErr("query delivered pong: %v", err)
 	}
@@ -252,7 +252,7 @@ func runMockRoundTripHop(
 		return RoundTripTiming{}, RuntimeErr("broker verification failed for hop (%s<->%s): ping=%d pong=%d", sender.Role, receiver.Role, pingCount, pongCount)
 	}
 
-	pingDel, pongDel, turnAround := ExtractRoundTripTimings(ctx, c, sender.SessionID, receiver.SessionID, pingSubstr, pongSubstr)
+	pingDel, pongDel, turnAround := ExtractRoundTripTimings(ctx, c, cfg.RunDir, sender.SessionID, receiver.SessionID, pingSubstr, pongSubstr)
 	return RoundTripTiming{
 		FromRole:             sender.Role,
 		ToRole:               receiver.Role,
@@ -284,8 +284,8 @@ func runLiveRoundTripHop(
 	pingSubstr := pingWord + " " + hopNonce
 	pongSubstr := pongWord + " " + hopNonce
 	for {
-		pingCount, _ := CountMatchingMessages(ctx, c, sender.SessionID, receiver.SessionID, "delivered", pingSubstr)
-		pongCount, _ := CountMatchingMessages(ctx, c, receiver.SessionID, sender.SessionID, "delivered", pongSubstr)
+		pingCount, _ := CountMatchingMessages(ctx, c, cfg.RunDir, sender.SessionID, receiver.SessionID, "delivered", pingSubstr)
+		pongCount, _ := CountMatchingMessages(ctx, c, cfg.RunDir, receiver.SessionID, sender.SessionID, "delivered", pongSubstr)
 		if pingCount >= 1 && pongCount >= 1 {
 			screen, _ := CaptureTmuxScreen(cfg.RunID, sender.Role)
 			if CheckSentinelOnScreen(screen, sentinel) == nil {
@@ -297,7 +297,7 @@ func runLiveRoundTripHop(
 		}
 		time.Sleep(time.Second)
 	}
-	pingDel, pongDel, turnAround := ExtractRoundTripTimings(ctx, c, sender.SessionID, receiver.SessionID, pingSubstr, pongSubstr)
+	pingDel, pongDel, turnAround := ExtractRoundTripTimings(ctx, c, cfg.RunDir, sender.SessionID, receiver.SessionID, pingSubstr, pongSubstr)
 	return RoundTripTiming{
 		FromRole:             sender.Role,
 		ToRole:               receiver.Role,
@@ -364,7 +364,7 @@ func runCoreWorkflow(
 		if err := waitScreenContainsAll(cfg, alpha.Role, []string{"[REVOKED]"}, deadline); err != nil {
 			return nil, nil, nil, err
 		}
-		revokedCount, err := CountMatchingMessages(ctx, c, alpha.SessionID, beta.SessionID, "revoked", "REVOKE_PROBE "+nonce)
+		revokedCount, err := CountMatchingMessages(ctx, c, cfg.RunDir, alpha.SessionID, beta.SessionID, "revoked", "REVOKE_PROBE "+nonce)
 		if err != nil {
 			return nil, nil, nil, RuntimeErr("query revoked message: %v", err)
 		}
@@ -475,7 +475,7 @@ func runSyncReplyWorkflow(
 		if err := waitScreenContainsAll(cfg, alpha.Role, []string{"[BG_RECV]", "AFTER_SYNC " + syncNonce}, deadline); err != nil {
 			return SyncReplyTiming{}, err
 		}
-		pingDel, pongDel, _ := ExtractRoundTripTimings(ctx, c, alpha.SessionID, beta.SessionID, "SYNC_PING "+syncNonce, "SYNC_PONG "+syncNonce)
+		pingDel, pongDel, _ := ExtractRoundTripTimings(ctx, c, cfg.RunDir, alpha.SessionID, beta.SessionID, "SYNC_PING "+syncNonce, "SYNC_PONG "+syncNonce)
 		return SyncReplyTiming{
 			FromRole:             alpha.Role,
 			ToRole:               beta.Role,
@@ -504,8 +504,8 @@ func runSyncReplyWorkflow(
 	pingSubstr := "SYNC_PING " + syncNonce
 	pongSubstr := "SYNC_PONG " + syncNonce
 	for {
-		pingCount, _ := CountMatchingMessages(ctx, c, alpha.SessionID, beta.SessionID, "delivered", pingSubstr)
-		pongCount, _ := CountMatchingMessages(ctx, c, beta.SessionID, alpha.SessionID, "delivered", pongSubstr)
+		pingCount, _ := CountMatchingMessages(ctx, c, cfg.RunDir, alpha.SessionID, beta.SessionID, "delivered", pingSubstr)
+		pongCount, _ := CountMatchingMessages(ctx, c, cfg.RunDir, beta.SessionID, alpha.SessionID, "delivered", pongSubstr)
 		if pingCount >= 1 && pongCount >= 1 {
 			screen, _ := CaptureTmuxScreen(cfg.RunID, alpha.Role)
 			if CheckSentinelOnScreen(screen, expectedSentinel) == nil {
@@ -525,7 +525,7 @@ func runSyncReplyWorkflow(
 	if wasListening && !stillListening {
 		return SyncReplyTiming{}, RuntimeErr("live sync-reply superseded requester %s's parked listener", alpha.SessionID)
 	}
-	pingDel, pongDel, _ := ExtractRoundTripTimings(ctx, c, alpha.SessionID, beta.SessionID, pingSubstr, pongSubstr)
+	pingDel, pongDel, _ := ExtractRoundTripTimings(ctx, c, cfg.RunDir, alpha.SessionID, beta.SessionID, pingSubstr, pongSubstr)
 	return SyncReplyTiming{
 		FromRole:             alpha.Role,
 		ToRole:               beta.Role,

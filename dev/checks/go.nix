@@ -4,8 +4,6 @@
   agentelegraph,
 }:
 {
-  agentelegraph-go = goBuild.package;
-
   go-test = pkgs.stdenv.mkDerivation {
     name = "agentelegraph-go-test";
     src = goBuild.src;
@@ -36,12 +34,7 @@
       export GOPATH="$TMPDIR/gopath"
       cp -r "${goBuild.package.goModules}" vendor
       chmod -R u+w vendor
-      echo "=== Conformance pass 1/2: Rust binary ==="
       AGENTELEGRAPH_BIN="${pkgs.lib.getExe agentelegraph}" \
-        CGO_ENABLED=1 go test -race -mod=vendor -count=1 -v ./tests/conformance/...
-      echo "=== Conformance pass 2/2: Go binary (with Rust oracle) ==="
-      AGENTELEGRAPH_BIN="${pkgs.lib.getExe goBuild.package}" \
-        AGENTELEGRAPH_ORACLE_BIN="${pkgs.lib.getExe agentelegraph}" \
         CGO_ENABLED=1 go test -race -mod=vendor -count=1 -v ./tests/conformance/...
       touch "$out"
     '';

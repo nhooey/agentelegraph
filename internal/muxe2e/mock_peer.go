@@ -758,6 +758,7 @@ func RunInteractivePeer(args MockPeerArgs, stdin io.Reader, stdout io.Writer) in
 		if prefix == "BG_WAIT" {
 			recvPrefix = "BG_RECV"
 		}
+		missingBody := false
 		for _, item := range msgs {
 			m, _ := item.(map[string]any)
 			idStr := "None"
@@ -765,8 +766,18 @@ func RunInteractivePeer(args MockPeerArgs, stdin io.Reader, stdout io.Writer) in
 				idStr = strconv.FormatInt(int64(idf), 10)
 			}
 			from, _ := m["from_session"].(string)
-			body, _ := m["body"].(string)
+			body, hasBody := m["body"].(string)
+			if !hasBody {
+				missingBody = true
+			}
 			emit(fmt.Sprintf("[%s] id=%s from=%s body=%s", recvPrefix, idStr, from, body))
+		}
+		if missingBody {
+			if rendered, ok := payload["rendered"].(string); ok {
+				for line := range strings.SplitSeq(rendered, "\n") {
+					emit(line)
+				}
+			}
 		}
 	}
 
@@ -868,8 +879,15 @@ func RunInteractivePeer(args MockPeerArgs, stdin io.Reader, stdout io.Writer) in
 						idStr = strconv.FormatInt(int64(idf), 10)
 					}
 					from, _ := reply["from_session"].(string)
-					body, _ := reply["body"].(string)
+					body, hasBody := reply["body"].(string)
 					emit(fmt.Sprintf("[SYNC_REPLY] id=%s from=%s body=%s", idStr, from, body))
+					if !hasBody {
+						if rendered, ok := res["rendered"].(string); ok {
+							for line := range strings.SplitSeq(rendered, "\n") {
+								emit(line)
+							}
+						}
+					}
 				} else {
 					emit("[ERR] send-sync returned without reply or timeout")
 				}

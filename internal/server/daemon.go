@@ -71,13 +71,6 @@ func RunDaemonWithOptions(ctx context.Context, cfg config.AppConfig, opts Daemon
 	}
 	homeDir, _ := os.UserHomeDir()
 
-	if inertKeys := config.OverriddenInertFederationKeys(cfg.Federation); len(inertKeys) > 0 {
-		logger.Warn(
-			"Plan 17 HTTP-outbox federation tuning keys are inert under embedded NATS Leaf Node federation",
-			"keys", inertKeys,
-		)
-	}
-
 	// 1. Optional one-shot SQLite-to-bbolt auto-migration when configured.
 	migRes, err := migrate.AutoMigrateIfNeeded(cfg.Storage)
 	if err != nil {

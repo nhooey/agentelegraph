@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - 19 bbolt storage and tiered archive/rapid-differential-crash-and-compaction-suite
   - live-mux-agent-and-nspawn-chaos-integration-parity

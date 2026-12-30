@@ -18,11 +18,6 @@
       ...
     }:
     let
-      craneLib = inputs.crane.mkLib pkgs;
-      craneBuild = import ../nix/crane.nix {
-        inherit pkgs lib craneLib;
-        inherit (inputs) cli-plugins;
-      };
       goBuild = import ../nix/go.nix {
         inherit pkgs lib;
       };
@@ -31,7 +26,7 @@
       checkAgyWorkaroundsApp = pkgs.writeShellApplication {
         name = "check-agy-workarounds";
         runtimeInputs = [
-          craneBuild.checkAgyWorkarounds
+          goBuild.checkAgyWorkarounds
           pkgs.git
           pkgs.tmux
         ];
@@ -45,17 +40,17 @@
         analysisShell = {
           enable = true;
           name = "agentelegraph-analysis";
-          languages = [ "rust" ];
+          languages = [ ];
           extraPackages = [
-            pkgs.cargo
-            pkgs.rustc
+            pkgs.go
+            pkgs.golangci-lint
+            pkgs.govulncheck
           ];
         };
 
         treefmtPresets = {
           enable = true;
           markdown = false;
-          rust = true;
           shfmtIndent = 0;
         };
       };
@@ -63,8 +58,6 @@
       checks = import ./checks {
         inherit
           pkgs
-          craneLib
-          craneBuild
           goBuild
           agentelegraph
           muxE2eApp
@@ -84,13 +77,6 @@
           federation-nspawn = import ./tests/federation-nspawn.nix {
             inherit pkgs agentelegraph;
             nixosModule = self.nixosModules.agentelegraph;
-            transport = "http";
-          };
-          federation-nspawn-go = import ./tests/federation-nspawn.nix {
-            inherit pkgs;
-            agentelegraph = self.packages.${system}.agentelegraph-go;
-            nixosModule = self.nixosModules.agentelegraph;
-            transport = "nats";
           };
         };
       };
@@ -106,14 +92,11 @@
             category = "test";
             name = "agentelegraph-mux-e2e";
             help = "Run declarative mux integration tests in tmux";
-            command = ''exec cargo run --quiet --bin agentelegraph-mux-e2e -- "$@"'';
+            command = ''exec go run ./cmd/agentelegraph-mux-e2e -- "$@"'';
           }
         ];
         packages = [
           pkgs.bash
-          pkgs.cargo
-          pkgs.cargo-nextest
-          pkgs.clippy
           pkgs.coreutils
           pkgs.curl
           pkgs.git
@@ -122,9 +105,6 @@
           pkgs.gopls
           pkgs.govulncheck
           pkgs.jq
-          pkgs.rust-analyzer
-          pkgs.rustc
-          pkgs.rustfmt
           pkgs.shellcheck
           pkgs.shfmt
           pkgs.sqlite

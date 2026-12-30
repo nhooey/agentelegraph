@@ -6,6 +6,9 @@ properties:
   display:
     description: Message and session list display formatting settings.
     $ref: '#/$defs/DisplayFormat'
+  event_log:
+    description: Downstream-agnostic CloudEvents 1.0 append-only event log settings.
+    $ref: '#/$defs/EventLogConfig'
   federation:
     description: Multi-machine store-and-forward federation settings.
     $ref: '#/$defs/FederationConfig'
@@ -40,10 +43,56 @@ properties:
     description: Session liveness and long-poll wait settings.
     $ref: '#/$defs/SessionsConfig'
   storage:
-    description: SQLite persistence settings.
+    description: Storage persistence and tiered archival settings.
     $ref: '#/$defs/StorageConfig'
+  tailscale:
+    description: Opt-in embedded userspace Tailscale networking and Grants settings.
+    $ref: '#/$defs/TailscaleConfig'
 additionalProperties: false
 $defs:
+  ArchiveRetentionMode:
+    description: Combination mode for time and active-set retention triggers (`any` or `all`).
+    type: string
+    enum:
+    - any
+    - all
+  ArchiveRetentionRuleConfig:
+    description: Optional ordered retention rule evaluated top-to-bottom against eligible terminal messages.
+    type: object
+    properties:
+      match_session:
+        description: Optional glob pattern matched against message `from_session` or `to_session`.
+        type:
+        - string
+        - 'null'
+        minLength: 1
+      match_thread:
+        description: Optional glob pattern matched against message `thread_id`.
+        type:
+        - string
+        - 'null'
+        minLength: 1
+      when_age:
+        description: Optional minimum message age duration (supports `d` day suffix and Go duration units).
+        type:
+        - string
+        - 'null'
+        minLength: 1
+      when_count:
+        description: Optional active message count threshold (>= 1).
+        type:
+        - integer
+        - 'null'
+        format: uint64
+        minimum: 1
+      when_size_bytes:
+        description: Optional active storage size threshold in bytes (>= 1).
+        type:
+        - integer
+        - 'null'
+        format: uint64
+        minimum: 1
+    additionalProperties: false
   DisplayFormat:
     description: Message and session list display formatting configuration.
     type: object
@@ -127,6 +176,96 @@ $defs:
         type: string
         minLength: 1
     additionalProperties: false
+  EventLogConfig:
+    description: Downstream-agnostic CloudEvents 1.0 append-only event log configuration.
+    type: object
+    properties:
+      durability:
+        $ref: '#/$defs/EventLogDurability'
+      enabled:
+        description: Master toggle for emitting append-only CloudEvents 1.0 domain event records.
+        type: boolean
+      include_body:
+        description: Opt-in flag to include raw message bodies in emitted events (false emits only body_bytes and body_sha256).
+        type: boolean
+      sinks:
+        $ref: '#/$defs/EventLogSinksConfig'
+    additionalProperties: false
+  EventLogDurability:
+    description: Write durability policy for the append-only event log (`best_effort` or `sync_file`).
+    type: string
+    enum:
+    - best_effort
+    - sync_file
+  EventLogFileSinkConfig:
+    description: Rotating NDJSON file sink settings.
+    type: object
+    properties:
+      enabled:
+        description: Enable writing CloudEvents 1.0 NDJSON records to a rotating 0o600 file.
+        type: boolean
+      max_age_days:
+        description: Maximum age in days to retain rotated backup files (0 disables age-based pruning).
+        type: integer
+        format: uint32
+        minimum: 0
+      max_backups:
+        description: Maximum number of rotated backup files to retain (0 keeps no backups).
+        type: integer
+        format: uint32
+        minimum: 0
+      max_size_mb:
+        description: Maximum file size in megabytes before rotation (>= 1).
+        type: integer
+        format: uint64
+        minimum: 1
+      path:
+        description: Path to the rotating NDJSON event log file.
+        type: string
+        minLength: 1
+    additionalProperties: false
+  EventLogNATSSinkConfig:
+    description: Local embedded JetStream event stream sink settings.
+    type: object
+    properties:
+      enabled:
+        description: Enable publishing CloudEvents 1.0 records to the local embedded JetStream stream.
+        type: boolean
+      max_age_hours:
+        description: Maximum retention age in hours for events in the local JetStream stream (>= 1).
+        type: integer
+        format: uint64
+        minimum: 1
+      max_bytes:
+        description: Maximum retention size in bytes for events in the local JetStream stream (>= 1).
+        type: integer
+        format: uint64
+        minimum: 1
+      stream:
+        description: Local JetStream stream name for append-only domain events.
+        type: string
+        minLength: 1
+        pattern: '^[A-Za-z0-9_-]+$'
+    additionalProperties: false
+  EventLogSinksConfig:
+    description: Independent zero-coupling event log output sinks.
+    type: object
+    properties:
+      file:
+        $ref: '#/$defs/EventLogFileSinkConfig'
+      nats:
+        $ref: '#/$defs/EventLogNATSSinkConfig'
+      stdout:
+        $ref: '#/$defs/EventLogStdoutSinkConfig'
+    additionalProperties: false
+  EventLogStdoutSinkConfig:
+    description: Single-line NDJSON stdout sink settings.
+    type: object
+    properties:
+      enabled:
+        description: Enable emitting single-line CloudEvents 1.0 NDJSON records to stdout.
+        type: boolean
+    additionalProperties: false
   FederationConfig:
     description: Multi-machine store-and-forward federation configuration under `federation`.
     type: object
@@ -139,45 +278,43 @@ $defs:
         default: null
         maxLength: 63
         minLength: 1
-      initial_backoff_ms:
-        description: Initial exponential backoff delay in milliseconds after a retryable peer delivery failure (1..=3600000).
-        type: integer
-        format: uint64
-        maximum: 3600000
-        minimum: 1
-      max_backoff_ms:
-        description: Maximum exponential backoff delay in milliseconds between retry attempts (1..=3600000; >= `initial_backoff_ms`).
-        type: integer
-        format: uint64
-        maximum: 3600000
-        minimum: 1
-      max_concurrent_peers:
-        description: Maximum number of peers forwarded concurrently by the background outbox worker (1..=256).
-        type: integer
-        format: uint
-        maximum: 256
-        minimum: 1
       mode:
         description: Store-and-forward federation operating mode (`disabled`, `peer`, or `relay`).
         $ref: '#/$defs/FederationMode'
+      nats:
+        description: Embedded NATS JetStream Leaf Node federation transport settings.
+        $ref: '#/$defs/FederationNATSConfig'
       peers:
         description: Configured remote peer definitions keyed by remote `node_id`.
         type: object
         additionalProperties:
           $ref: '#/$defs/FederationPeerConfig'
         default: {}
-      relay_pull_interval_seconds:
-        description: Periodic interval in seconds between outbound relay pull sweeps against configured relays (1..=86400).
+    additionalProperties: false
+  FederationNATSConfig:
+    description: Embedded NATS JetStream Leaf Node federation transport settings.
+    type: object
+    properties:
+      dup_window_seconds:
+        description: JetStream MsgID deduplication window in seconds (>= 1).
         type: integer
         format: uint64
-        maximum: 86400
         minimum: 1
-      request_timeout_ms:
-        description: Per-request HTTP timeout in milliseconds for outbound federation requests (1..=300000).
+      leaf_port:
+        description: TCP port for incoming NATS Leaf Node connections (1..=65535).
+        type: integer
+        format: uint16
+        minimum: 1
+        maximum: 65535
+      max_bytes:
+        description: Maximum total bytes retained by federation JetStream streams (>= 1).
         type: integer
         format: uint64
-        maximum: 300000
         minimum: 1
+      store_dir:
+        description: Directory where embedded NATS JetStream durable storage is kept (0o700).
+        type: string
+        minLength: 1
     additionalProperties: false
   FederationMode:
     description: Operating mode for store-and-forward peer federation under `federation.mode`.
@@ -195,6 +332,12 @@ $defs:
     description: Remote peer configuration entry under `federation.peers.<node_id>`.
     type: object
     properties:
+      leaf_url:
+        description: Optional explicit NATS Leaf Node dial URL (`nats://host:port` or `tls://host:port`, no embedded credentials, query, or fragment).
+        type:
+        - string
+        - 'null'
+        minLength: 1
       relay_for_nodes:
         description: 'Allow-list of origin `node_id`s this `trusted_relay: true` peer is permitted to forward on behalf of.'
         type: array
@@ -759,10 +902,77 @@ $defs:
           format: uint64
           minimum: 1
       additionalProperties: false
-  StorageConfig:
-    description: SQLite persistence configuration.
+  StorageArchiveConfig:
+    description: Automatic archival and retention policy configuration for terminal messages.
     type: object
     properties:
+      compact_after_archive:
+        description: Compact the active bbolt database after an archive sweep when reclaimable space meets the threshold.
+        type: boolean
+      compact_min_reclaim_ratio:
+        description: Minimum fraction of active database size reclaimed before triggering post-archive compaction (0..=1).
+        type: number
+        minimum: 0
+        maximum: 1
+      dir:
+        description: Directory where monthly compressed archive partitions and sidecar manifests are stored.
+        type: string
+        minLength: 1
+      enabled:
+        description: Master toggle for automatic background archival of terminal messages.
+        type: boolean
+      include_in_queries:
+        description: Include archived messages when serving message history and query requests.
+        type: boolean
+      max_active_bytes:
+        description: Active database size watermark in bytes before size-based archival triggers (0 disables).
+        type: integer
+        format: uint64
+        minimum: 0
+      max_active_messages:
+        description: Active message count watermark before count-based archival triggers (0 disables).
+        type: integer
+        format: uint64
+        minimum: 0
+      max_age:
+        description: Maximum age before terminal messages trigger time-based archival (supports `d` day suffix).
+        type: string
+        minLength: 1
+      min_age:
+        description: Minimum age safety floor before any terminal message becomes eligible for archival.
+        type: string
+        minLength: 1
+      mode:
+        $ref: '#/$defs/ArchiveRetentionMode'
+      rules:
+        description: Optional ordered retention rules evaluated top-to-bottom against message metadata.
+        type: array
+        default: []
+        items:
+          $ref: '#/$defs/ArchiveRetentionRuleConfig'
+      sweep_interval:
+        description: Interval between periodic background archive sweeps.
+        type: string
+        minLength: 1
+      target_ratio:
+        description: Target fraction of watermarks to drain down to during an archive sweep (0 < target_ratio < 1).
+        type: number
+        exclusiveMinimum: 0
+        exclusiveMaximum: 1
+    additionalProperties: false
+  StorageConfig:
+    description: Storage persistence and tiered archival configuration.
+    type: object
+    properties:
+      archive:
+        $ref: '#/$defs/StorageArchiveConfig'
+      auto_migrate_sqlite:
+        description: Opt-in flag to automatically migrate an existing SQLite database into bbolt on startup.
+        type: boolean
+      bbolt_path:
+        description: Path to the primary bbolt embedded key-value database file.
+        type: string
+        minLength: 1
       busy_timeout_ms:
         description: SQLite busy timeout in milliseconds when waiting for a write lock (>= 1).
         type: integer
@@ -789,4 +999,53 @@ $defs:
         type: object
         additionalProperties:
           $ref: '#/$defs/StorageBackendConfig'
+    additionalProperties: false
+  TailscaleConfig:
+    description: Opt-in embedded userspace Tailscale networking via tsnet.
+    type: object
+    properties:
+      auth_key_env:
+        description: Optional environment variable name containing a Tailscale auth key (mutually exclusive with auth_key_file).
+        type:
+        - string
+        - 'null'
+        minLength: 1
+      auth_key_file:
+        description: Optional path to a file containing a Tailscale auth key (mutually exclusive with auth_key_env).
+        type:
+        - string
+        - 'null'
+        minLength: 1
+      control_url:
+        description: Optional custom Tailscale coordination server URL (`http://` or `https://`, no embedded credentials).
+        type:
+        - string
+        - 'null'
+        minLength: 1
+      enabled:
+        description: Enable embedded userspace Tailscale networking (zero initialization or network contact when false).
+        type: boolean
+      ephemeral:
+        description: Register as an ephemeral Tailscale node.
+        type: boolean
+      grant_capability:
+        description: Optional Tailscale Grants capability key required in PeerCapMap for tailnet HTTP/MCP and NATS LeafNode callers.
+        type:
+        - string
+        - 'null'
+        minLength: 1
+      hostname:
+        description: Tailnet node hostname presented to the coordination server.
+        type: string
+        minLength: 1
+      serve_http:
+        description: Serve HTTP/MCP over the tailnet via tsnet.Server.Listen.
+        type: boolean
+      serve_tls:
+        description: Serve HTTPS/MCP over the tailnet via tsnet.Server.ListenTLS.
+        type: boolean
+      state_dir:
+        description: Directory where tsnet persistent state is stored (0o700).
+        type: string
+        minLength: 1
     additionalProperties: false

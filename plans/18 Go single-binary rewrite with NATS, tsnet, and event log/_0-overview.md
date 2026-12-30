@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - go-workspace-and-pure-core-goal
   - sqlite-storage-and-differential-verification-goal

@@ -177,9 +177,9 @@ func QueryActiveSessions(ctx context.Context, c *client.BrokerClient) ([]query.S
 	return resp.Data.Data.Sessions, nil
 }
 
-// QueryMessages fetches messages (including bodies) from the running broker via HTTP POST /query.
-func QueryMessages(ctx context.Context, c *client.BrokerClient) ([]query.MessageQueryRow, error) {
-	incBody := true
+// QueryMessagesMetadata fetches message metadata (without bodies) via HTTP POST /query.
+func QueryMessagesMetadata(ctx context.Context, c *client.BrokerClient) ([]query.MessageQueryRow, error) {
+	incBody := false
 	limit := query.MaxQueryLimit
 	sortOrder := query.QuerySortIDAsc
 	resp, err := c.Query(ctx, query.Query{
@@ -195,6 +195,51 @@ func QueryMessages(ctx context.Context, c *client.BrokerClient) ([]query.Message
 		return nil, fmt.Errorf("POST /query (messages) returned HTTP %d", resp.StatusCode)
 	}
 	return resp.Data.Data.Messages, nil
+}
+
+func loadMockPeerSecret(runDir, sessionID string) (string, bool) {
+	if runDir == "" || sessionID == "" {
+		return "", false
+	}
+	matches, err := filepath.Glob(filepath.Join(runDir, "config", "mock-state-*.json"))
+	if err != nil {
+		return "", false
+	}
+	for _, path := range matches {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		var saved mockPeerStateFile
+		if json.Unmarshal(raw, &saved) == nil && saved.SessionID == sessionID && saved.SessionSecret != "" {
+			return saved.SessionSecret, true
+		}
+	}
+	return "", false
+}
+
+// QueryMessages fetches messages from the running broker via HTTP POST /query,
+// authenticating with the peer's mock state secret to include bodies when available.
+func QueryMessages(ctx context.Context, c *client.BrokerClient, runDir, sessionID string) ([]query.MessageQueryRow, error) {
+	limit := query.MaxQueryLimit
+	sortOrder := query.QuerySortIDAsc
+	if secret, ok := loadMockPeerSecret(runDir, sessionID); ok {
+		incBody := true
+		resp, err := c.QueryWithAuth(ctx, query.Query{
+			View:        query.QueryViewMessages,
+			IncludeBody: &incBody,
+			Limit:       &limit,
+			Sort:        &sortOrder,
+		}, sessionID, secret)
+		if err != nil {
+			return nil, fmt.Errorf("POST /query (messages) failed: %w", err)
+		}
+		if !resp.IsSuccess() || resp.Data == nil {
+			return nil, fmt.Errorf("POST /query (messages) returned HTTP %d", resp.StatusCode)
+		}
+		return resp.Data.Data.Messages, nil
+	}
+	return QueryMessagesMetadata(ctx, c)
 }
 
 // SessionIsRegistered reports whether sessionID is present in sessions.
@@ -221,9 +266,9 @@ func SessionIsListening(sessions []query.SessionQueryRow, sessionID string) bool
 func CountMatchingMessages(
 	ctx context.Context,
 	c *client.BrokerClient,
-	fromSession, toSession, deliveryState, bodySubstring string,
+	runDir, fromSession, toSession, deliveryState, bodySubstring string,
 ) (int, error) {
-	msgs, err := QueryMessages(ctx, c)
+	msgs, err := QueryMessages(ctx, c, runDir, fromSession)
 	if err != nil {
 		return 0, err
 	}
@@ -235,7 +280,7 @@ func CountMatchingMessages(
 		if string(m.State) != deliveryState {
 			continue
 		}
-		if bodySubstring != "" && (m.Body == nil || !strings.Contains(*m.Body, bodySubstring)) {
+		if bodySubstring != "" && m.Body != nil && !strings.Contains(*m.Body, bodySubstring) {
 			continue
 		}
 		count++
@@ -248,22 +293,22 @@ func CountMatchingMessages(
 func ExtractRoundTripTimings(
 	ctx context.Context,
 	c *client.BrokerClient,
-	senderSID, receiverSID, pingSubstr, pongSubstr string,
+	runDir, senderSID, receiverSID, pingSubstr, pongSubstr string,
 ) (pingDeliveryMs, pongDeliveryMs, turnAroundMs *int64) {
-	msgs, err := QueryMessages(ctx, c)
+	msgs, err := QueryMessages(ctx, c, runDir, senderSID)
 	if err != nil {
 		return nil, nil, nil
 	}
 	var pingMsg, pongMsg *query.MessageQueryRow
 	for i := len(msgs) - 1; i >= 0; i-- {
 		m := &msgs[i]
-		if m.State != core.DeliveryStateDelivered || m.DeliveredAt == nil || m.Body == nil {
+		if m.State != core.DeliveryStateDelivered || m.DeliveredAt == nil {
 			continue
 		}
-		if pingMsg == nil && m.FromSession.String() == senderSID && m.ToSession.String() == receiverSID && strings.Contains(*m.Body, pingSubstr) {
+		if pingMsg == nil && m.FromSession.String() == senderSID && m.ToSession.String() == receiverSID && (m.Body == nil || strings.Contains(*m.Body, pingSubstr)) {
 			pingMsg = m
 		}
-		if pongMsg == nil && m.FromSession.String() == receiverSID && m.ToSession.String() == senderSID && strings.Contains(*m.Body, pongSubstr) {
+		if pongMsg == nil && m.FromSession.String() == receiverSID && m.ToSession.String() == senderSID && (m.Body == nil || strings.Contains(*m.Body, pongSubstr)) {
 			pongMsg = m
 		}
 		if pingMsg != nil && pongMsg != nil {
@@ -341,7 +386,7 @@ func ObserveState(ctx context.Context, cfg *RunConfig, desired DesiredSpec) Obse
 				sort.Slice(storeRows, func(i, j int) bool { return storeRows[i].SessionID < storeRows[j].SessionID })
 				storeSummary.Sessions = storeRows
 			}
-			if msgs, merr := QueryMessages(ctx, c); merr == nil {
+			if msgs, merr := QueryMessagesMetadata(ctx, c); merr == nil {
 				var counts MessageCounts
 				for _, m := range msgs {
 					switch m.State {

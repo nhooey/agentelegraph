@@ -1,5 +1,0 @@
-[profile.default]
-slow-timeout = { period = "15s", terminate-after = 4 }
-
-[profile.ci.junit]
-path = "junit.xml"
