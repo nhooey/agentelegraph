@@ -23,7 +23,7 @@ const (
 	DefaultProtocolVersion = "2025-03-26"
 
 	// ProxyClientVersion is reported in default clientInfo if downstream initialize omits it.
-	ProxyClientVersion = "0.3.0-go"
+	ProxyClientVersion = "0.5.0"
 )
 
 // ProxyRetryPolicy holds reconnect timeout and bounded exponential backoff parameters.

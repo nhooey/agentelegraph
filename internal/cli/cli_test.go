@@ -167,7 +167,7 @@ func TestStatusAndQueryAgainstMockBroker(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/healthz":
-			_ = json.NewEncoder(w).Encode(protocol.NewHealthResponseOK("0.3.0-go", 1, 0, 0, 1))
+			_ = json.NewEncoder(w).Encode(protocol.NewHealthResponseOK("0.5.0", 1, 0, 0, 1))
 		case "/query":
 			env := query.NewCommandEnvelope(query.QueryResponse{
 				View:     query.QueryViewSessions,

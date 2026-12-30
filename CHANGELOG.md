@@ -3,6 +3,24 @@
 All notable user-facing changes to `agentelegraph` are documented in this file.
 Release headings follow Keep a Changelog conventions compatible with `cargo-dist` and `parse-changelog`.
 
+## [0.5.0] - 2026-12-30
+
+### Changed
+
+- **Pure-Go single-binary rewrite (`CGO_ENABLED=0`):** Rewrote `agentelegraph` and its auxiliary harnesses (`agentelegraph-mux-e2e`, `agentelegraph-live-test`, `check-agy-workarounds`) as static `CGO_ENABLED=0` Go binaries built via `pkgs.buildGoModule` with `modelcontextprotocol/go-sdk` compact six-tool Streamable HTTP MCP, store-backed `Mcp-Session-Id` restoration, `net/http` REST and security middleware, `spf13/cobra` CLI, `< 10 ms` lazy harness hooks, `mcp-proxy` reconnect proxying, `creack/pty` `launch`, and `push-bridge` (#280, #284, #287, #296, #298, #299, #302, #303, #308, #309).
+- **Embedded NATS JetStream Leaf Node federation:** Replaced custom SQLite `federation_outbox` polling workers and HTTP `/federation/{ingest,pull,ack}` sweeps with in-process `nats-server/v2` JetStream (`FED_OUT`, `FED_RELAY`) and Leaf Nodes (`federation.nats.leaf_port`, `federation.peers.<node>.leaf_url`), preserving `session@node` store-and-forward delivery, relay custody across disjoint sleep windows, remote revoke tombstones, reverse `delivery_receipt` and `ack` sync, per-peer subject-prefix ACLs, and `GET /federation/status` telemetry (#297, #303, #305).
+
+### Added
+
+- **Embedded `bbolt` active store and one-time SQLite migration:** Added `internal/storage/bbolt` (`storage.bbolt_path`, default `~/.local/share/agentelegraph/broker.bbolt`, `0o600` inside `0o700` directory) as the atomic single-file active broker store verified via `pgregory.net/rapid` stateful differential, `SIGKILL` crash, and `bbolt.Compact` tests, alongside `agentelegraph migrate-sqlite` and opt-in first-boot `storage.auto_migrate_sqlite` for one-shot read-only upgrades from legacy `broker.sqlite3` (`0001`–`0017`) databases (#291, #292, #295, #305, #307).
+- **Tiered monthly `zstd` archiving and transparent historical queries:** Added declarative `storage.archive` retention policies (`min_age`, `max_age`, `max_active_bytes`, `max_active_messages`, `target_ratio`, `mode`, `rules`) with crash-safe two-phase sealing into monthly `zstd`-compressed NDJSON partitions (`YYYY-MM.ndjson.zst`) and `YYYY-MM.meta.json` manifests, transparent manifest-pruned merged reads across `POST /query`, `GET /messages/{id}`, `register`, and CLI flags (`--include-archive` / `--no-archive`) via `include_archive`, immutable archived record enforcement, and `agentelegraph archive {status,run,export,purge}` commands (#290, #293, #294, #304, #305).
+- **Opt-in embedded `tailscale.com/tsnet` networking and slim binary:** Added opt-in userspace `tsnet` transport (`tailscale.enabled`, default `false`) for tailnet HTTP/MCP and `LocalClient.WhoIs` + Tailscale Grants-authenticated NATS Leaf Nodes bridged over an ephemeral `127.0.0.1:0` loopback splice, pruned with `ts_omit_*` build tags in `packages.<system>.agentelegraph` and accompanied by a `-tags notsnet` `packages.<system>.agentelegraph-slim` package (#300, #301, #309).
+- **Downstream-agnostic CloudEvents 1.0 NDJSON event log:** Added `event_log` emission for authoritative broker transitions (`session.*`, `message.*`, `ack.*`, `alert.*`, `awareness.*`, `policy.denied`, `federation.*`) with UUIDv7 `id`, RFC 3339 nanosecond UTC `time`, pinned Draft 2020-12 payload schemas (`schemas/events/v1/*.schema.json`), default metadata-only body redaction (`event_log.include_body: false`), structural secret exclusion, and rotating `0o600` file, `stdout`, and optional local JetStream (`AG_EVENTS`) sinks (#283, #286, #302).
+
+### Removed
+
+- **Retired Rust toolchain and runtime SQLite store:** Removed `Cargo.toml`, `Cargo.lock`, `src/`, `crates/`, `dist-workspace.toml`, `nix/rust.nix`, Rust flake checks, and the Go runtime SQLite store (`internal/storage/sqlite/`), confining `modernc.org/sqlite` strictly to the one-time `migrate-sqlite` upgrade bridge (#307, #309).
+
 ## [0.4.0] - 2026-12-29
 
 ### Added
@@ -147,6 +165,7 @@ Initial public release of `agentelegraph`, a local Streamable HTTP MCP broker in
 - **Programmatic display and layered configuration:** Added zero-echo Markdown blockquote message cards, `agentelegraph preview`, and layered YAML configuration with JSON Schema export and `agentelegraph config` subcommands (#19, #27, #30, #44, #69, #118, #122, #148).
 - **Packaging and test harnesses:** Added Nix flake packages, Home Manager and nix-darwin service modules, local `cargo-dist` GitHub Releases and Homebrew tap packaging (`nhooey/tap/agentelegraph`), a live four-agent ring test (`agentelegraph-live-test`), a declarative Rust `tmux` soak driver (`agentelegraph-mux-e2e`), and upstream Antigravity workaround canaries (`check-agy-workarounds`) (#3, #52, #76, #94, #158, #160).
 
+[0.5.0]: https://github.com/nhooey/agentelegraph/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/nhooey/agentelegraph/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/nhooey/agentelegraph/compare/v0.2.3...v0.3.0
 [0.2.3]: https://github.com/nhooey/agentelegraph/compare/v0.2.2...v0.2.3

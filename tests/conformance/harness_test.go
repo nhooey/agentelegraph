@@ -67,12 +67,8 @@ func oracleBinaryPath(t *testing.T) string {
 
 func isGoBinary(t *testing.T, bin string) bool {
 	t.Helper()
-	cmd := exec.Command(bin, "--version")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("%s --version failed: %v (output: %s)", bin, err, string(out))
-	}
-	return strings.Contains(string(out), "-go")
+	// Go binaries expose the tiered archive CLI subcommand (absent in pre-0.5.0 Rust binaries).
+	return exec.Command(bin, "archive", "--help").Run() == nil
 }
 
 func freeTCPPort(t *testing.T) int {
