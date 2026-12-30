@@ -19,6 +19,8 @@ observed-commit: 9c9f6b6
 
 # Programmatic and low-turn messaging
 
+Reduce agent-turn overhead across registration, reconnect recovery, synchronous peer queries, and broker card rendering while tracking native Antigravity CLI push delivery as an upstream-gated compromise.
+
 ## Observed state
 
 Twelve of the thirteen workstreams in this plan are already implemented on `master` (`registration/*`, `concurrency/*`, `proxy/*`, `fast-paths/*`, `rendering/*`, `push/agy-push-and-hook-canaries`, and `push/broker-push-channels-and-app-sidecar`):
@@ -31,7 +33,7 @@ Twelve of the thirteen workstreams in this plan are already implemented on `mast
 - The unified `query` tool, `POST /query`, `agentelegraph query` / `messages` / `unread`, `CommandEnvelope<T>`, and quoted-metadata `toolSummary` templates are already landed (`docs/cli-and-mcp.md`); this plan never duplicates `POST /query`, `agentelegraph query`, or `toolSummary` templates, and adds only complementary write/wait endpoints, `wait_reply_seconds`, reconnect proxying, and zero-echo rendering.
 - Delayed unread timeout alerts and background alert sweepers are already landed (`docs/development.md`, `src/broker/alerts.rs`).
 - Persisting `conversation_id` and extensible session `metadata` in SQLite (`migrations/0013_session_metadata.sql`), `RegisterParams`, and discovery responses is already landed (`docs/development.md`, `docs/cli-and-mcp.md`); this plan forwards `conversation_id` when present and degrades cleanly without it.
-- Extracting external multiplexer or storage plugin processes belongs to [Plugin runtime and config](../06%20Plugin%20runtime%20and%20config/_0-overview.md), [Multiplexer plugins](../07%20Multiplexer%20plugins/_0-overview.md), and [Storage plugins](../08%20Storage%20plugins/_0-overview.md); this plan requires zero SQLite schema migrations.
+- Extracting external multiplexer or storage plugin processes is out of scope for this plan; this plan requires zero storage schema migrations.
 - Probing or calling undocumented Antigravity language-server RPCs, bypassing terminal sandboxes, or spoofing harness internals is strictly out of scope.
 
 ## Rabbit holes

@@ -47,7 +47,7 @@ Restructure `README.md` and align `docs/harnesses.md` so first-time readers imme
 
 - **Autonomous zero-LLM idle `listen` wakeup for Grok Build CLI or Agents Window:** upstream xAI exposes no MCP Channels, background-always MCP tool execution, in-process `promptAsync` plugin API, or local TUI/desktop IPC push endpoint; tracked as an upstream capability boundary rather than a blocked leaf inside this plan.
 - **Grok Bot (`grok.com/product/bot`) and `ChatGPT.app` remote HTTPS MCP:** both run outside the local loopback/private-VPN perimeter and require built-in HTTPS/TLS and remote authentication, which remain outside `agentelegraph`'s local-broker architecture.
-- **External multiplexer or storage plugin wire runtimes:** owned by [06 Plugin runtime and config](../06%20Plugin%20runtime%20and%20config/_0-overview.md), [07 Multiplexer plugins](../07%20Multiplexer%20plugins/_0-overview.md), and [08 Storage plugins](../08%20Storage%20plugins/_0-overview.md).
+- **External multiplexer or storage plugin wire runtimes:** out of scope for this plan.
 - **Packaging `grok` itself in `nixpkgs`:** `grok` is distributed via xAI's official installer and `@xai-official/grok`; `agentelegraph-live-test` keeps `grok` opt-in via `--agents` until an official `nixpkgs` derivation exists.
 
 ### Rabbit Holes
