@@ -20,7 +20,7 @@ import (
 	"github.com/nhooey/agentelegraph/internal/storage/tiered"
 )
 
-func execArchiveCLI(t *testing.T, args ...string) (string, string, error) {
+func execArchiveCLI(t *testing.T, args ...string) (string, error) {
 	t.Helper()
 	root := cli.NewRootCmd(newMigrateSqliteCmd(), newArchiveCmd())
 	var stdout, stderr bytes.Buffer
@@ -28,7 +28,7 @@ func execArchiveCLI(t *testing.T, args ...string) (string, string, error) {
 	root.SetErr(&stderr)
 	root.SetArgs(args)
 	err := root.Execute()
-	return stdout.String(), stderr.String(), err
+	return stdout.String(), err
 }
 
 func writeArchiveTestConfig(t *testing.T, dir, bboltPath, archiveDir string) string {
@@ -142,7 +142,7 @@ func TestArchiveCLIEndToEndLifecycle(t *testing.T) {
 	secretCanary, _ := seedBboltForArchiveCLI(t, dbPath)
 
 	// 1. archive status --json before sweep.
-	out, _, err := execArchiveCLI(t, "archive", "status", "--config", cfgPath, "--json")
+	out, err := execArchiveCLI(t, "archive", "status", "--config", cfgPath, "--json")
 	if err != nil {
 		t.Fatalf("archive status --json failed: %v", err)
 	}
@@ -155,7 +155,7 @@ func TestArchiveCLIEndToEndLifecycle(t *testing.T) {
 	}
 
 	// 2. archive run --dry-run must NOT mutate bbolt or create archive files.
-	dryOut, _, err := execArchiveCLI(t, "archive", "run", "--config", cfgPath, "--dry-run", "--json")
+	dryOut, err := execArchiveCLI(t, "archive", "run", "--config", cfgPath, "--dry-run", "--json")
 	if err != nil {
 		t.Fatalf("archive run --dry-run failed: %v", err)
 	}
@@ -171,7 +171,7 @@ func TestArchiveCLIEndToEndLifecycle(t *testing.T) {
 	}
 
 	// 3. Real archive run --compact archives the 3 old messages and compacts bbolt.
-	runOut, _, err := execArchiveCLI(t, "archive", "run", "--config", cfgPath, "--compact", "--json")
+	runOut, err := execArchiveCLI(t, "archive", "run", "--config", cfgPath, "--compact", "--json")
 	if err != nil {
 		t.Fatalf("archive run --compact failed: %v", err)
 	}
@@ -184,7 +184,7 @@ func TestArchiveCLIEndToEndLifecycle(t *testing.T) {
 	}
 
 	// 4. archive status --json after sweep shows 1 active live message and 2 archive segments.
-	outAfter, _, err := execArchiveCLI(t, "archive", "status", "--config", cfgPath, "--json")
+	outAfter, err := execArchiveCLI(t, "archive", "status", "--config", cfgPath, "--json")
 	if err != nil {
 		t.Fatalf("archive status --json after sweep failed: %v", err)
 	}
@@ -200,15 +200,15 @@ func TestArchiveCLIEndToEndLifecycle(t *testing.T) {
 	}
 
 	// 5. archive export --format cloudevents: schema validation, secret canary zero leakage, byte-idempotent re-export.
-	if _, _, err := execArchiveCLI(t, "archive", "export", "--config", cfgPath, "--include-body", "--redact-body"); err == nil {
+	if _, err := execArchiveCLI(t, "archive", "export", "--config", cfgPath, "--include-body", "--redact-body"); err == nil {
 		t.Fatalf("expected error for conflicting --include-body and --redact-body")
 	}
 
-	ce1, _, err := execArchiveCLI(t, "archive", "export", "--config", cfgPath, "--format", "cloudevents")
+	ce1, err := execArchiveCLI(t, "archive", "export", "--config", cfgPath, "--format", "cloudevents")
 	if err != nil {
 		t.Fatalf("archive export cloudevents 1: %v", err)
 	}
-	ce2, _, err := execArchiveCLI(t, "archive", "export", "--config", cfgPath, "--format", "cloudevents")
+	ce2, err := execArchiveCLI(t, "archive", "export", "--config", cfgPath, "--format", "cloudevents")
 	if err != nil {
 		t.Fatalf("archive export cloudevents 2: %v", err)
 	}
@@ -245,7 +245,7 @@ func TestArchiveCLIEndToEndLifecycle(t *testing.T) {
 
 	// 6. archive export --format jsonl --include-body --out <file> (0o600).
 	exportFile := filepath.Join(tmp, "exported.jsonl")
-	if _, _, err := execArchiveCLI(t, "archive", "export", "--config", cfgPath, "--format", "jsonl", "--include-body", "--out", exportFile); err != nil {
+	if _, err := execArchiveCLI(t, "archive", "export", "--config", cfgPath, "--format", "jsonl", "--include-body", "--out", exportFile); err != nil {
 		t.Fatalf("archive export jsonl --out: %v", err)
 	}
 	if runtime.GOOS != "windows" {
@@ -299,18 +299,18 @@ func TestArchiveCLIEndToEndLifecycle(t *testing.T) {
 	}
 
 	// 8. archive purge safety guards.
-	if _, _, err := execArchiveCLI(t, "archive", "purge", "--config", cfgPath, "--all"); err == nil {
+	if _, err := execArchiveCLI(t, "archive", "purge", "--config", cfgPath, "--all"); err == nil {
 		t.Fatalf("expected purge without --yes to fail")
 	}
-	if _, _, err := execArchiveCLI(t, "archive", "purge", "--config", cfgPath, "--yes"); err == nil {
+	if _, err := execArchiveCLI(t, "archive", "purge", "--config", cfgPath, "--yes"); err == nil {
 		t.Fatalf("expected purge without --all or --before to fail")
 	}
-	if _, _, err := execArchiveCLI(t, "archive", "purge", "--config", cfgPath, "--all", "--before", "2025-02-15T00:00:00Z", "--yes"); err == nil {
+	if _, err := execArchiveCLI(t, "archive", "purge", "--config", cfgPath, "--all", "--before", "2025-02-15T00:00:00Z", "--yes"); err == nil {
 		t.Fatalf("expected purge with both --all and --before to fail")
 	}
 
 	// Partial-month cutoff: deletes 2025-01, skips 2025-02.
-	purgePartialOut, _, err := execArchiveCLI(t, "archive", "purge", "--config", cfgPath, "--before", "2025-02-15T00:00:00Z", "--yes", "--json")
+	purgePartialOut, err := execArchiveCLI(t, "archive", "purge", "--config", cfgPath, "--before", "2025-02-15T00:00:00Z", "--yes", "--json")
 	if err != nil {
 		t.Fatalf("archive purge --before failed: %v", err)
 	}
@@ -323,7 +323,7 @@ func TestArchiveCLIEndToEndLifecycle(t *testing.T) {
 	}
 
 	// Purge remaining with --all --yes while tiered store is live.
-	purgeAllOut, _, err := execArchiveCLI(t, "archive", "purge", "--config", cfgPath, "--all", "--yes", "--json")
+	purgeAllOut, err := execArchiveCLI(t, "archive", "purge", "--config", cfgPath, "--all", "--yes", "--json")
 	if err != nil {
 		t.Fatalf("archive purge --all --yes failed: %v", err)
 	}
