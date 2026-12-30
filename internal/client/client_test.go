@@ -21,7 +21,7 @@ func TestBrokerClientHealthzAndQuery(t *testing.T) {
 		switch r.URL.Path {
 		case "/healthz":
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(protocol.NewHealthResponseOK("0.5.0", 2, 1, 0, 5))
+			_ = json.NewEncoder(w).Encode(protocol.NewHealthResponseOK("0.6.0", 2, 1, 0, 5))
 		case "/query":
 			if r.Header.Get(protocol.HeaderSessionID) != "alice" || r.Header.Get(protocol.HeaderSessionSecret) != "sec-1" {
 				w.WriteHeader(http.StatusUnauthorized)

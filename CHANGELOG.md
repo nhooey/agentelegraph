@@ -3,6 +3,15 @@
 All notable user-facing changes to `agentelegraph` are documented in this file.
 Release headings follow Keep a Changelog conventions compatible with `cargo-dist` and `parse-changelog`.
 
+## [0.6.0] - 2026-12-30
+
+### Removed
+
+- **SQLite migration tooling and `modernc.org/sqlite` dependency:** Removed `internal/storage/migrate/`, `cmd/agentelegraph/migrate_sqlite.go`, `migrations/`, `MigrationsFS`, `agentelegraph migrate-sqlite`, `storage.auto_migrate_sqlite`, `--db-path`, `storage.{db_path,busy_timeout_ms,synchronous}`, `plugins.storage.backends.sqlite`, and Nix module `dbPath` / `autoMigrateSqlite` / `"sqlite"` options so `bbolt` is the sole built-in storage backend (#313).
+  Users who need to migrate pre-`bbolt` SQLite data can run the one-shot migrator from git tag `v0.5.0` (the final bridge release).
+- **Deprecated configuration, CLI, and state-store compatibility shims:** Removed deprecated `storage.*` and `launch.sync_mux_title` YAML bridging (updating the OpenCode plugin and `muxe2e` to `AGENTELEGRAPH__PLUGINS__MULTIPLEXER__SYNC_TITLE`), legacy CLI `--from` caller fallback, legacy state-store filename/schema fallbacks, and the `/federation/ingest` 404 probe (#313).
+- **Remaining Rust implementation traces and cutover scaffolding:** Removed Cargo `target/debug/` path checks, `.agents/skills.yaml` Rust family entry, `.gitignore` `/target/` entry, dual-binary conformance oracle hooks (`AGENTELEGRAPH_ORACLE_BIN`), and stale Rust/migration references across `README.md`, `skills/agentelegraph/SKILL.md`, `plans/README.md`, and `docs/` (#313).
+
 ## [0.5.0] - 2026-12-30
 
 ### Changed
@@ -165,6 +174,7 @@ Initial public release of `agentelegraph`, a local Streamable HTTP MCP broker in
 - **Programmatic display and layered configuration:** Added zero-echo Markdown blockquote message cards, `agentelegraph preview`, and layered YAML configuration with JSON Schema export and `agentelegraph config` subcommands (#19, #27, #30, #44, #69, #118, #122, #148).
 - **Packaging and test harnesses:** Added Nix flake packages, Home Manager and nix-darwin service modules, local `cargo-dist` GitHub Releases and Homebrew tap packaging (`nhooey/tap/agentelegraph`), a live four-agent ring test (`agentelegraph-live-test`), a declarative Rust `tmux` soak driver (`agentelegraph-mux-e2e`), and upstream Antigravity workaround canaries (`check-agy-workarounds`) (#3, #52, #76, #94, #158, #160).
 
+[0.6.0]: https://github.com/nhooey/agentelegraph/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/nhooey/agentelegraph/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/nhooey/agentelegraph/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/nhooey/agentelegraph/compare/v0.2.3...v0.3.0

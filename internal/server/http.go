@@ -23,7 +23,7 @@ import (
 
 const (
 	// DefaultVersion is the version reported by /healthz and MCP ServerInfo when unset.
-	DefaultVersion = "0.5.0"
+	DefaultVersion = "0.6.0"
 
 	// DefaultSSEKeepAlive is the interval between SSE comment keep-alive frames (`:\n\n`)
 	// on both GET /mcp and long-running POST /mcp streams.
