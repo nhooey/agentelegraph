@@ -28,7 +28,7 @@ func TestLaunchDryRunAndCheckBroker(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/healthz" {
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(protocol.NewHealthResponseOK("0.6.0", 0, 0, 0, 0))
+			_ = json.NewEncoder(w).Encode(protocol.NewHealthResponseOK("0.6.1", 0, 0, 0, 0))
 			return
 		}
 		http.NotFound(w, r)
