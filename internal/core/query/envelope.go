@@ -19,7 +19,7 @@ type PendingOutboundSummary struct {
 	UnreadAlertInSeconds *uint64               `json:"unread_alert_in_seconds,omitempty"`
 }
 
-// MarshalJSON omits delivery_state when it is the default "pending" state, matching Rust wire JSON.
+// MarshalJSON omits delivery_state when it is the default "pending" state.
 func (p PendingOutboundSummary) MarshalJSON() ([]byte, error) {
 	type wire struct {
 		MessageID            core.MessageId        `json:"message_id"`

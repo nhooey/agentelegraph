@@ -181,12 +181,12 @@ func OpEnsurePaneBroker(cfg *RunConfig, desired DesiredSpec) error {
 		"--pid-file", desired.Broker.PIDFile,
 		"--work-dir", desired.Broker.WorkDir,
 		"--env", "AGENTELEGRAPH_REGISTER_TIMING_DIR=" + timingDir,
+		"--env", "AGENTELEGRAPH__STORAGE__BBOLT_PATH=" + desired.BboltPath,
 		"--",
 		desired.Broker.LauncherPath,
 		"serve",
 		"--host", "127.0.0.1",
 		"--port", strconv.Itoa(int(port)),
-		"--db-path", desired.DBPath,
 		"--log-level", "info",
 	}
 	if err := EnsureTmuxPane(cfg.RunID, "broker", desired.Broker.WorkDir, command); err != nil {
@@ -215,7 +215,7 @@ func OpEnsureBrokerReady(ctx context.Context, cfg *RunConfig, desired DesiredSpe
 	pollDelay := 25 * time.Millisecond
 	for {
 		if reply, err := c.Healthz(ctx); err == nil && reply.IsHealthy() {
-			if info, serr := os.Stat(desired.DBPath); serr == nil && !info.IsDir() {
+			if info, serr := os.Stat(desired.BboltPath); serr == nil && !info.IsDir() {
 				return nil
 			}
 		}
@@ -488,7 +488,7 @@ func BuildPeerCommand(cfg *RunConfig, peer DesiredPeerSpec, brokerBin string, po
 		"--env", "AGENTELEGRAPH_REGISTER_TIMING_DIR=" + filepath.Join(cfg.RunDir, "register-timing"),
 		"--env", "AGENTELEGRAPH_URL=" + mcpURL,
 		"--env", "AGENTELEGRAPH_SERVER_PORT_OVERRIDE=" + strconv.Itoa(int(port)),
-		"--env", "AGENTELEGRAPH_LAUNCH_SYNC_MUX_TITLE=false",
+		"--env", "AGENTELEGRAPH__PLUGINS__MULTIPLEXER__SYNC_TITLE=false",
 	}
 
 	var trailingArgs []string

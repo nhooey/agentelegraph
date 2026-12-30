@@ -1579,10 +1579,8 @@ func newMessagesCmd() *cobra.Command {
 				}
 			}
 
-			isLegacyCallerFrom := sessionID == "" && secret != "" && !filter.NoBody &&
-				from != "" && !strings.ContainsAny(from, "*?")
 			usesUniformQuery := filter.To != "" ||
-				(from != "" && !isLegacyCallerFrom && peer == "" && !cmd.Flags().Changed("since-id")) ||
+				(from != "" && peer == "" && !cmd.Flags().Changed("since-id")) ||
 				len(state) > 0 || len(filter.Status) > 0 || len(filter.SenderStatus) > 0 ||
 				len(filter.AckState) > 0 || cmd.Flags().Changed("ack-expired") ||
 				filter.MinAge != "" || filter.MaxAge != "" || filter.CreatedAfter != "" ||
@@ -1594,12 +1592,6 @@ func newMessagesCmd() *cobra.Command {
 			}
 
 			if usesUniformQuery {
-				fromFilter := from
-				callerSID := sessionID
-				if isLegacyCallerFrom {
-					fromFilter = ""
-					callerSID = from
-				}
 				var ackExpPtr *bool
 				if cmd.Flags().Changed("ack-expired") {
 					v := filter.AckExpired
@@ -1617,7 +1609,7 @@ func newMessagesCmd() *cobra.Command {
 				}
 				return runQueryCLI(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), &brokerArgs, queryCLIOptions{
 					View:           query.QueryViewMessages,
-					From:           fromFilter,
+					From:           from,
 					To:             filter.To,
 					Peer:           peer,
 					Thread:         filter.Thread,
@@ -1635,7 +1627,7 @@ func newMessagesCmd() *cobra.Command {
 					Limit:          limitPtr,
 					NoBody:         filter.NoBody,
 					IncludeArchive: includeArchivePtr,
-					SessionID:      callerSID,
+					SessionID:      sessionID,
 					SessionSecret:  secret,
 					JSON:           jsonOut,
 				})
@@ -1654,7 +1646,7 @@ func newMessagesCmd() *cobra.Command {
 			}
 			var msgFilter *query.MessageFilter
 			var fromPtr, peerPtr, threadPtr *string
-			if !isLegacyCallerFrom && strings.TrimSpace(from) != "" {
+			if strings.TrimSpace(from) != "" {
 				s := strings.TrimSpace(from)
 				fromPtr = &s
 			}
@@ -1696,11 +1688,7 @@ func newMessagesCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			callerID := sessionID
-			if isLegacyCallerFrom {
-				callerID = from
-			}
-			creds := client.ResolveCredentialsFromEnv(callerID, secret)
+			creds := client.ResolveCredentialsFromEnv(sessionID, secret)
 			resp, err := c.QueryWithAuth(cmd.Context(), q, creds.SessionID, creds.SessionSecret)
 			if err != nil {
 				return reportClientError(cmd.ErrOrStderr(), err)
@@ -1723,7 +1711,7 @@ func newMessagesCmd() *cobra.Command {
 	filter.AddFlags(cmd.Flags())
 	cmd.Flags().StringVar(&peer, "peer", "", "Filter history to messages exchanged with a specific peer session")
 	cmd.Flags().Int64Var(&sinceID, "since-id", 0, "Return messages with ID strictly greater than <ID>")
-	cmd.Flags().StringVar(&from, "from", "", "Sender filter glob in query mode, or caller session ID in legacy history mode")
+	cmd.Flags().StringVar(&from, "from", "", "Filter messages by sender session ID or `*`/`?` glob")
 	cmd.Flags().StringSliceVar(&state, "state", nil, "Filter messages by delivery state")
 	cmd.Flags().StringVar(&sessionID, "session-id", "", "Caller session ID for authenticated reads")
 	cmd.Flags().StringVar(&secret, "secret", "", "Caller session_secret")

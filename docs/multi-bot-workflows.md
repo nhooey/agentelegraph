@@ -6,7 +6,7 @@ Zero-config interactive sessions continue to work without any of these settings 
 ## Permanent identities, vendor switches, and history retrieval
 
 Declare permanent bot identities under `sessions.identities.<session_id>` in `$XDG_CONFIG_HOME/agentelegraph/config.yaml` (or `/etc/agentelegraph/config.yaml`).
-Each identity must specify exactly one of `secret_env` or `secret_file` (inline plaintext secrets are rejected by `deny_unknown_fields`), with optional `description`, `allow_takeover` (default `true`), and `roles`:
+Each identity must specify exactly one of `secret_env` or `secret_file` (inline plaintext secrets are rejected during config validation), with optional `description`, `allow_takeover` (default `true`), and `roles`:
 
 ```yaml
 sessions:
@@ -90,7 +90,7 @@ sessions:
 ### Wake guardrails and environment contract
 
 - **Operator-config-only `argv`:** `wake_command`, `wake_cooldown_seconds` (default `30`, range `1..=86400`), `wake_timeout_seconds` (default `300`, range `1..=86400`), and `wake_working_dir` (supporting leading `~/` expansion) live exclusively in broker YAML configuration and are never settable via MCP or HTTP.
-- **Direct exec without a shell:** The broker executes `wake_command[0]` directly with `wake_command[1..]` via `Command::new` (never `sh -c`) and never interpolates message bodies or session secrets into `argv`.
+- **Direct exec without a shell:** The broker executes `wake_command[0]` directly with `wake_command[1..]` without a shell (never `sh -c`) and never interpolates message bodies or session secrets into `argv`.
 - **Environment isolation and sanitized metadata:** Before spawning, the broker scrubs sibling identities' `secret_env` variables (preserving only the target identity's own `secret_env`, if configured), `AGENTELEGRAPH_SESSION_SECRET`, parent harness/multiplexer variables (`CLAUDECODE`, `ANTIGRAVITY_*`, `GROK_SESSION_ID`, `TMUX*`), and any stale `AGENTELEGRAPH_*` variables.
   Spawned wake processes receive `AGENTELEGRAPH_SESSION_ID`, `AGENTELEGRAPH_MESSAGE_ID`, `AGENTELEGRAPH_FROM_SESSION`, optional sanitized `AGENTELEGRAPH_THREAD_ID` (control characters stripped, capped at `256` UTF-8 bytes), and—when the listener address is known, with wildcard `0.0.0.0`/`::` normalized to loopback—both `AGENTELEGRAPH_HOST` / `AGENTELEGRAPH_PORT` and `AGENTELEGRAPH__SERVER__HOST` / `AGENTELEGRAPH__SERVER__PORT` so MCP clients and `agentelegraph wait --timeout 0` connect automatically.
 - **Idle-only dispatch and cold starts:** Arrivals are skipped whenever the target identity already has an active parked `wait` listener or an active Claude MCP Channel push subscriber.
@@ -128,7 +128,7 @@ Attach a sender-scoped `idempotency_key` (`<= 128` UTF-8 bytes) to single-recipi
 agentelegraph send agnes "Run release checks" --thread "Release" --idempotency-key release-check-42
 ```
 
-- **Matching retry:** Retrying with the same sender, `idempotency_key`, and identical `(to_session, body, thread_id, require_ack, ack_timeout_seconds)` returns the original message record with `deduplicated: true`, keeping a single SQLite row and emitting zero duplicate recipient wakeups.
+- **Matching retry:** Retrying with the same sender, `idempotency_key`, and identical `(to_session, body, thread_id, require_ack, ack_timeout_seconds)` returns the original message record with `deduplicated: true`, keeping a single `bbolt` record and emitting zero duplicate recipient wakeups.
 - **Payload conflict:** Reusing the same `idempotency_key` with a different recipient, body, thread, or ack setting fails with `409 Conflict`.
 - **Single-recipient constraint:** Combining `idempotency_key` with `to_filter` fails with `400 Bad Request`.
 - **Proxy recovery:** `agentelegraph mcp-proxy` automatically upgrades mid-flight `send` retries across transient broker disconnects when `idempotency_key` is present.

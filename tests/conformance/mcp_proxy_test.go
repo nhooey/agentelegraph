@@ -175,7 +175,6 @@ func TestMCPProxyBrokerRestartSurvival(t *testing.T) {
 		Bin:       bin,
 		RootDir:   root,
 		Port:      port,
-		DBPath:    bp1.dbPath,
 		BboltPath: bp1.bboltPath,
 	})
 	_ = bp2

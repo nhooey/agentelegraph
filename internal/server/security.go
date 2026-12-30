@@ -1,5 +1,5 @@
 // Package server implements the local Streamable HTTP MCP server, stdlib net/http
-// REST management router, fail-closed Host/Origin security middleware, SQLite/bbolt-backed
+// REST management router, fail-closed Host/Origin security middleware, bbolt-backed
 // McpSessionManager, and RunDaemon bootstrap lifecycle.
 package server
 

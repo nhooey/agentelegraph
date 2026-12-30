@@ -392,9 +392,9 @@ func spawnBroker(ctx context.Context, brokerBin string, port uint16, dbPath, log
 		"serve",
 		"--host", "127.0.0.1",
 		"--port", strconv.Itoa(int(port)),
-		"--db-path", dbPath,
 		"--log-level", "info",
 	)
+	cmd.Env = append(os.Environ(), "AGENTELEGRAPH__STORAGE__BBOLT_PATH="+dbPath)
 	cmd.Stdout = stdoutFile
 	cmd.Stderr = stderrFile
 	if err := cmd.Start(); err != nil {

@@ -13,16 +13,16 @@ All out-of-process plugins communicate with the host over **newline-delimited JS
 
 ### Transport rationale
 
-`agentelegraph` uses out-of-process stdio subprocesses rather than in-process dynamic libraries (`dlopen` / Rust `cdylib`) or WebAssembly (`Wasm` / Extism):
+`agentelegraph` uses out-of-process stdio subprocesses rather than in-process dynamic libraries (`dlopen` / CGo plugins) or WebAssembly (`Wasm` / Extism):
 
-- **Memory safety and ABI stability:** `agentelegraph` enforces `#![forbid(unsafe_code)]` and avoids coupling plugins to a specific Rust compiler ABI.
-- **Multi-language portability:** plugins can be implemented in Rust, Clojure, Babashka, TypeScript, Go, or POSIX `sh`, and external plugins survive any host rewrite between Rust, Clojure, and Babashka without modification.
+- **Memory safety and ABI stability:** `agentelegraph` ships as a single `CGO_ENABLED=0` Go binary and avoids coupling plugins to a specific compiler or runtime ABI.
+- **Multi-language portability:** plugins can be implemented in Go, TypeScript, Python, Clojure, Babashka, or POSIX `sh`, and external plugins remain decoupled from the host implementation language.
 - **Local resource access:** plugins retain direct access to local CLIs (`tmux`), Unix domain sockets, and embedded database files (such as LMDB, Datalevin, or Datahike) without custom sandbox escape hatches.
 - **Process isolation:** plugin crashes are isolated from the host process and pipe lifetimes bind child processes naturally to their parent.
 
 ## Wire conventions
 
-The v1 wire schema is strictly host-language-agnostic and avoids Rust-specific serialization idioms:
+The v1 wire schema is strictly host-language-agnostic and avoids language-specific serialization idioms:
 
 - JSON objects use `snake_case` field names.
 - Enumerated labels use plain strings (for example, `ClientVendor` labels such as `"claude-code"` or `"antigravity"` and `mode` values `"long-lived"` or `"one-shot"`).
@@ -228,7 +228,7 @@ Every structured plugin error uses `error.data.kind` so hosts can preserve exact
 ### Environment inheritance and `stderr` forwarding
 
 - Spawned plugins inherit the host environment (including `HOME`, `XDG_DATA_HOME`, `TMUX`, and `TMUX_PANE`) overlaid with any plugin-specific `env` entries.
-- The host continuously drains child `stderr` asynchronously and logs non-empty lines under tracing target `agentelegraph::plugin` tagged with the plugin alias and capability domain without blocking `stdout` NDJSON parsing.
+- The host continuously drains child `stderr` asynchronously and logs non-empty lines under the plugin logger component tagged with the plugin alias and capability domain without blocking `stdout` NDJSON parsing.
 
 ### Request timeouts and framing corruption recovery
 
@@ -257,7 +257,7 @@ When shutting down a long-lived plugin, the host executes an ordered teardown so
 
 For short-lived CLI commands and hooks (`agentelegraph launch`, `agentelegraph session-title`, `PostToolUse`, `SessionStart`), the host executes the one-shot flow within a tight `timeout_ms` budget (default `1000` ms):
 
-1. Spawn the plugin with inherited environment plus configured `env` and `kill_on_drop(true)`.
+1. Spawn the plugin with inherited environment plus configured `env`.
 2. Write `initialize` (with `mode: "one-shot"` and `options`) followed by the target domain RPC request(s) to `stdin`, flush, and close `stdin` immediately.
 3. Read and validate the `initialize` response (including `protocol_version` negotiation) and the target RPC response(s) within `timeout_ms`.
 4. Reap the exiting child (escalating to kill and reap on timeout or error) without leaving background processes behind.

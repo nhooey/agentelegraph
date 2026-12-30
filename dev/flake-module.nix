@@ -107,7 +107,6 @@
           pkgs.jq
           pkgs.shellcheck
           pkgs.shfmt
-          pkgs.sqlite
           pkgs.tmux
         ]
         ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.procps ];

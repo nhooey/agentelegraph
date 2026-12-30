@@ -1,6 +1,5 @@
 /result
 /result-*
-/target/
 /.direnv/
 
 # Project-scope skill installs reconciled from `.agents/skills.yaml`.

@@ -109,7 +109,7 @@ func TestLiveVerifyAckToolsAndSentinels(t *testing.T) {
 }
 
 func TestObserveStateViaHTTPPostQuery(t *testing.T) {
-	// Mock broker serving GET /healthz and POST /query (sessions + messages) — zero SQLite!
+	// Mock broker serving GET /healthz and POST /query (sessions + messages).
 	alphaSID, _ := core.ParseSessionId("agentelegraph-e2e-mock-http-peer-alpha")
 	betaSID, _ := core.ParseSessionId("agentelegraph-e2e-mock-http-peer-beta")
 	vendor, _ := core.ParseClientVendor("mock")
@@ -202,8 +202,8 @@ func TestObserveStateViaHTTPPostQuery(t *testing.T) {
 	if obs.Peers[1].RegisteredInHTTP {
 		t.Fatal("expected peer-beta not registered")
 	}
-	if obs.SQLite.MessageCounts.Delivered != 1 {
-		t.Fatalf("expected 1 delivered message via HTTP POST /query, got %+v", obs.SQLite.MessageCounts)
+	if obs.Store.MessageCounts.Delivered != 1 {
+		t.Fatalf("expected 1 delivered message via HTTP POST /query, got %+v", obs.Store.MessageCounts)
 	}
 }
 

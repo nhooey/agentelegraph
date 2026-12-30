@@ -731,9 +731,6 @@ let
     optionalAttrs ((storage.bboltPath or null) != null) {
       bbolt_path = toString storage.bboltPath;
     }
-    // optionalAttrs ((storage.autoMigrateSqlite or null) != null) {
-      auto_migrate_sqlite = storage.autoMigrateSqlite;
-    }
     // optionalAttrs (renderedArchive != { }) {
       archive = renderedArchive;
     };
@@ -1329,8 +1326,6 @@ let
     ++ optional (cfg.port != null) (toString cfg.port)
     ++ optional (cfg.mcpPath != null) "--mcp-path"
     ++ optional (cfg.mcpPath != null) cfg.mcpPath
-    ++ optional (cfg.dbPath != null) "--db-path"
-    ++ optional (cfg.dbPath != null) cfg.dbPath
     ++ optional (cfg.ttlSeconds != null) "--ttl-seconds"
     ++ optional (cfg.ttlSeconds != null) (toString cfg.ttlSeconds)
     ++ optional (cfg.logLevel != null) "--log-level"
@@ -1388,12 +1383,6 @@ in
       type = types.nullOr types.str;
       default = null;
       description = "Optional Streamable HTTP MCP endpoint path override (--mcp-path).";
-    };
-
-    dbPath = mkOption {
-      type = types.nullOr types.str;
-      default = null;
-      description = "Optional SQLite database path override (--db-path).";
     };
 
     ttlSeconds = mkOption {
@@ -1625,12 +1614,6 @@ in
             type = types.nullOr (types.either types.path types.str);
             default = null;
             description = "Writable runtime path to the primary bbolt embedded key-value database file (must not reside in the Nix store).";
-          };
-
-          autoMigrateSqlite = mkOption {
-            type = types.nullOr types.bool;
-            default = null;
-            description = "Opt-in flag to automatically migrate an existing legacy SQLite database into bbolt on daemon startup.";
           };
 
           archive = mkOption {
@@ -1866,11 +1849,11 @@ in
               type = types.attrsOf (mkExternalPluginSubmodule {
                 extraOptions.kind = mkOption {
                   type = types.enum [
-                    "sqlite"
+                    "bbolt"
                     "external"
                   ];
                   default = "external";
-                  description = "Storage backend kind (sqlite or external).";
+                  description = "Storage backend kind (bbolt or external).";
                 };
               });
               default = { };

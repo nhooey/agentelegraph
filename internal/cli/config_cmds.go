@@ -40,9 +40,6 @@ func newConfigCmd() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("config error: %w", err)
 			}
-			for _, w := range effective.Warnings {
-				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "config warning: %s\n", w.String())
-			}
 			rendered, err := yaml.Marshal(effective.Config)
 			if err != nil {
 				return fmt.Errorf("config error: %w", err)
@@ -64,12 +61,8 @@ func newConfigCmd() *cobra.Command {
 				p := checkOverrides.Config
 				cfgPath = &p
 			}
-			effective, err := config.LoadFromEnvironment(cfgPath, checkOverrides.ToFlagOverrides())
-			if err != nil {
+			if _, err := config.LoadFromEnvironment(cfgPath, checkOverrides.ToFlagOverrides()); err != nil {
 				return &ExitError{Code: 2, Err: fmt.Errorf("config error: %w", err)}
-			}
-			for _, w := range effective.Warnings {
-				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "config warning: %s\n", w.String())
 			}
 			return nil
 		},
@@ -193,9 +186,6 @@ func newSetupCmd() *cobra.Command {
 			binPath, err := os.Executable()
 			if err != nil {
 				return fmt.Errorf("setup error: failed to resolve current executable: %w", err)
-			}
-			if setup.IsTemporaryBuildPath(binPath) {
-				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "warning: current executable (%s) looks like a temporary target/debug/ build path; install a stable binary before running setup\n", binPath)
 			}
 			if service && runtime.GOOS != "darwin" {
 				_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "warning: --service generates a macOS launchd plist, which is not used on this OS")

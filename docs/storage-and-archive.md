@@ -12,36 +12,6 @@ The daemon stores live sessions, session secrets, active messages, idempotency k
 - **Compaction (`Compact`):** `bbolt` reuses freed pages internally rather than shrinking the file automatically, so post-archive sweeps and `agentelegraph archive run --compact` compact the database into a fresh `0600` file and atomically replace it when reclaimable space meets `storage.archive.compact_min_reclaim_ratio`.
 - **Consistent snapshots (`WriteSnapshot`):** `BboltStore.WriteSnapshot` streams a point-in-time read-only copy of the active database without blocking concurrent readers or corrupting in-flight writes.
 
-## One-time SQLite migration
-
-Existing deployments upgrading from a legacy `broker.sqlite3` database can convert state into `broker.bbolt` either explicitly with `agentelegraph migrate-sqlite` or automatically at daemon startup via `storage.auto_migrate_sqlite`.
-
-### CLI migration (`migrate-sqlite`)
-
-Run `agentelegraph migrate-sqlite` while the broker daemon is stopped to extract sessions, session secrets, messages, federated metadata, MCP sessions, and the message ID sequence from `broker.sqlite3` into `broker.bbolt`:
-
-```bash
-agentelegraph migrate-sqlite \
-  --from ~/.local/share/agentelegraph/broker.sqlite3 \
-  --to ~/.local/share/agentelegraph/broker.bbolt
-```
-
-- **Read-only source:** The migrator opens `broker.sqlite3` read-only and leaves the original file untouched as a rollback backup.
-- **Atomic verified write:** All records are written to a `0600` temporary file, verified for full parity by reopening the temporary `bbolt` store, fsynced, and atomically renamed into `--to`.
-- **Overwrite guard:** Migration refuses to overwrite an existing destination file unless `--force` is explicitly passed.
-
-### Opt-in startup auto-migration
-
-Setting `storage.auto_migrate_sqlite: true` runs a guarded one-shot migration at daemon startup only when `storage.bbolt_path` does not yet exist and the configured `storage.db_path` (`broker.sqlite3`) is present:
-
-```yaml
-storage:
-  bbolt_path: "~/.local/share/agentelegraph/broker.bbolt"
-  auto_migrate_sqlite: true
-```
-
-Once `broker.bbolt` exists, subsequent restarts skip auto-migration automatically and leave `broker.sqlite3` untouched.
-
 ## Archive retention policy
 
 When `storage.archive.enabled` is `true`, a background sweeper runs every `storage.archive.sweep_interval` and executes a strict two-phase archival cycle: it first seals and fsyncs eligible terminal messages into monthly `zstd`-compressed NDJSON partitions (`YYYY-MM.ndjson.zst`) with sidecar JSON manifests (`YYYY-MM.meta.json`), and only then deletes those sealed message IDs from `broker.bbolt`.
@@ -52,7 +22,6 @@ Live or in-flight messages (such as `pending`, `queued_for_peer`, or unacknowled
 | Option | Purpose | Default |
 | --- | --- | --- |
 | `storage.bbolt_path` | Path to the active `bbolt` database file. | `~/.local/share/agentelegraph/broker.bbolt` |
-| `storage.auto_migrate_sqlite` | Run one-shot SQLite migration on startup when `broker.bbolt` is absent. | `false` |
 | `storage.archive.enabled` | Master toggle for background archival sweeps. | `true` |
 | `storage.archive.dir` | Directory holding monthly `.ndjson.zst` partitions and `.meta.json` sidecars. | `~/.local/share/agentelegraph/archive` |
 | `storage.archive.include_in_queries` | Include archived partitions in `POST /query` and `GET /messages/{id}` by default. | `true` |
@@ -98,7 +67,6 @@ Home Manager, `nix-darwin`, and NixOS modules expose validated camelCase options
 ```nix
 services.agentelegraph.storage = {
   bboltPath = "/var/lib/agentelegraph/broker.bbolt";
-  autoMigrateSqlite = true;
   archive = {
     enabled = true;
     dir = "/var/lib/agentelegraph/archive";

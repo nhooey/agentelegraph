@@ -43,12 +43,6 @@ func ValidateConfig(cfg AppConfig) error {
 	if err := validateServerSecurityConfig(cfg.Server); err != nil {
 		return err
 	}
-	if strings.TrimSpace(cfg.Storage.DBPath) == "" {
-		return invalidValue("storage.db_path", cfg.Storage.DBPath, "must not be empty")
-	}
-	if cfg.Storage.BusyTimeoutMs == 0 {
-		return invalidValue("storage.busy_timeout_ms", "0", "must be >= 1")
-	}
 	if err := validateStorageExtensions(cfg.Storage); err != nil {
 		return err
 	}
@@ -330,13 +324,8 @@ func validatePluginsConfig(cfg AppConfig) error {
 		backend := cfg.Plugins.Storage.Backends[alias]
 		prefix := "plugins.storage.backends." + alias
 		switch backend.Kind {
-		case "sqlite":
-			if backend.SqliteOptions == nil || strings.TrimSpace(backend.SqliteOptions.DBPath) == "" {
-				return invalidValue(prefix+".options.db_path", "", "must not be empty")
-			}
-			if backend.SqliteOptions.BusyTimeoutMs == 0 {
-				return invalidValue(prefix+".options.busy_timeout_ms", "0", "must be >= 1")
-			}
+		case "bbolt":
+			// Built-in bbolt storage backend uses storage.bbolt_path and storage.archive.
 		case "external":
 			if strings.TrimSpace(backend.Command) == "" {
 				return invalidValue(prefix+".command", backend.Command, "must not be empty")
@@ -344,6 +333,8 @@ func validatePluginsConfig(cfg AppConfig) error {
 			if backend.TimeoutMs != nil && *backend.TimeoutMs == 0 {
 				return invalidValue(prefix+".timeout_ms", "0", "must be >= 1")
 			}
+		default:
+			return invalidValue(prefix+".kind", backend.Kind, `must be "bbolt" or "external"`)
 		}
 	}
 	for idx, alias := range cfg.Plugins.Multiplexer.Order {

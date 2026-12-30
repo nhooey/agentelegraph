@@ -35,7 +35,6 @@ AGNES_WAKE_MARKER = "/var/lib/agentelegraph/agnes-woke"
 BROKER_BBOLT_RELPATHS = (
     Path("var/lib/agentelegraph/broker.bbolt"),
     Path("var/lib/agentelegraph/.local/share/agentelegraph/broker.bbolt"),
-    Path("var/lib/agentelegraph/broker.sqlite3"),
 )
 NATS_STORE_RELPATH = Path("var/lib/agentelegraph/nats")
 BBOLT_META_MAGIC = 0xED0CDAED
@@ -271,7 +270,7 @@ def has_session_status(
 
 
 # ---------------------------------------------------------------------------
-# Thin I/O shell: host netns fault injection, container HTTP/SQLite helpers
+# Thin I/O shell: host netns fault injection, container HTTP/bbolt helpers
 # ---------------------------------------------------------------------------
 
 
@@ -1369,8 +1368,7 @@ def scenario_6_rogue_spoofing_and_policy_denial(
         )
     )
 
-    # 6a. Direct adversarial NATS LeafNode probes against `laptop2:7422` and verify
-    #     legacy HTTP `/federation/ingest` is absent (404).
+    # 6a. Direct adversarial NATS LeafNode probes against `laptop2:7422`.
     laptop2_ip = resolve_container_ipv4(laptop2)
 
     bad_auth_resp = run_nats_leaf_probe(
@@ -1417,16 +1415,6 @@ def scenario_6_rogue_spoofing_and_policy_denial(
         "laptop1",
         runtime_secrets.l1_l2,
         publish_subject="ag.events.message.sent.v1",
-    )
-
-    legacy_ingest = container_http(
-        machine=laptop1,
-        method="POST",
-        url=f"http://laptop2:{FEDERATION_PORT}/federation/ingest",
-        payload=MappingProxyType({}),
-    )
-    assert legacy_ingest.status == 404, (
-        f"expected HTTP 404 for removed /federation/ingest on Go, got {legacy_ingest.status}"
     )
 
     # 6b. Real outbound send from unauthorized `mallory@laptop1` -> `agnes@laptop2`:

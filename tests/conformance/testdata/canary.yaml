@@ -5,9 +5,7 @@ server:
   admin_token_env: "__ADMIN_TOKEN_ENV__"
 
 storage:
-  db_path: "__DB_PATH__"
   bbolt_path: "__BBOLT_PATH__"
-  auto_migrate_sqlite: false
   archive:
     enabled: false
     dir: "__ARCHIVE_DIR__"

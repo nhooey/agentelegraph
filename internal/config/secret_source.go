@@ -1,6 +1,6 @@
 // Package config provides layered YAML configuration loading over embedded shipped
-// defaults and Go coexistence overlays, strict Draft 2020-12 JSON Schema validation,
-// legacy key bridging, semantic invariant validation, and non-inline SecretSource resolution.
+// defaults, strict Draft 2020-12 JSON Schema validation, semantic invariant validation,
+// and non-inline SecretSource resolution.
 package config
 
 import (

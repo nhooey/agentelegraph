@@ -1,5 +1,5 @@
 // Package storagetest provides the shared BrokerStore behavioral contract test suite
-// executed identically against InMemoryStore and SqliteStore implementations.
+// executed identically against InMemoryStore and BboltStore implementations.
 package storagetest
 
 import (

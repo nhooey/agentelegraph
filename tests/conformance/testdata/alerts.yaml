@@ -4,7 +4,7 @@ server:
   mcp_path: "/mcp"
 
 storage:
-  db_path: "__DB_PATH__"
+  bbolt_path: "__BBOLT_PATH__"
 
 messages:
   default_ack_timeout_seconds: 1

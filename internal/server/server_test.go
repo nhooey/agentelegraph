@@ -4,14 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -27,7 +25,6 @@ import (
 	"github.com/nhooey/agentelegraph/internal/storage"
 	"github.com/nhooey/agentelegraph/internal/storage/archive"
 	"github.com/nhooey/agentelegraph/internal/storage/bbolt"
-	"github.com/nhooey/agentelegraph/internal/storage/migrate"
 	"github.com/nhooey/agentelegraph/internal/storage/tiered"
 )
 
@@ -736,8 +733,6 @@ func TestRunDaemonStartupAndGracefulShutdown(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testAppConfig(t)
 	cfg.Storage.BboltPath = filepath.Join(dir, "broker.bbolt")
-	cfg.Storage.DBPath = filepath.Join(dir, "nonexistent.sqlite3")
-	cfg.Storage.AutoMigrateSqlite = true
 	cfg.Storage.Archive.Enabled = true
 	cfg.Storage.Archive.Dir = filepath.Join(dir, "archive")
 	cfg.Storage.Archive.SweepInterval = "1h"
@@ -788,47 +783,62 @@ func TestRunDaemonStartupAndGracefulShutdown(t *testing.T) {
 	}
 }
 
-func TestRunDaemonAutoMigrateSqliteAndArchiveSweeper(t *testing.T) {
+func TestRunDaemonArchiveSweeper(t *testing.T) {
 	dir := t.TempDir()
-	sqlitePath := filepath.Join(dir, "broker.sqlite3")
 	bboltPath := filepath.Join(dir, "broker.bbolt")
 	archiveDir := filepath.Join(dir, "archive")
 
-	// Seed a legacy SQLite broker database with two sessions and one old terminal message.
+	// Seed a bbolt broker database with two sessions and one old terminal message.
 	t0, _ := core.NewTimestampMs(1_700_000_000_000)
 	t1, _ := core.NewTimestampMs(1_700_000_001_000)
+	vendor, _ := core.ParseClientVendor("codex")
 	aliceID, _ := core.ParseSessionId("alice")
 	bobID, _ := core.ParseSessionId("bob")
 	const aliceRawSecret = "alice-secret-value-123456"
 	const bobRawSecret = "bob-secret-value-123456"
-	msgID, _ := core.NewMessageId(1)
-	if err := migrate.SeedLegacySqliteDB(sqlitePath, func(db *sql.DB) error {
-		if _, err := db.Exec(`
-			INSERT INTO sessions (
-				session_id, vendor, workspace, description, conversation_id, metadata_json,
-				supports_claude_channel, mode, registered_at_ms, last_seen_at_ms, exited_at_ms,
-				session_epoch, session_secret
-			) VALUES
-				(?, 'codex', '/repo', NULL, NULL, '{}', 0, 'listen', ?, ?, NULL, 1, ?),
-				(?, 'codex', '/repo', NULL, NULL, '{}', 0, 'listen', ?, ?, NULL, 1, ?)
-		`,
-			aliceID.String(), t0.Int64(), t0.Int64(), aliceRawSecret,
-			bobID.String(), t0.Int64(), t1.Int64(), bobRawSecret,
-		); err != nil {
-			return err
-		}
-		if _, err := db.Exec(`
-			INSERT INTO messages (
-				id, from_session, to_session, thread_id, body, metadata_json,
-				delivery_state, created_at_ms, delivered_at_ms, delivery_attempts
-			) VALUES (?, ?, ?, NULL, 'migrated and archived payload', '{}', 'delivered', ?, ?, 1)
-		`, msgID.Int64(), aliceID.String(), bobID.String(), t0.Int64(), t1.Int64()); err != nil {
-			return err
-		}
-		return nil
-	}); err != nil {
-		t.Fatalf("SeedLegacySqliteDB: %v", err)
+	aliceSecret, _ := core.ParseSessionSecret(aliceRawSecret)
+	bobSecret, _ := core.ParseSessionSecret(bobRawSecret)
+
+	seedStore, err := bbolt.Open(bboltPath, nil)
+	if err != nil {
+		t.Fatalf("bbolt.Open: %v", err)
 	}
+	if _, err := seedStore.Register(core.RegisterInput{
+		SessionID:       aliceID,
+		Vendor:          vendor,
+		Workspace:       "/repo",
+		Mode:            core.RegisterModeListen,
+		GeneratedSecret: aliceSecret,
+		Now:             t0,
+	}); err != nil {
+		t.Fatalf("Register alice: %v", err)
+	}
+	if _, err := seedStore.Register(core.RegisterInput{
+		SessionID:       bobID,
+		Vendor:          vendor,
+		Workspace:       "/repo",
+		Mode:            core.RegisterModeListen,
+		GeneratedSecret: bobSecret,
+		Now:             t0,
+	}); err != nil {
+		t.Fatalf("Register bob: %v", err)
+	}
+	sent, err := seedStore.SendMessage(core.SendMessageInput{
+		FromSession: aliceID,
+		ToSession:   bobID,
+		Body:        "seeded and archived payload",
+		Now:         t0,
+	})
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	if _, err := seedStore.DrainUnread(bobID, t1, core.RedeliveryPolicy{}); err != nil {
+		t.Fatalf("DrainUnread: %v", err)
+	}
+	if err := seedStore.Close(); err != nil {
+		t.Fatalf("seedStore.Close: %v", err)
+	}
+	msgID := sent.Message.ID
 
 	// Start daemon 10 days after the message was created so the archive sweeper seals it.
 	clk, err := broker.NewManualClockMillis(t0.Int64() + int64(10*24*time.Hour/time.Millisecond))
@@ -837,9 +847,7 @@ func TestRunDaemonAutoMigrateSqliteAndArchiveSweeper(t *testing.T) {
 	}
 
 	cfg := testAppConfig(t)
-	cfg.Storage.DBPath = sqlitePath
 	cfg.Storage.BboltPath = bboltPath
-	cfg.Storage.AutoMigrateSqlite = true
 	cfg.Storage.Archive.Enabled = true
 	cfg.Storage.Archive.Dir = archiveDir
 	cfg.Storage.Archive.IncludeInQueries = true
@@ -886,15 +894,7 @@ func TestRunDaemonAutoMigrateSqliteAndArchiveSweeper(t *testing.T) {
 		}
 	}()
 
-	// Confirm auto-migration created broker.bbolt while leaving broker.sqlite3 intact.
-	if _, err := os.Stat(bboltPath); err != nil {
-		t.Fatalf("expected migrated broker.bbolt at %s: %v", bboltPath, err)
-	}
-	if _, err := os.Stat(sqlitePath); err != nil {
-		t.Fatalf("expected source broker.sqlite3 to remain untouched at %s: %v", sqlitePath, err)
-	}
-
-	// Wait for the background archive-sweeper to seal the migrated terminal message.
+	// Wait for the background archive-sweeper to seal the terminal message.
 	deadline := time.Now().Add(5 * time.Second)
 	var archived bool
 	for time.Now().Before(deadline) {
@@ -906,7 +906,7 @@ func TestRunDaemonAutoMigrateSqliteAndArchiveSweeper(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	if !archived {
-		t.Fatalf("timed out waiting for background archive sweeper to seal migrated message")
+		t.Fatalf("timed out waiting for background archive sweeper to seal message")
 	}
 
 	// Verify GET /messages/{id} serves the sealed message transparently via TieredStore.
@@ -925,7 +925,7 @@ func TestRunDaemonAutoMigrateSqliteAndArchiveSweeper(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /messages/%d status = %d, want 200 (body=%s)", msgID.Int64(), resp.StatusCode, string(bodyBytes))
 	}
-	if !strings.Contains(string(bodyBytes), "migrated and archived payload") {
+	if !strings.Contains(string(bodyBytes), "seeded and archived payload") {
 		t.Fatalf("expected archived message payload in response, got: %s", string(bodyBytes))
 	}
 

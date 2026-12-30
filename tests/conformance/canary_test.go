@@ -21,11 +21,8 @@ import (
 	"github.com/nhooey/agentelegraph/internal/eventlog"
 )
 
-func TestGoSecretCanaryEventLog(t *testing.T) {
-	goBin := binaryPath(t)
-	if !isGoBinary(t, goBin) {
-		t.Skip("AGENTELEGRAPH_BIN is not the Go binary; secret-canary event-log test runs under the Go binary pass")
-	}
+func TestSecretCanaryEventLog(t *testing.T) {
+	bin := binaryPath(t)
 
 	// Synthetic non-matching sentinel values (no vendor token prefixes or high-entropy keys).
 	const (
@@ -65,8 +62,8 @@ func TestGoSecretCanaryEventLog(t *testing.T) {
 	}
 
 	bp := startBroker(t, startBrokerOptions{
-		Bin:        goBin,
-		Fixture:    "go_canary.yaml",
+		Bin:        bin,
+		Fixture:    "canary.yaml",
 		RootDir:    root,
 		ExtraPairs: extraPairs,
 		ExtraEnv:   extraEnv,
@@ -182,7 +179,7 @@ func TestGoSecretCanaryEventLog(t *testing.T) {
 	}
 
 	// 8. Verify config show with tsnet auth_key_env never prints resolved secret
-	cfgShowOut, cfgShowErr, code := runCLI(t, goBin, root, extraEnv, "", "config", "show", "--config", bp.configPath)
+	cfgShowOut, cfgShowErr, code := runCLI(t, bin, root, extraEnv, "", "config", "show", "--config", bp.configPath)
 	if code != 0 {
 		t.Fatalf("config show failed: code=%d stderr=%q", code, cfgShowErr)
 	}

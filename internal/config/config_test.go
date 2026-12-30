@@ -32,12 +32,12 @@ func TestLoadShippedDefaultsValidatesCleanly(t *testing.T) {
 	if eff.Config.EventLog.Sinks.NATS.Stream != "AG_EVENTS" {
 		t.Fatalf("expected default event_log.sinks.nats.stream AG_EVENTS, got %q", eff.Config.EventLog.Sinks.NATS.Stream)
 	}
-	if len(eff.Warnings) != 0 {
-		t.Fatalf("expected zero warnings on shipped defaults, got %+v", eff.Warnings)
+	if eff.Config.Plugins.Storage.Backend != "bbolt" {
+		t.Fatalf("expected default plugins.storage.backend bbolt, got %q", eff.Config.Plugins.Storage.Backend)
 	}
 }
 
-func TestLayeredPrecedenceAndLegacyBridging(t *testing.T) {
+func TestLayeredPrecedence(t *testing.T) {
 	sys := &config.NamedYAML{
 		Label: "system: /etc/agentelegraph/config.yaml",
 		YAML: `
@@ -53,7 +53,7 @@ sessions:
 server:
   port: 7500
 storage:
-  db_path: "/tmp/custom-legacy.sqlite3"
+  bbolt_path: "/tmp/custom-broker.bbolt"
 `,
 	}
 	env := map[string]string{
@@ -70,12 +70,8 @@ storage:
 	if eff.Config.Sessions.TTLSeconds != 1200 {
 		t.Fatalf("system ttl_seconds should persist: got %d", eff.Config.Sessions.TTLSeconds)
 	}
-	sqliteBackend := eff.Config.Plugins.Storage.Backends["sqlite"]
-	if sqliteBackend.SqliteOptions == nil || sqliteBackend.SqliteOptions.DBPath != "/tmp/custom-legacy.sqlite3" {
-		t.Fatalf("legacy storage.db_path should bridge to plugins.storage.backends.sqlite.options.db_path: %+v", sqliteBackend)
-	}
-	if len(eff.Warnings) != 1 || eff.Warnings[0].LegacyKey != "storage.db_path" {
-		t.Fatalf("expected deprecation warning for storage.db_path, got %+v", eff.Warnings)
+	if eff.Config.Storage.BboltPath != "/tmp/custom-broker.bbolt" {
+		t.Fatalf("user storage.bbolt_path should persist: got %q", eff.Config.Storage.BboltPath)
 	}
 }
 

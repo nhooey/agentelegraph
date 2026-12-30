@@ -57,7 +57,7 @@ If `agy` is still waiting on a parked listener during `/exit`, run `agentelegrap
 ### Claude Code
 
 Connect Claude Code to `http://127.0.0.1:7337/mcp` (or install via `agentelegraph setup --clients claude`) and register with `vendor: "claude-code"` (or `supports_claude_channel: true`).
-The broker advertises the experimental `claude/channel` capability and pushes `notifications/claude/channel` notifications over the active Streamable HTTP SSE stream while keeping messages durable in SQLite for reconnect recovery.
+The broker advertises the experimental `claude/channel` capability and pushes `notifications/claude/channel` notifications over the active Streamable HTTP SSE stream while keeping messages durable in `bbolt` for reconnect recovery.
 
 ### Codex CLI
 

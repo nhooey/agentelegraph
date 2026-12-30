@@ -40,8 +40,7 @@ beforeEach(() => {
   delete process.env.AGENTELEGRAPH_LAUNCH_NAME;
   delete process.env.AGENTELEGRAPH_LAUNCH_MODE;
   delete process.env.AGENTELEGRAPH__LAUNCH__MODE;
-  delete process.env.AGENTELEGRAPH_LAUNCH_SYNC_MUX_TITLE;
-  delete process.env.AGENTELEGRAPH__LAUNCH__SYNC_MUX_TITLE;
+  delete process.env.AGENTELEGRAPH__PLUGINS__MULTIPLEXER__SYNC_TITLE;
   delete process.env.TMUX;
   delete process.env.TMUX_PANE;
 });
@@ -176,7 +175,7 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
       { program: "tmux", args: ["rename-window", "--", "worker-a"] },
     ]);
 
-    process.env.AGENTELEGRAPH__LAUNCH__SYNC_MUX_TITLE = "false";
+    process.env.AGENTELEGRAPH__PLUGINS__MULTIPLEXER__SYNC_TITLE = "false";
     assert.deepEqual(planMuxTitleCommands("-lead"), []);
   });
 
@@ -184,7 +183,7 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
     process.env.AGENTELEGRAPH_URL = "http://127.0.0.1:7337/mcp";
     process.env.AGENTELEGRAPH_LAUNCH_NAME = "oc-listen";
     process.env.AGENTELEGRAPH_LAUNCH_MODE = "listen";
-    process.env.AGENTELEGRAPH_LAUNCH_SYNC_MUX_TITLE = "false";
+    process.env.AGENTELEGRAPH__PLUGINS__MULTIPLEXER__SYNC_TITLE = "false";
     process.env.TMUX_PANE = "%7";
 
     const calls: RecordedFetch[] = [];
@@ -351,7 +350,7 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
   it("delivers echo_rendered: true metadata_only inbound messages via envelope.rendered without silent drop", async () => {
     process.env.AGENTELEGRAPH_URL = "http://127.0.0.1:7337/mcp";
     process.env.AGENTELEGRAPH_LAUNCH_NAME = "oc-zero-echo";
-    process.env.AGENTELEGRAPH_LAUNCH_SYNC_MUX_TITLE = "false";
+    process.env.AGENTELEGRAPH__PLUGINS__MULTIPLEXER__SYNC_TITLE = "false";
 
     let waitCalls = 0;
     let promptReceivedResolve: (() => void) | undefined;
@@ -462,7 +461,7 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
   it("logs and surfaces an error toast when promptAsync fails instead of discarding drained deliveries", async () => {
     process.env.AGENTELEGRAPH_URL = "http://127.0.0.1:7337/mcp";
     process.env.AGENTELEGRAPH_LAUNCH_NAME = "oc-err";
-    process.env.AGENTELEGRAPH_LAUNCH_SYNC_MUX_TITLE = "false";
+    process.env.AGENTELEGRAPH__PLUGINS__MULTIPLEXER__SYNC_TITLE = "false";
 
     const loggedErrors: string[] = [];
     console.error = (...args: unknown[]) => {
@@ -576,7 +575,7 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
 
   it("restores persisted 0o600 credentials across opencode --continue, preserves cached mode on register, caches wait session_secret, and prevents cross-session secret leakage", async () => {
     process.env.AGENTELEGRAPH_LAUNCH_MODE = "listen";
-    process.env.AGENTELEGRAPH_LAUNCH_SYNC_MUX_TITLE = "false";
+    process.env.AGENTELEGRAPH__PLUGINS__MULTIPLEXER__SYNC_TITLE = "false";
 
     // Instance 1 registers in on-demand mode and persists state to disk.
     const mock1 = makeMockClient("oc-persisted");
@@ -676,7 +675,7 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
     process.env.AGENTELEGRAPH_URL = "http://127.0.0.1:7337/mcp";
     process.env.AGENTELEGRAPH_LAUNCH_NAME = "oc-race";
     process.env.AGENTELEGRAPH_LAUNCH_MODE = "on-demand";
-    process.env.AGENTELEGRAPH_LAUNCH_SYNC_MUX_TITLE = "false";
+    process.env.AGENTELEGRAPH__PLUGINS__MULTIPLEXER__SYNC_TITLE = "false";
 
     let releaseRegister: (() => void) | undefined;
     const registerGate = new Promise<void>((resolve) => {
@@ -729,7 +728,7 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
     process.env.AGENTELEGRAPH_URL = "http://127.0.0.1:7337/mcp";
     process.env.AGENTELEGRAPH_LAUNCH_NAME = "oc-named";
     process.env.AGENTELEGRAPH_LAUNCH_MODE = "on-demand";
-    process.env.AGENTELEGRAPH_LAUNCH_SYNC_MUX_TITLE = "false";
+    process.env.AGENTELEGRAPH__PLUGINS__MULTIPLEXER__SYNC_TITLE = "false";
 
     const registeredIds: string[] = [];
     globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
@@ -793,7 +792,7 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
   it("sends DELETE /mcp on listener reconnect after broker_restarting", async () => {
     process.env.AGENTELEGRAPH_URL = "http://127.0.0.1:7337/mcp";
     process.env.AGENTELEGRAPH_LAUNCH_NAME = "oc-reconn";
-    process.env.AGENTELEGRAPH_LAUNCH_SYNC_MUX_TITLE = "false";
+    process.env.AGENTELEGRAPH__PLUGINS__MULTIPLEXER__SYNC_TITLE = "false";
 
     let initCount = 0;
     const deletedSessions: string[] = [];
@@ -1039,7 +1038,7 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
     process.env.AGENTELEGRAPH_URL = "http://127.0.0.1:7337/mcp";
     process.env.AGENTELEGRAPH_LAUNCH_NAME = "oc-od";
     process.env.AGENTELEGRAPH_LAUNCH_MODE = "on-demand";
-    process.env.AGENTELEGRAPH_LAUNCH_SYNC_MUX_TITLE = "false";
+    process.env.AGENTELEGRAPH__PLUGINS__MULTIPLEXER__SYNC_TITLE = "false";
 
     const calls: RecordedFetch[] = [];
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -1152,7 +1151,7 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
   });
 
   it("does not overwrite cached session_secret when a cross-session wait response includes session_secret", async () => {
-    process.env.AGENTELEGRAPH_LAUNCH_SYNC_MUX_TITLE = "false";
+    process.env.AGENTELEGRAPH__PLUGINS__MULTIPLEXER__SYNC_TITLE = "false";
 
     const mock = makeMockClient("oc-owner");
     const plugin = await AgentelegraphPlugin({
