@@ -3,6 +3,12 @@
 All notable user-facing changes to `agentelegraph` are documented in this file.
 Release headings follow Keep a Changelog conventions compatible with `cargo-dist` and `parse-changelog`.
 
+## [0.6.1] - 2026-12-30
+
+### Fixed
+
+- **Early `POST /mcp` SSE header flush and keep-alives:** Committed `200 OK` and `text/event-stream` headers via `Flush()` as soon as the SDK dispatches non-`initialize` JSON-RPC calls over `POST /mcp` and started periodic `:\n\n` SSE keep-alives immediately (stopping the loop on write failure) so long-running `wait` and `send` calls do not stall or time out before returning while preserving `202 Accepted` for notifications and HTTP error statuses for invalid or `initialize` requests (#315).
+
 ## [0.6.0] - 2026-12-30
 
 ### Removed
@@ -174,6 +180,7 @@ Initial public release of `agentelegraph`, a local Streamable HTTP MCP broker in
 - **Programmatic display and layered configuration:** Added zero-echo Markdown blockquote message cards, `agentelegraph preview`, and layered YAML configuration with JSON Schema export and `agentelegraph config` subcommands (#19, #27, #30, #44, #69, #118, #122, #148).
 - **Packaging and test harnesses:** Added Nix flake packages, Home Manager and nix-darwin service modules, local `cargo-dist` GitHub Releases and Homebrew tap packaging (`nhooey/tap/agentelegraph`), a live four-agent ring test (`agentelegraph-live-test`), a declarative Rust `tmux` soak driver (`agentelegraph-mux-e2e`), and upstream Antigravity workaround canaries (`check-agy-workarounds`) (#3, #52, #76, #94, #158, #160).
 
+[0.6.1]: https://github.com/nhooey/agentelegraph/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/nhooey/agentelegraph/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/nhooey/agentelegraph/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/nhooey/agentelegraph/compare/v0.3.0...v0.4.0
