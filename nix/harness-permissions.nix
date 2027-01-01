@@ -1,62 +1,37 @@
+let
+  cliSubcommands = [
+    "session-title"
+    "status"
+    "activity"
+    "query"
+    "unread"
+    "send"
+    "wait"
+    "revoke"
+    "ack"
+    "messages"
+    "cancel-waiter"
+    "preview"
+    "config show"
+    "config check"
+    "config print-default"
+    "config schema"
+  ];
+in
 {
   antigravity.allow = [
     "mcp(agentelegraph_broker/*)"
-    "command(agentelegraph session-title)"
-    "command(agentelegraph status)"
-    "command(agentelegraph activity)"
-    "command(agentelegraph query)"
-    "command(agentelegraph unread)"
-    "command(agentelegraph send)"
-    "command(agentelegraph wait)"
-    "command(agentelegraph revoke)"
-    "command(agentelegraph ack)"
-    "command(agentelegraph messages)"
-    "command(agentelegraph cancel-waiter)"
-    "command(agentelegraph preview)"
-    "command(agentelegraph config show)"
-    "command(agentelegraph config check)"
-    "command(agentelegraph config print-default)"
-    "command(agentelegraph config schema)"
-  ];
+  ]
+  ++ map (subcmd: "command(agentelegraph ${subcmd})") cliSubcommands;
 
   claude.allow = [
     "mcp__plugin_agentelegraph_agentelegraph__*"
     "mcp__agentelegraph__*"
-    "Bash(agentelegraph session-title:*)"
-    "Bash(agentelegraph status:*)"
-    "Bash(agentelegraph activity:*)"
-    "Bash(agentelegraph query:*)"
-    "Bash(agentelegraph unread:*)"
-    "Bash(agentelegraph send:*)"
-    "Bash(agentelegraph wait:*)"
-    "Bash(agentelegraph revoke:*)"
-    "Bash(agentelegraph ack:*)"
-    "Bash(agentelegraph messages:*)"
-    "Bash(agentelegraph cancel-waiter:*)"
-    "Bash(agentelegraph preview:*)"
-    "Bash(agentelegraph config show:*)"
-    "Bash(agentelegraph config check:*)"
-    "Bash(agentelegraph config print-default:*)"
-    "Bash(agentelegraph config schema:*)"
-  ];
+  ]
+  ++ map (subcmd: "Bash(agentelegraph ${subcmd}:*)") cliSubcommands;
 
   grok.allow = [
     "MCPTool(agentelegraph__*)"
-    "Bash(agentelegraph session-title *)"
-    "Bash(agentelegraph status *)"
-    "Bash(agentelegraph activity *)"
-    "Bash(agentelegraph query *)"
-    "Bash(agentelegraph unread *)"
-    "Bash(agentelegraph send *)"
-    "Bash(agentelegraph wait *)"
-    "Bash(agentelegraph revoke *)"
-    "Bash(agentelegraph ack *)"
-    "Bash(agentelegraph messages *)"
-    "Bash(agentelegraph cancel-waiter *)"
-    "Bash(agentelegraph preview *)"
-    "Bash(agentelegraph config show *)"
-    "Bash(agentelegraph config check *)"
-    "Bash(agentelegraph config print-default *)"
-    "Bash(agentelegraph config schema *)"
-  ];
+  ]
+  ++ map (subcmd: "Bash(agentelegraph ${subcmd} *)") cliSubcommands;
 }

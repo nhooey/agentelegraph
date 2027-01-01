@@ -16,10 +16,11 @@ import (
 
 	"github.com/nhooey/agentelegraph/internal/config"
 	"github.com/nhooey/agentelegraph/internal/server"
+	"github.com/nhooey/agentelegraph/internal/version"
 )
 
-// Version is the Go single-binary version string.
-const Version = "0.7.0"
+// Version is the Go single-binary version string, sourced from internal/version.Version.
+var Version = version.Version
 
 // ExitError wraps an error with a specific process exit code (for example exit 2 on `config check`).
 type ExitError struct {

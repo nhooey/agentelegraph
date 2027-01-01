@@ -6,7 +6,7 @@
 {
   go-test = pkgs.stdenv.mkDerivation {
     name = "agentelegraph-go-test";
-    src = goBuild.src;
+    src = goBuild.checkSrc;
     nativeBuildInputs = [ pkgs.go ];
     dontConfigure = true;
     dontInstall = true;
@@ -24,7 +24,7 @@
 
   go-conformance = pkgs.stdenv.mkDerivation {
     name = "agentelegraph-go-conformance";
-    src = goBuild.src;
+    src = goBuild.checkSrc;
     nativeBuildInputs = [ pkgs.go ];
     dontConfigure = true;
     dontInstall = true;
@@ -42,7 +42,7 @@
 
   go-lint = pkgs.stdenv.mkDerivation {
     name = "agentelegraph-go-lint";
-    src = goBuild.src;
+    src = goBuild.checkSrc;
     nativeBuildInputs = [
       pkgs.go
       pkgs.golangci-lint

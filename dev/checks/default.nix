@@ -31,12 +31,26 @@ let
     inherit pkgs harnessPermissions;
   };
   agentelegraphBin = pkgs.lib.getExe agentelegraph;
+  agentelegraphSlimBin = pkgs.lib.getExe goBuild.slimPackage;
   pluginProxyWiringCheck =
     pkgs.runCommand "check-plugin-proxy-wiring"
       {
         nativeBuildInputs = [ pkgs.jq ];
       }
       ''
+        test "$("${agentelegraphBin}" --version)" = "agentelegraph ${goBuild.version}"
+        test "$("${agentelegraphSlimBin}" --version)" = "agentelegraph ${goBuild.version}"
+
+        for manifest in \
+          "${pluginPackages.antigravity-plugin}/plugin.json" \
+          "${pluginPackages.plugin}/.claude-plugin/plugin.json" \
+          "${pluginPackages.codex-plugin}/.codex-plugin/plugin.json" \
+          "${pluginPackages.grok-plugin}/plugin.json"; do
+          jq --exit-status --arg version "${goBuild.version}" '
+            .version == $version
+          ' "$manifest" > /dev/null
+        done
+
         jq --exit-status --arg bin "${agentelegraphBin}" '
           .mcpServers.agentelegraph.command == $bin
           and .mcpServers.agentelegraph.args == ["mcp-proxy"]
