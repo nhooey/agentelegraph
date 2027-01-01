@@ -277,11 +277,12 @@ type SetupPlanInput struct {
 }
 
 type embeddedPluginAssets struct {
-	manifestPath string
-	mcpPath      string
-	hooksPath    string
-	sidecarPath  string
-	scriptPath   string
+	manifestPath  string
+	mcpPath       string
+	hooksPath     string
+	sidecarPath   string
+	scriptPath    string
+	helperDirPath string
 }
 
 var harnessPluginAssetPaths = map[harness.Harness]embeddedPluginAssets{
@@ -306,7 +307,8 @@ var harnessPluginAssetPaths = map[harness.Harness]embeddedPluginAssets{
 		hooksPath:    "plugins/grok/hooks.json",
 	},
 	harness.HarnessOpenCode: {
-		scriptPath: "plugins/opencode/agentelegraph.ts",
+		scriptPath:    "plugins/opencode/agentelegraph.ts",
+		helperDirPath: "plugins/opencode/agentelegraph",
 	},
 }
 
@@ -319,6 +321,36 @@ func readEmbeddedPluginAsset(relPath string) (string, error) {
 		return "", fmt.Errorf("read embedded plugin asset %q: %w", relPath, err)
 	}
 	return string(raw), nil
+}
+
+func planEmbeddedDirFiles(embedRoot, destRoot string) ([]PlannedFile, error) {
+	cleanRoot := strings.TrimSuffix(embedRoot, "/")
+	var files []PlannedFile
+	err := fs.WalkDir(agentelegraph.PluginsFS, cleanRoot, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() || !d.Type().IsRegular() {
+			return nil
+		}
+		rel, ok := strings.CutPrefix(path, cleanRoot+"/")
+		if !ok {
+			return nil
+		}
+		content, err := readEmbeddedPluginAsset(path)
+		if err != nil {
+			return err
+		}
+		files = append(files, PlannedFile{
+			Path:     filepath.Join(destRoot, filepath.FromSlash(rel)),
+			Contents: content,
+		})
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("walk embedded plugin dir %q: %w", embedRoot, err)
+	}
+	return files, nil
 }
 
 // PlanSetup purely computes the deterministic list of files `agentelegraph setup` will write
@@ -495,6 +527,16 @@ func planHarnessSetup(
 				Path:     joinSegments(configDir, adapter.Setup.PluginScriptRel),
 				Contents: script,
 			})
+		}
+		if assets.helperDirPath != "" && len(adapter.Setup.PluginHelpersRel) > 0 {
+			helperFiles, err := planEmbeddedDirFiles(
+				assets.helperDirPath,
+				joinSegments(configDir, adapter.Setup.PluginHelpersRel),
+			)
+			if err != nil {
+				return nil, err
+			}
+			files = append(files, helperFiles...)
 		}
 		files = append(files, PlannedFile{
 			Path:     filepath.Join(configDir, "skills", "agentelegraph", "SKILL.md"),

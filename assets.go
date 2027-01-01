@@ -30,7 +30,7 @@ var SkillMD []byte
 var LaunchdPlistIn []byte
 
 // PluginsFS embeds the tracked harness plugin manifests, MCP configs, hooks, sidecars,
-// and OpenCode plugin script verbatim from plugins/.
+// and OpenCode plugin script and helper modules verbatim from plugins/.
 //
-//go:embed all:plugins/antigravity all:plugins/claude all:plugins/codex all:plugins/grok plugins/opencode/agentelegraph.ts
+//go:embed all:plugins/antigravity all:plugins/claude all:plugins/codex all:plugins/grok plugins/opencode/agentelegraph.ts all:plugins/opencode/agentelegraph
 var PluginsFS embed.FS

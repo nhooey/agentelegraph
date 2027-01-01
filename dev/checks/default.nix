@@ -68,6 +68,10 @@ let
           and .args == ["push-bridge", "--harness", "antigravity-app"]
         ' "${pluginPackages.antigravity-plugin}/sidecars/agentelegraph-push/sidecar.json" > /dev/null
 
+        test -f "${pluginPackages.opencode-plugin}/agentelegraph.ts"
+        for helper in types env state envelopes format listener hooks; do
+          test -f "${pluginPackages.opencode-plugin}/agentelegraph/$helper.ts"
+        done
         test -f "${pluginPackages.opencode-plugin}/skills/agentelegraph/SKILL.md"
 
         jq --exit-status '

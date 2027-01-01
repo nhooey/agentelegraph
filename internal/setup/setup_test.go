@@ -3,10 +3,14 @@ package setup
 import (
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/nhooey/agentelegraph"
 )
 
 func TestPlanSetupAllSevenClientsAndDryRun(t *testing.T) {
@@ -286,6 +290,89 @@ func TestGrokSetupHooksManifestAndConfigTOMLMerge(t *testing.T) {
 		var se *SetupError
 		if !errors.As(err, &se) || se.Kind != SetupErrInvalidExistingConfig {
 			t.Fatalf("expected SetupErrInvalidExistingConfig for %q, got %v", bad, err)
+		}
+	}
+}
+
+func TestOpenCodeSetupPlansAndWritesPluginHelpers(t *testing.T) {
+	home := t.TempDir()
+	xdgConfigHome := filepath.Join(home, "xdg-config")
+	configDir := OpenCodeConfigDir(home, xdgConfigHome)
+
+	files, err := PlanSetup(SetupPlanInput{
+		Clients:       []ClientKind{ClientOpenCode},
+		HomeDir:       home,
+		XDGConfigHome: xdgConfigHome,
+		BinPath:       "/opt/local/bin/agentelegraph",
+		BrokerURL:     "http://127.0.0.1:7337/mcp",
+		Transport:     MCPTransportStdioProxy,
+	}, map[string]string{})
+	if err != nil {
+		t.Fatalf("PlanSetup opencode: %v", err)
+	}
+
+	byPath := make(map[string]string, len(files))
+	var helperPaths []string
+	helpersDir := filepath.Join(configDir, "plugins", "agentelegraph")
+	for _, f := range files {
+		byPath[f.Path] = f.Contents
+		if strings.HasPrefix(f.Path, helpersDir+string(filepath.Separator)) {
+			helperPaths = append(helperPaths, f.Path)
+		}
+		if strings.HasSuffix(f.Path, "agentelegraph.test.ts") {
+			t.Fatalf("unexpected test file in setup plan: %s", f.Path)
+		}
+	}
+
+	scriptPath := filepath.Join(configDir, "plugins", "agentelegraph.ts")
+	wantScript, err := fs.ReadFile(agentelegraph.PluginsFS, "plugins/opencode/agentelegraph.ts")
+	if err != nil {
+		t.Fatalf("read embedded agentelegraph.ts: %v", err)
+	}
+	if got, ok := byPath[scriptPath]; !ok || got != string(wantScript) {
+		t.Fatalf("planned %s missing or mismatched (present=%v)", scriptPath, ok)
+	}
+
+	wantHelpers := []string{
+		"env.ts",
+		"envelopes.ts",
+		"format.ts",
+		"hooks.ts",
+		"listener.ts",
+		"state.ts",
+		"types.ts",
+	}
+	wantHelperPaths := make([]string, len(wantHelpers))
+	for i, name := range wantHelpers {
+		wantHelperPaths[i] = filepath.Join(helpersDir, name)
+	}
+	if !slices.Equal(helperPaths, wantHelperPaths) {
+		t.Fatalf("planned helper paths = %v, want %v", helperPaths, wantHelperPaths)
+	}
+
+	for _, name := range wantHelpers {
+		embedPath := "plugins/opencode/agentelegraph/" + name
+		wantBytes, err := fs.ReadFile(agentelegraph.PluginsFS, embedPath)
+		if err != nil {
+			t.Fatalf("read embedded %s: %v", embedPath, err)
+		}
+		destPath := filepath.Join(helpersDir, name)
+		if got := byPath[destPath]; got != string(wantBytes) {
+			t.Fatalf("planned %s contents mismatch", destPath)
+		}
+	}
+
+	if err := ApplyPlan(files, false); err != nil {
+		t.Fatalf("ApplyPlan opencode: %v", err)
+	}
+
+	for _, f := range files {
+		gotBytes, err := os.ReadFile(f.Path)
+		if err != nil {
+			t.Fatalf("read applied %s: %v", f.Path, err)
+		}
+		if string(gotBytes) != f.Contents {
+			t.Fatalf("applied %s contents mismatch", f.Path)
 		}
 	}
 }

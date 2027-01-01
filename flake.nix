@@ -207,6 +207,8 @@
               name = "agentelegraph";
               version = "0.7.0";
               postPatch = ''
+                cp -r ${./plugins/opencode/agentelegraph} agentelegraph
+                chmod -R u+w agentelegraph
                 install -D --mode=u=rw,go=r ${./skills/agentelegraph/SKILL.md} skills/agentelegraph/SKILL.md
               '';
             };
