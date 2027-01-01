@@ -19,7 +19,7 @@ import (
 )
 
 // Version is the Go single-binary version string.
-const Version = "0.6.1"
+const Version = "0.7.0"
 
 // ExitError wraps an error with a specific process exit code (for example exit 2 on `config check`).
 type ExitError struct {
