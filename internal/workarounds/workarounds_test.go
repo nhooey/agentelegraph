@@ -1,7 +1,6 @@
 package workarounds
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -66,9 +65,6 @@ func TestScreenDetectorsAndTrustPromptStateMachine(t *testing.T) {
 	}
 	if !DetectProtobufPanicOrHookError("hook panicked: type mismatch: cannot convert string to message") {
 		t.Fatal("expected protobuf panic to be detected")
-	}
-	if !DetectToolTimeoutError("MCP error -32001: Request timed out") {
-		t.Fatal("expected tool timeout error to be detected")
 	}
 
 	pane := &fakeTrustPane{screen: "Loading..."}
@@ -222,27 +218,29 @@ func TestRemainingProbeClassifiers(t *testing.T) {
 	}
 
 	// sidecar-agentapi-availability
+	if got := ClassifyHostSurface(true, true, true); got != HostSurfaceAgyCLI {
+		t.Fatalf("ClassifyHostSurface(agy+agentapi) = %s, want %s", got, HostSurfaceAgyCLI)
+	}
+	if got := ClassifyHostSurface(false, true, true); got != HostSurfaceAntigravityApp {
+		t.Fatalf("ClassifyHostSurface(app-only) = %s, want %s", got, HostSurfaceAntigravityApp)
+	}
 	if r := ClassifySidecarAgentapiAvailability(SidecarAgentapiAvailabilityObservation{ThrowawaySidecarManifestValid: true, AgyHelpInspected: true}); r.Status != StatusStillBroken {
 		t.Fatalf("sidecar still-broken got %s", r.Status)
 	}
-	if r := ClassifySidecarAgentapiAvailability(SidecarAgentapiAvailabilityObservation{ThrowawaySidecarManifestValid: true, AgentapiOnPath: true, AgentapiSendMessageSupported: true}); r.Status != StatusFixed {
-		t.Fatalf("sidecar fixed got %s", r.Status)
-	}
-
-	// stdio-background-hints
-	ev := ParseStdioMockLog("initialize=1\ntools_list=1\nparked_tool_called=1\nstdin_eof_seen=1\n")
-	if !ev.InitializeSeen || !ev.ToolsListSeen || !ev.ParkedToolCalled || !ev.StdinEOFSeen {
-		t.Fatalf("unexpected ParseStdioMockLog: %+v", ev)
-	}
-	if r := ClassifyStdioBackgroundHints(StdioBackgroundHintsObservation{
-		InitializeSeen: true, ToolsListSeen: true, ParkedToolCalled: true, BackgroundAckSeen: true, StdinEOFSeen: true,
-	}); r.Status != StatusFixed {
-		t.Fatalf("stdio-bg fixed got %s", r.Status)
-	}
-	if r := ClassifyStdioBackgroundHints(StdioBackgroundHintsObservation{
-		InitializeSeen: true, ToolsListSeen: true, ParkedToolCalled: true, TimeoutErrorSeen: true,
+	if r := ClassifySidecarAgentapiAvailability(SidecarAgentapiAvailabilityObservation{
+		ThrowawaySidecarManifestValid: true, AgyHelpInspected: true, AgentapiOnPath: true, AgentapiSendMessageSupported: true,
 	}); r.Status != StatusStillBroken {
-		t.Fatalf("stdio-bg timeout got %s", r.Status)
+		t.Fatalf("sidecar agy-cli ambient agentapi should stay still-broken, got %s", r.Status)
+	}
+	if r := ClassifySidecarAgentapiAvailability(SidecarAgentapiAvailabilityObservation{
+		ThrowawaySidecarManifestValid: true, AgyHelpInspected: true, SidecarCLISupported: true, AgentapiOnPath: true, AgentapiSendMessageSupported: true,
+	}); r.Status != StatusFixed {
+		t.Fatalf("sidecar agy-cli with sidecar help fixed got %s", r.Status)
+	}
+	if r := ClassifySidecarAgentapiAvailability(SidecarAgentapiAvailabilityObservation{
+		ThrowawaySidecarManifestValid: true, AgyHelpInspected: false, AgentapiOnPath: true, AgentapiSendMessageSupported: true,
+	}); r.Status != StatusFixed {
+		t.Fatalf("sidecar app-only fixed got %s", r.Status)
 	}
 }
 
@@ -311,37 +309,6 @@ func TestMockServerHTTPAndSSE(t *testing.T) {
 	}
 	if !srv.State.DeleteMCPSeen.Load() {
 		t.Fatal("expected DeleteMCPSeen")
-	}
-}
-
-func TestInternalStdioMockServer(t *testing.T) {
-	logPath := filepath.Join(t.TempDir(), "stdio.log")
-	in := strings.Join([]string{
-		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
-		`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`,
-		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"canary_park","arguments":{"label":"t"}}}`,
-		`{"jsonrpc":"2.0","method":"notifications/cancelled"}`,
-	}, "\n") + "\n"
-	var out bytes.Buffer
-	code := RunInternalStdioMockServer(strings.NewReader(in), &out, logPath)
-	if code != 0 {
-		t.Fatalf("exit code = %d, want 0", code)
-	}
-	scanner := bufio.NewScanner(&out)
-	lines := 0
-	for scanner.Scan() {
-		lines++
-	}
-	if lines != 3 {
-		t.Fatalf("expected 3 JSON-RPC replies, got %d:\n%s", lines, out.String())
-	}
-	rawLog, err := os.ReadFile(logPath)
-	if err != nil {
-		t.Fatalf("read log: %v", err)
-	}
-	ev := ParseStdioMockLog(string(rawLog))
-	if !ev.InitializeSeen || !ev.ToolsListSeen || !ev.ParkedToolCalled || !ev.CancelNotificationSeen || !ev.StdinEOFSeen {
-		t.Fatalf("unexpected stdio events: %+v", ev)
 	}
 }
 

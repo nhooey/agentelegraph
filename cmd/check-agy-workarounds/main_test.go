@@ -26,7 +26,7 @@ func TestDryRunJSONParityWithShellCheckContract(t *testing.T) {
 	if err := json.Unmarshal([]byte(stdout), &report); err != nil {
 		t.Fatalf("unmarshal dry-run JSON: %v\n%s", err, stdout)
 	}
-	if !report.DryRun || report.ExitCode != 0 || len(report.PlannedProbes) != 9 {
+	if !report.DryRun || report.ExitCode != 0 || len(report.PlannedProbes) != 8 {
 		t.Fatalf("unexpected dry-run report: %+v", report)
 	}
 
@@ -54,8 +54,8 @@ func TestListFilterAndInconclusiveExitCode(t *testing.T) {
 	if err := json.Unmarshal([]byte(stdout), &specs); err != nil {
 		t.Fatalf("unmarshal --list JSON: %v", err)
 	}
-	if len(specs) != 9 {
-		t.Fatalf("expected 9 specs, got %d", len(specs))
+	if len(specs) != 8 {
+		t.Fatalf("expected 8 specs, got %d", len(specs))
 	}
 
 	// Missing agy binary returns exit code 2 (inconclusive).

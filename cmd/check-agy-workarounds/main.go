@@ -14,15 +14,13 @@ import (
 )
 
 type cliOptions struct {
-	check                   string
-	filter                  string
-	agyBin                  string
-	timeoutSeconds          uint64
-	jsonOutput              bool
-	dryRun                  bool
-	listProbes              bool
-	internalStdioMockServer bool
-	stdioLogFile            string
+	check          string
+	filter         string
+	agyBin         string
+	timeoutSeconds uint64
+	jsonOutput     bool
+	dryRun         bool
+	listProbes     bool
 }
 
 func newRootCmd(stdout, stderr io.Writer, exitCode *int) *cobra.Command {
@@ -39,7 +37,7 @@ EXIT CODES:
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			*exitCode = execute(opts, os.Stdin, stdout, stderr)
+			*exitCode = execute(opts, stdout, stderr)
 			return nil
 		},
 	}
@@ -52,20 +50,13 @@ EXIT CODES:
 	flags.BoolVar(&opts.jsonOutput, "json", false, "Emit machine-readable JSON report on stdout")
 	flags.BoolVar(&opts.dryRun, "dry-run", false, "Print planned probes and exit 0 without spawning agy or tmux")
 	flags.BoolVar(&opts.listProbes, "list", false, "List all available workaround retirement probes and exit 0")
-	flags.BoolVar(&opts.internalStdioMockServer, "internal-stdio-mock-server", false, "Internal stdio mock MCP server mode")
-	flags.StringVar(&opts.stdioLogFile, "stdio-log-file", "", "Internal stdio mock event log file")
-	_ = flags.MarkHidden("internal-stdio-mock-server")
-	_ = flags.MarkHidden("stdio-log-file")
 
 	cmd.SetOut(stdout)
 	cmd.SetErr(stderr)
 	return cmd
 }
 
-func execute(opts *cliOptions, stdin io.Reader, stdout, stderr io.Writer) int {
-	if opts.internalStdioMockServer {
-		return workarounds.RunInternalStdioMockServer(stdin, stdout, opts.stdioLogFile)
-	}
+func execute(opts *cliOptions, stdout, stderr io.Writer) int {
 	if opts.timeoutSeconds == 0 {
 		_, _ = fmt.Fprintln(stderr, "error: --timeout-seconds must be greater than zero")
 		return 2

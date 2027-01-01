@@ -1,7 +1,6 @@
 package workarounds
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -131,7 +129,7 @@ func (s *MockMCPState) unsubscribeSSE(ch chan string) {
 
 func toolDefinitions(mode ProbeKind) []map[string]any {
 	switch mode {
-	case ProbeExitHang, ProbeStdioBackgroundHints:
+	case ProbeExitHang:
 		return []map[string]any{
 			{
 				"name":        CanaryParkTool,
@@ -433,124 +431,4 @@ func writeJSONOK(w http.ResponseWriter, sessionID string, body any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(body)
-}
-
-func appendStdioEvent(logPath, event string) {
-	if strings.TrimSpace(logPath) == "" {
-		return
-	}
-	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		return
-	}
-	defer func() { _ = f.Close() }()
-	_, _ = fmt.Fprintln(f, event)
-}
-
-// RunInternalStdioMockServer runs a newline-delimited JSON-RPC 2.0 stdio MCP server
-// for the `stdio-background-hints` probe, recording lifecycle events to logPath.
-func RunInternalStdioMockServer(in io.Reader, out io.Writer, logPath string) int {
-	scanner := bufio.NewScanner(in)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	var parkedReqID any
-	hasParked := false
-
-	for scanner.Scan() {
-		trimmed := strings.TrimSpace(scanner.Text())
-		if trimmed == "" {
-			continue
-		}
-		var payload map[string]any
-		if err := json.Unmarshal([]byte(trimmed), &payload); err != nil {
-			continue
-		}
-		method, _ := payload["method"].(string)
-		reqID, hasID := payload["id"]
-
-		var response map[string]any
-		switch method {
-		case "initialize":
-			appendStdioEvent(logPath, "initialize=1")
-			response = map[string]any{
-				"jsonrpc": "2.0",
-				"id":      reqID,
-				"result": map[string]any{
-					"protocolVersion": MCPProtocolVersion,
-					"capabilities":    map[string]any{"tools": map[string]any{}},
-					"serverInfo": map[string]any{
-						"name":    "agy-workaround-canary-stdio",
-						"version": "0.1.0",
-					},
-				},
-			}
-		case "notifications/initialized":
-		case "notifications/cancelled":
-			appendStdioEvent(logPath, "cancel_notification_seen=1")
-			if hasParked {
-				response = map[string]any{
-					"jsonrpc": "2.0",
-					"id":      parkedReqID,
-					"result": map[string]any{
-						"content": []map[string]any{
-							{"type": "text", "text": "CANARY_PARK_RELEASED"},
-						},
-					},
-				}
-				parkedReqID = nil
-				hasParked = false
-			}
-		case "ping":
-			response = map[string]any{
-				"jsonrpc": "2.0",
-				"id":      reqID,
-				"result":  map[string]any{},
-			}
-		case "tools/list":
-			appendStdioEvent(logPath, "tools_list=1")
-			response = map[string]any{
-				"jsonrpc": "2.0",
-				"id":      reqID,
-				"result": map[string]any{
-					"tools": toolDefinitions(ProbeStdioBackgroundHints),
-				},
-			}
-		case "tools/call":
-			params, _ := payload["params"].(map[string]any)
-			toolName, _ := params["name"].(string)
-			if toolName == CanaryParkTool {
-				appendStdioEvent(logPath, "parked_tool_called=1")
-				parkedReqID = reqID
-				hasParked = true
-			} else {
-				response = map[string]any{
-					"jsonrpc": "2.0",
-					"id":      reqID,
-					"error": map[string]any{
-						"code":    -32601,
-						"message": fmt.Sprintf("unknown tool: %s", toolName),
-					},
-				}
-			}
-		default:
-			if hasID && reqID != nil {
-				response = map[string]any{
-					"jsonrpc": "2.0",
-					"id":      reqID,
-					"error": map[string]any{
-						"code":    -32601,
-						"message": fmt.Sprintf("method not found: %s", method),
-					},
-				}
-			}
-		}
-
-		if response != nil {
-			if encoded, err := json.Marshal(response); err == nil {
-				_, _ = fmt.Fprintln(out, string(encoded))
-			}
-		}
-	}
-
-	appendStdioEvent(logPath, "stdin_eof_seen=1")
-	return 0
 }
