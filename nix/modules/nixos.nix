@@ -66,7 +66,7 @@ in
         message = "services.agentelegraph.environmentFile must reference a runtime file outside ${builtins.storeDir}.";
       };
 
-    environment.systemPackages = [ cfg.package ] ++ common.mkPluginPackages cfg;
+    environment.systemPackages = [ cfg.package ];
 
     users.users = mkIf (cfg.user == "agentelegraph") {
       agentelegraph = {
@@ -86,7 +86,7 @@ in
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
       wantedBy = [ "multi-user.target" ];
-      path = [ cfg.package ] ++ common.mkPluginPackages cfg;
+      path = [ cfg.package ];
       environment = {
         HOME = stateDir;
       };

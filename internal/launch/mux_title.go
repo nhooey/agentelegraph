@@ -50,16 +50,23 @@ func MuxEnvFromEnv() MuxEnv {
 // MuxTitleOptions governs multiplexer title synchronization.
 type MuxTitleOptions struct {
 	SyncMuxTitle bool
+	Fallback     config.MultiplexerFallback
 }
 
-// DefaultMuxTitleOptions returns MuxTitleOptions with SyncMuxTitle enabled.
+// DefaultMuxTitleOptions returns MuxTitleOptions with SyncMuxTitle enabled and OSC 2 fallback.
 func DefaultMuxTitleOptions() MuxTitleOptions {
-	return MuxTitleOptions{SyncMuxTitle: true}
+	return MuxTitleOptions{
+		SyncMuxTitle: true,
+		Fallback:     config.MultiplexerFallbackOsc2,
+	}
 }
 
-// MuxTitleOptionsFromConfig projects MultiplexerPluginDomainConfig into MuxTitleOptions.
-func MuxTitleOptionsFromConfig(cfg config.MultiplexerPluginDomainConfig) MuxTitleOptions {
-	return MuxTitleOptions{SyncMuxTitle: cfg.SyncTitle}
+// MuxTitleOptionsFromConfig projects MultiplexerConfig into MuxTitleOptions.
+func MuxTitleOptionsFromConfig(cfg config.MultiplexerConfig) MuxTitleOptions {
+	return MuxTitleOptions{
+		SyncMuxTitle: cfg.SyncTitle,
+		Fallback:     cfg.Fallback,
+	}
 }
 
 // MuxCommand describes an external command planned for a multiplexer title update.
@@ -119,6 +126,9 @@ func PlanMuxTitleSync(title string, env MuxEnv, options MuxTitleOptions) *MuxTit
 				{Program: "tmux", Args: args},
 			},
 		}
+	}
+	if options.Fallback == config.MultiplexerFallbackNone {
+		return nil
 	}
 	return &MuxTitleAction{
 		Kind: MuxTitleActionWriteOSC2,
@@ -202,7 +212,7 @@ func SyncMuxTitle(title string, options MuxTitleOptions) {
 func SyncMuxTitleFromEnv(title string) {
 	opts := DefaultMuxTitleOptions()
 	if effective, err := config.LoadFromEnvironment(nil, config.FlagOverrides{}); err == nil {
-		opts = MuxTitleOptionsFromConfig(effective.Config.Plugins.Multiplexer)
+		opts = MuxTitleOptionsFromConfig(effective.Config.Multiplexer)
 	}
 	SyncMuxTitle(title, opts)
 }

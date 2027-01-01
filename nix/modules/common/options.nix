@@ -13,7 +13,6 @@ let
   inherit (submodules)
     archiveRuleSubmodule
     federationPeerSubmodule
-    mkExternalPluginSubmodule
     policyGrantSubmodule
     staticIdentitySubmodule
     ;
@@ -495,66 +494,29 @@ let
       description = "Downstream-agnostic CloudEvents 1.0 append-only event log settings serialized into --system-config when enabled or configured.";
     };
 
-    plugins = mkOption {
+    multiplexer = mkOption {
       type = types.submodule {
         options = {
-          storage = {
-            backend = mkOption {
-              type = types.nullOr types.str;
-              default = null;
-              description = "Active storage backend alias selected from plugins.storage.backends.";
-            };
-
-            backends = mkOption {
-              type = types.attrsOf (mkExternalPluginSubmodule {
-                extraOptions.kind = mkOption {
-                  type = types.enum [
-                    "bbolt"
-                    "external"
-                  ];
-                  default = "external";
-                  description = "Storage backend kind (bbolt or external).";
-                };
-              });
-              default = { };
-              description = "Named storage backend definitions keyed by alias.";
-            };
+          syncTitle = mkOption {
+            type = types.nullOr types.bool;
+            default = null;
+            description = "Synchronizes the terminal or multiplexer title with the resolved session name.";
           };
 
-          multiplexer = {
-            syncTitle = mkOption {
-              type = types.nullOr types.bool;
-              default = null;
-              description = "Synchronizes the terminal or multiplexer title with the resolved session name.";
-            };
-
-            fallback = mkOption {
-              type = types.nullOr (
-                types.enum [
-                  "osc2"
-                  "none"
-                ]
-              );
-              default = null;
-              description = "Fallback title mechanism when no configured multiplexer plugin matches detect.";
-            };
-
-            order = mkOption {
-              type = types.nullOr (types.listOf types.str);
-              default = null;
-              description = "Ordered priority list of multiplexer plugin aliases tried during detect.";
-            };
-
-            plugins = mkOption {
-              type = types.attrsOf (mkExternalPluginSubmodule { });
-              default = { };
-              description = "Named multiplexer plugin definitions keyed by alias.";
-            };
+          fallback = mkOption {
+            type = types.nullOr (
+              types.enum [
+                "osc2"
+                "none"
+              ]
+            );
+            default = null;
+            description = "Fallback title mechanism when not running inside tmux (osc2 or none).";
           };
         };
       };
       default = { };
-      description = "Structured plugin configuration serialized into the generated --system-config YAML file.";
+      description = "Terminal and multiplexer title synchronization settings serialized into --system-config.";
     };
 
     sessions = mkOption {

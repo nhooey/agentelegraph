@@ -1,26 +1,16 @@
 {
   lib,
   pkgs,
-  validators,
 }:
 let
   inherit (lib)
     foldlAttrs
     hasPrefix
-    isDerivation
     mapAttrs
     optionalAttrs
     ;
 
-  inherit (validators) isExternalPlugin;
-
   yamlFormat = pkgs.formats.yaml { };
-
-  # Domain-level Nix option keys whose YAML schema names use snake_case.
-  # Applied only at the domain object level (never to user plugin aliases or opaque `options` maps).
-  domainOptionKeyMap = {
-    syncTitle = "sync_title";
-  };
 
   displayOptionKeyMap = {
     registerPrefix = "register_prefix";
@@ -46,64 +36,14 @@ let
     inboundUnreadFooter = "inbound_unread_footer";
   };
 
-  serializePluginEntry =
-    plugin:
-    let
-      kind = plugin.kind or "external";
-    in
-    if kind == "external" then
-      {
-        inherit kind;
-      }
-      // optionalAttrs (plugin.command != null) {
-        inherit (plugin) command;
-      }
-      // optionalAttrs (plugin.args != [ ]) {
-        inherit (plugin) args;
-      }
-      // optionalAttrs (plugin.env != { }) {
-        inherit (plugin) env;
-      }
-      // optionalAttrs (plugin.timeoutMs != null) {
-        timeout_ms = plugin.timeoutMs;
-      }
-      // optionalAttrs (plugin.startup != null) {
-        inherit (plugin) startup;
-      }
-      // optionalAttrs (plugin.restartPolicy != null) {
-        restart_policy = plugin.restartPolicy;
-      }
-      // optionalAttrs (plugin.options != { }) {
-        inherit (plugin) options;
-      }
-    else
-      {
-        inherit kind;
-      }
-      // optionalAttrs (plugin.options != { }) {
-        inherit (plugin) options;
-      };
-
-  renderPluginAttrset =
-    depth: attrs:
-    foldlAttrs (
-      acc: name: value:
-      if hasPrefix "_" name || value == null then
-        acc
-      else
-        let
-          outputName = if depth == 1 then domainOptionKeyMap.${name} or name else name;
-          rendered =
-            if isExternalPlugin value then
-              serializePluginEntry value
-            else if builtins.isAttrs value && !isDerivation value then
-              renderPluginAttrset (depth + 1) value
-            else
-              value;
-          shouldOmit = builtins.isAttrs rendered && !isDerivation rendered && rendered == { };
-        in
-        if shouldOmit then acc else acc // { ${outputName} = rendered; }
-    ) { } attrs;
+  renderMultiplexer =
+    multiplexer:
+    optionalAttrs ((multiplexer.syncTitle or null) != null) {
+      sync_title = multiplexer.syncTitle;
+    }
+    // optionalAttrs ((multiplexer.fallback or null) != null) {
+      inherit (multiplexer) fallback;
+    };
 
   renderStaticIdentity =
     identity:
@@ -207,9 +147,6 @@ let
   renderFederationPeer =
     peer:
     {
-      inherit (peer) url;
-    }
-    // optionalAttrs ((peer.leafUrl or null) != null) {
       leaf_url = peer.leafUrl;
     }
     // optionalAttrs (peer.secretEnv != null) {
@@ -444,7 +381,7 @@ let
     cfg:
     let
       renderedServer = renderServer (cfg.server or { });
-      renderedPlugins = renderPluginAttrset 0 (cfg.plugins or { });
+      renderedMultiplexer = renderMultiplexer (cfg.multiplexer or { });
       renderedSessions = renderSessions (cfg.sessions or { });
       renderedMessages = renderMessages (cfg.messages or { });
       renderedPolicy = renderPolicy (cfg.policy or { });
@@ -456,7 +393,7 @@ let
       renderedStorage = renderStorage (cfg.storage or { });
     in
     optionalAttrs (renderedServer != { }) { server = renderedServer; }
-    // optionalAttrs (renderedPlugins != { }) { plugins = renderedPlugins; }
+    // optionalAttrs (renderedMultiplexer != { }) { multiplexer = renderedMultiplexer; }
     // optionalAttrs (renderedSessions != { }) { sessions = renderedSessions; }
     // optionalAttrs (renderedMessages != { }) { messages = renderedMessages; }
     // optionalAttrs (renderedPolicy != { }) { policy = renderedPolicy; }
@@ -477,7 +414,6 @@ in
 {
   inherit
     displayOptionKeyMap
-    domainOptionKeyMap
     mkSystemConfigAttrs
     mkSystemConfigFile
     renderDisplay
@@ -489,8 +425,8 @@ in
     renderFederationNats
     renderFederationPeer
     renderMessages
+    renderMultiplexer
     renderNode
-    renderPluginAttrset
     renderPolicy
     renderPolicyGrant
     renderServer
@@ -500,6 +436,5 @@ in
     renderStorageArchive
     renderStorageArchiveRule
     renderTailscale
-    serializePluginEntry
     ;
 }

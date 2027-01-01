@@ -220,6 +220,18 @@ func ExpandTildePath(path, homeDir string) string {
 	return path
 }
 
+func parseResolvedSecret(raw, sourceDesc string) (core.SessionSecret, error) {
+	secret, err := core.ParseSessionSecret(strings.TrimSpace(raw))
+	if err != nil {
+		return core.SessionSecret{}, &SecretResolveError{
+			Code:       SecretResolveInvalidSecret,
+			SourceDesc: sourceDesc,
+			Cause:      err,
+		}
+	}
+	return secret, nil
+}
+
 // ResolveWith resolves this SecretSource into a redacted core.SessionSecret using injectable
 // environment and file readers (never logging or exposing raw secret bytes on error).
 func (s SecretSource) ResolveWith(
@@ -236,15 +248,7 @@ func (s SecretSource) ResolveWith(
 				EnvVar: s.envVar,
 			}
 		}
-		secret, err := core.ParseSessionSecret(strings.TrimSpace(raw))
-		if err != nil {
-			return core.SessionSecret{}, &SecretResolveError{
-				Code:       SecretResolveInvalidSecret,
-				SourceDesc: fmt.Sprintf("env var %q", s.envVar),
-				Cause:      err,
-			}
-		}
-		return secret, nil
+		return parseResolvedSecret(raw, fmt.Sprintf("env var %q", s.envVar))
 
 	case SecretSourceFile:
 		resolvedPath := ExpandTildePath(s.filePath, homeDir)
@@ -256,15 +260,7 @@ func (s SecretSource) ResolveWith(
 				Cause: err,
 			}
 		}
-		secret, err := core.ParseSessionSecret(strings.TrimSpace(raw))
-		if err != nil {
-			return core.SessionSecret{}, &SecretResolveError{
-				Code:       SecretResolveInvalidSecret,
-				SourceDesc: fmt.Sprintf("secret file %s", resolvedPath),
-				Cause:      err,
-			}
-		}
-		return secret, nil
+		return parseResolvedSecret(raw, fmt.Sprintf("secret file %s", resolvedPath))
 
 	default:
 		return core.SessionSecret{}, &SecretResolveError{

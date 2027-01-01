@@ -583,7 +583,7 @@ func BuildPeerCommand(cfg *RunConfig, peer DesiredPeerSpec, brokerBin string, po
 		"--env", "AGENTELEGRAPH_REGISTER_TIMING_DIR=" + filepath.Join(cfg.RunDir, "register-timing"),
 		"--env", "AGENTELEGRAPH_URL=" + mcpURL,
 		"--env", "AGENTELEGRAPH_SERVER_PORT_OVERRIDE=" + strconv.Itoa(int(port)),
-		"--env", "AGENTELEGRAPH__PLUGINS__MULTIPLEXER__SYNC_TITLE=false",
+		"--env", "AGENTELEGRAPH__MULTIPLEXER__SYNC_TITLE=false",
 	}
 
 	var trailingArgs []string

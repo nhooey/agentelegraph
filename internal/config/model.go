@@ -2,6 +2,8 @@ package config
 
 import (
 	"fmt"
+	"math"
+	"time"
 
 	"github.com/nhooey/agentelegraph/internal/core"
 )
@@ -24,27 +26,35 @@ const (
 	DefaultWakeTimeoutSeconds             uint64 = 300
 	MaxWakeTimeoutSeconds                 uint64 = 86_400
 	MinUnreadAlertPollIntervalMs          uint64 = 100
-	DefaultStoragePluginTimeoutMs         uint64 = 5000
-	DefaultMultiplexerPluginTimeoutMs     uint64 = 1000
+
+	// Upper bounds guarding duration, byte, and count config fields against int64/time.Duration overflow.
+	MaxDurationSeconds uint64 = math.MaxInt64 / uint64(time.Second)
+	MaxDurationMillis  uint64 = math.MaxInt64 / uint64(time.Millisecond)
+	MaxDurationHours   uint64 = math.MaxInt64 / uint64(time.Hour)
+	MaxFileSinkSizeMB  uint64 = math.MaxInt64 / (1024 * 1024)
+	MaxFileSinkAgeDays uint32 = uint32(math.MaxInt64 / int64(24*time.Hour))
+	MaxNATSStreamBytes uint64 = math.MaxInt64 / 4
+	MaxInt64Bytes      uint64 = math.MaxInt64
+	MaxInt32Count      uint   = math.MaxInt32
 )
 
 // AppConfig is the validated runtime configuration for agentelegraph.
 type AppConfig struct {
-	Server     ServerConfig      `yaml:"server" json:"server"`
-	Storage    StorageConfig     `yaml:"storage" json:"storage"`
-	Sessions   SessionsConfig    `yaml:"sessions" json:"sessions"`
-	Messages   MessagesConfig    `yaml:"messages" json:"messages"`
-	Logging    LoggingConfig     `yaml:"logging" json:"logging"`
-	Display    DisplayConfig     `yaml:"display" json:"display"`
-	Launch     LaunchConfig      `yaml:"launch" json:"launch"`
-	Hooks      HooksConfig       `yaml:"hooks" json:"hooks"`
-	Proxy      ProxyConfig       `yaml:"proxy" json:"proxy"`
-	Plugins    PluginsConfig     `yaml:"plugins" json:"plugins"`
-	Policy     core.PolicyConfig `yaml:"policy" json:"policy"`
-	Node       NodeConfig        `yaml:"node" json:"node"`
-	Federation FederationConfig  `yaml:"federation" json:"federation"`
-	EventLog   EventLogConfig    `yaml:"event_log" json:"event_log"`
-	Tailscale  TailscaleConfig   `yaml:"tailscale" json:"tailscale"`
+	Server      ServerConfig      `yaml:"server" json:"server"`
+	Storage     StorageConfig     `yaml:"storage" json:"storage"`
+	Sessions    SessionsConfig    `yaml:"sessions" json:"sessions"`
+	Messages    MessagesConfig    `yaml:"messages" json:"messages"`
+	Logging     LoggingConfig     `yaml:"logging" json:"logging"`
+	Display     DisplayConfig     `yaml:"display" json:"display"`
+	Launch      LaunchConfig      `yaml:"launch" json:"launch"`
+	Hooks       HooksConfig       `yaml:"hooks" json:"hooks"`
+	Proxy       ProxyConfig       `yaml:"proxy" json:"proxy"`
+	Multiplexer MultiplexerConfig `yaml:"multiplexer" json:"multiplexer"`
+	Policy      core.PolicyConfig `yaml:"policy" json:"policy"`
+	Node        NodeConfig        `yaml:"node" json:"node"`
+	Federation  FederationConfig  `yaml:"federation" json:"federation"`
+	EventLog    EventLogConfig    `yaml:"event_log" json:"event_log"`
+	Tailscale   TailscaleConfig   `yaml:"tailscale" json:"tailscale"`
 }
 
 // ServerConfig configures the Streamable HTTP MCP server listener.
@@ -240,30 +250,6 @@ type ProxyConfig struct {
 	MaxBackoffMs            uint64 `yaml:"max_backoff_ms" json:"max_backoff_ms"`
 }
 
-// PluginsConfig holds unified storage and multiplexer plugin configuration.
-type PluginsConfig struct {
-	Storage     StoragePluginDomainConfig     `yaml:"storage" json:"storage"`
-	Multiplexer MultiplexerPluginDomainConfig `yaml:"multiplexer" json:"multiplexer"`
-}
-
-// StoragePluginDomainConfig configures plugins.storage.
-type StoragePluginDomainConfig struct {
-	Backend  string                          `yaml:"backend" json:"backend"`
-	Backends map[string]StorageBackendConfig `yaml:"backends" json:"backends"`
-}
-
-// StorageBackendConfig represents either the built-in bbolt backend or an external plugin.
-type StorageBackendConfig struct {
-	Kind          string            `yaml:"kind" json:"kind"`
-	Command       string            `yaml:"command,omitempty" json:"command,omitempty"`
-	Args          []string          `yaml:"args,omitempty" json:"args,omitempty"`
-	Env           map[string]string `yaml:"env,omitempty" json:"env,omitempty"`
-	TimeoutMs     *uint64           `yaml:"timeout_ms,omitempty" json:"timeout_ms,omitempty"`
-	Startup       string            `yaml:"startup,omitempty" json:"startup,omitempty"`
-	RestartPolicy string            `yaml:"restart_policy,omitempty" json:"restart_policy,omitempty"`
-	RawOptions    map[string]any    `yaml:"-" json:"-"`
-}
-
 // MultiplexerFallback configures fallback terminal title behavior.
 type MultiplexerFallback string
 
@@ -272,24 +258,10 @@ const (
 	MultiplexerFallbackNone MultiplexerFallback = "none"
 )
 
-// MultiplexerPluginConfig configures an external multiplexer plugin.
-type MultiplexerPluginConfig struct {
-	Kind          string            `yaml:"kind" json:"kind"`
-	Command       string            `yaml:"command" json:"command"`
-	Args          []string          `yaml:"args,omitempty" json:"args,omitempty"`
-	Env           map[string]string `yaml:"env,omitempty" json:"env,omitempty"`
-	TimeoutMs     *uint64           `yaml:"timeout_ms,omitempty" json:"timeout_ms,omitempty"`
-	Startup       string            `yaml:"startup,omitempty" json:"startup,omitempty"`
-	RestartPolicy string            `yaml:"restart_policy,omitempty" json:"restart_policy,omitempty"`
-	Options       map[string]any    `yaml:"options,omitempty" json:"options,omitempty"`
-}
-
-// MultiplexerPluginDomainConfig configures plugins.multiplexer.
-type MultiplexerPluginDomainConfig struct {
-	SyncTitle bool                               `yaml:"sync_title" json:"sync_title"`
-	Fallback  MultiplexerFallback                `yaml:"fallback" json:"fallback"`
-	Order     []string                           `yaml:"order" json:"order"`
-	Plugins   map[string]MultiplexerPluginConfig `yaml:"plugins" json:"plugins"`
+// MultiplexerConfig configures terminal and multiplexer title synchronization under `multiplexer`.
+type MultiplexerConfig struct {
+	SyncTitle bool                `yaml:"sync_title" json:"sync_title"`
+	Fallback  MultiplexerFallback `yaml:"fallback" json:"fallback"`
 }
 
 // NodeConfig configures local node identity under `node`.
@@ -308,8 +280,7 @@ const (
 
 // FederationPeerConfig configures a remote peer under federation.peers.<node_id>.
 type FederationPeerConfig struct {
-	URL           string   `yaml:"url" json:"url"`
-	LeafURL       *string  `yaml:"leaf_url,omitempty" json:"leaf_url,omitempty"`
+	LeafURL       string   `yaml:"leaf_url" json:"leaf_url"`
 	SecretEnv     *string  `yaml:"secret_env,omitempty" json:"secret_env,omitempty"`
 	SecretFile    *string  `yaml:"secret_file,omitempty" json:"secret_file,omitempty"`
 	Via           *string  `yaml:"via,omitempty" json:"via,omitempty"`
@@ -408,7 +379,6 @@ type FlagOverrides struct {
 	Host                    *string
 	Port                    *uint16
 	MCPPath                 *string
-	StorageBackend          *string
 	TTLSeconds              *uint64
 	LogLevel                *string
 	PromptName              *PromptNamePolicy

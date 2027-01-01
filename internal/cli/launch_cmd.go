@@ -258,7 +258,7 @@ func runLaunch(cmd *cobra.Command, req launchRequest) error {
 
 	launchSessionName, _ := spec.EnvValue(launch.EnvLaunchName)
 	if launchSessionName != "" {
-		launch.SyncMuxTitle(launchSessionName, launch.MuxTitleOptionsFromConfig(effective.Config.Plugins.Multiplexer))
+		launch.SyncMuxTitle(launchSessionName, launch.MuxTitleOptionsFromConfig(effective.Config.Multiplexer))
 	}
 
 	if timingDir := hooks.DefaultRegisterTimingDir(); timingDir != "" {

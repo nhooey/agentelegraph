@@ -89,14 +89,12 @@ let
           };
           peers = {
             relay = {
-              url = "https://relay.tailnet.ts.net:7337";
               leafUrl = "tls://relay.tailnet.ts.net:7423";
               secretFile = "/run/agentelegraph-secrets/relay.secret";
               trustedRelay = true;
               relayForNodes = [ "laptop-2" ];
             };
             laptop-2 = {
-              url = "http://[::1]:7338";
               leafUrl = "nats://[::1]:7422";
               secretFile = "/run/agentelegraph-secrets/laptop-2.secret";
               via = "relay";
@@ -273,7 +271,9 @@ pkgs.runCommand "check-${name}" { } ''
 
   ! grep --quiet "tailscale:" ${lib.escapeShellArg "${fullSystemConfigFile}"}
   ! grep --quiet "event_log:" ${lib.escapeShellArg "${fullSystemConfigFile}"}
-  ! grep --quiet "leaf_url:" ${lib.escapeShellArg "${fullSystemConfigFile}"}
+  ! grep --quiet "^plugins:" ${lib.escapeShellArg "${fullSystemConfigFile}"}
+  grep --quiet "sync_title: false" ${lib.escapeShellArg "${fullSystemConfigFile}"}
+  grep --quiet "leaf_url: tls://relay.tailnet.ts.net:7422" ${lib.escapeShellArg "${fullSystemConfigFile}"}
   ! grep --quiet "^storage:" ${lib.escapeShellArg "${fullSystemConfigFile}"}
 
   grep --quiet "leaf_port: 7423" ${lib.escapeShellArg "${goExtendedSystemConfigFile}"}

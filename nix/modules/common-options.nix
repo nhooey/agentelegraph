@@ -5,11 +5,9 @@
 }:
 let
   inherit (lib)
-    concatMap
     getExe
     optional
     optionalAttrs
-    unique
     ;
 
   validators = import ./common/validators.nix { inherit lib; };
@@ -18,25 +16,15 @@ let
     inherit lib defaultPackage submodules;
   };
   render = import ./common/render.nix {
-    inherit lib pkgs validators;
+    inherit lib pkgs;
   };
   assertions = import ./common/assertions.nix {
     inherit lib validators;
   };
 
-  inherit (validators) collectExternalPlugins;
-  inherit (submodules) mkExternalPluginSubmodule;
   inherit (options) mkOptions;
   inherit (render) mkSystemConfigFile;
   inherit (assertions) mkAssertions;
-
-  mkPluginPackages =
-    cfg:
-    unique (
-      concatMap (entry: optional (entry.plugin.package != null) entry.plugin.package) (
-        collectExternalPlugins [ "services" "agentelegraph" "plugins" ] (cfg.plugins or { })
-      )
-    );
 
   mkProgramArguments =
     cfg:
@@ -83,10 +71,8 @@ in
 {
   inherit
     mkAssertions
-    mkExternalPluginSubmodule
     mkLaunchdServiceConfig
     mkOptions
-    mkPluginPackages
     mkProgramArguments
     mkSystemConfigFile
     ;

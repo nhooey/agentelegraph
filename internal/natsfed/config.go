@@ -61,10 +61,10 @@ func resolvePeers(
 		if err != nil {
 			return nil, fmt.Errorf("invalid federation peer node_id %q: %w", name, err)
 		}
-		leafURL, err := config.ResolvePeerLeafURL(raw, fedCfg.NATS.LeafPort)
-		if err != nil {
-			return nil, fmt.Errorf("resolve leaf_url for peer %q: %w", name, err)
+		if err := config.ValidatePeerLeafURL("leaf_url", raw.LeafURL); err != nil {
+			return nil, fmt.Errorf("invalid leaf_url for peer %q: %w", name, err)
 		}
+		leafURL := raw.LeafURL
 		secSrc, err := raw.SecretSource()
 		if err != nil {
 			return nil, fmt.Errorf("secret source for peer %q: %w", name, err)
@@ -245,11 +245,10 @@ func OutboundPeerTargets(fedCfg config.FederationConfig) (map[core.NodeId]string
 		if !shouldDialPeer(rp, defaultRelay) {
 			continue
 		}
-		leafURL, err := config.ResolvePeerLeafURL(raw, fedCfg.NATS.LeafPort)
-		if err != nil {
-			return nil, fmt.Errorf("resolve leaf_url for peer %q: %w", name, err)
+		if err := config.ValidatePeerLeafURL("leaf_url", raw.LeafURL); err != nil {
+			return nil, fmt.Errorf("invalid leaf_url for peer %q: %w", name, err)
 		}
-		targets[peerID] = leafURL
+		targets[peerID] = raw.LeafURL
 	}
 	return targets, nil
 }

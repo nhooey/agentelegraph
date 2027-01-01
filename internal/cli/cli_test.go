@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/spf13/pflag"
+
 	"github.com/nhooey/agentelegraph/internal/core/query"
 	"github.com/nhooey/agentelegraph/internal/protocol"
 )
@@ -116,6 +118,64 @@ func TestConfigSubcommandsAndExitCode2OnInvalidConfig(t *testing.T) {
 	_, err = execCmd(t, []string{"config", "check", "--config", badCfg}, "")
 	if ExitCode(err) != 2 {
 		t.Fatalf("expected exit code 2 for invalid config, got %d (err=%v)", ExitCode(err), err)
+	}
+
+	// Removed --storage-backend flag must be rejected.
+	if _, err := execCmd(t, []string{"config", "check", "--storage-backend", "bbolt"}, ""); err == nil {
+		t.Fatal("expected removed --storage-backend flag to fail")
+	}
+
+	// Explicit empty flag overrides must not be ignored.
+	for _, flagArgs := range [][]string{
+		{"config", "check", "--host", ""},
+		{"config", "check", "--mcp-path", ""},
+		{"config", "check", "--system-config", ""},
+		{"config", "check", "--config", ""},
+		{"config", "check", "--config", "   "},
+	} {
+		if _, err := execCmd(t, flagArgs, ""); ExitCode(err) != 2 {
+			t.Fatalf("expected exit code 2 for %v, got %d (err=%v)", flagArgs, ExitCode(err), err)
+		}
+	}
+	if _, err := execCmd(t, []string{"preview", "--config", ""}, ""); err == nil {
+		t.Fatal("expected preview --config '' to fail")
+	}
+	if _, err := execCmd(t, []string{"preview", "--system-config", ""}, ""); err == nil {
+		t.Fatal("expected preview --system-config '' to fail")
+	}
+}
+
+func TestFlagOverridesHonorExplicitEmptyValues(t *testing.T) {
+	var serve ServeOverrides
+	serveFS := pflag.NewFlagSet("serve", pflag.ContinueOnError)
+	serve.AddFlags(serveFS)
+	if err := serveFS.Parse([]string{"--host", "", "--mcp-path", "", "--log-level", "", "--system-config", "", "--config", "", "--port", "0", "--ttl-seconds", "0"}); err != nil {
+		t.Fatalf("parse serve flags: %v", err)
+	}
+	so := serve.ToFlagOverrides()
+	if so.Host == nil || *so.Host != "" || so.MCPPath == nil || *so.MCPPath != "" || so.LogLevel == nil || *so.LogLevel != "" || so.SystemConfig == nil || *so.SystemConfig != "" {
+		t.Fatalf("expected explicit empty string overrides on ServeOverrides, got %+v", so)
+	}
+	if so.Port == nil || *so.Port != 0 || so.TTLSeconds == nil || *so.TTLSeconds != 0 {
+		t.Fatalf("expected explicit zero integer overrides on ServeOverrides, got %+v", so)
+	}
+	if serveCfgPtr := serve.ConfigPathPtr(); serveCfgPtr == nil || *serveCfgPtr != "" {
+		t.Fatalf("expected non-nil empty ServeOverrides.ConfigPathPtr when --config '' passed, got %v", serveCfgPtr)
+	}
+
+	var brokerURL BrokerURLArgs
+	urlFS := pflag.NewFlagSet("url", pflag.ContinueOnError)
+	brokerURL.AddFlags(urlFS)
+	if err := urlFS.Parse([]string{"--system-config", "", "--config", "", "--host", "", "--port", "0", "--mcp-path", ""}); err != nil {
+		t.Fatalf("parse broker URL flags: %v", err)
+	}
+	uo := brokerURL.ToFlagOverrides()
+	if uo.SystemConfig == nil || *uo.SystemConfig != "" || uo.Host == nil || *uo.Host != "" || uo.MCPPath == nil || *uo.MCPPath != "" || uo.Port == nil || *uo.Port != 0 {
+		t.Fatalf("expected explicit empty overrides on BrokerURLArgs, got %+v", uo)
+	}
+	cfgPtr := brokerURL.ConfigPathPtr()
+	if cfgPtr == nil || *cfgPtr != "" {
+		t.Fatalf("expected non-nil empty ConfigPathPtr when --config '' passed, got %v", cfgPtr)
 	}
 }
 

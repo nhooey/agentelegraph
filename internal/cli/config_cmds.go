@@ -31,12 +31,7 @@ func newConfigCmd() *cobra.Command {
 		Short: "Print effective merged YAML configuration",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			var cfgPath *string
-			if strings.TrimSpace(showOverrides.Config) != "" {
-				p := showOverrides.Config
-				cfgPath = &p
-			}
-			effective, err := config.LoadFromEnvironment(cfgPath, showOverrides.ToFlagOverrides())
+			effective, err := config.LoadFromEnvironment(showOverrides.ConfigPathPtr(), showOverrides.ToFlagOverrides())
 			if err != nil {
 				return fmt.Errorf("config error: %w", err)
 			}
@@ -56,12 +51,7 @@ func newConfigCmd() *cobra.Command {
 		Short: "Validate configuration and exit 0 on success or 2 on error",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			var cfgPath *string
-			if strings.TrimSpace(checkOverrides.Config) != "" {
-				p := checkOverrides.Config
-				cfgPath = &p
-			}
-			if _, err := config.LoadFromEnvironment(cfgPath, checkOverrides.ToFlagOverrides()); err != nil {
+			if _, err := config.LoadFromEnvironment(checkOverrides.ConfigPathPtr(), checkOverrides.ToFlagOverrides()); err != nil {
 				return &ExitError{Code: 2, Err: fmt.Errorf("config error: %w", err)}
 			}
 			return nil
@@ -117,12 +107,12 @@ func newPreviewCmd() *cobra.Command {
 			}
 
 			var flags config.FlagOverrides
-			if strings.TrimSpace(systemConfig) != "" {
+			if cmd.Flags().Changed("system-config") || strings.TrimSpace(systemConfig) != "" {
 				s := systemConfig
 				flags.SystemConfig = &s
 			}
 			var cfgPtr *string
-			if strings.TrimSpace(configPath) != "" {
+			if cmd.Flags().Changed("config") || strings.TrimSpace(configPath) != "" {
 				c := configPath
 				cfgPtr = &c
 			}

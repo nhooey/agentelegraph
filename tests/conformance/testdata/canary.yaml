@@ -37,7 +37,7 @@ federation:
     store_dir: "__NATS_STORE_DIR__"
   peers:
     peer-b:
-      url: "http://127.0.0.1:__REMOTE_PEER_PORT__"
+      leaf_url: "nats://127.0.0.1:__REMOTE_PEER_PORT__"
       secret_env: "__PEER_SECRET_ENV__"
 
 tailscale:

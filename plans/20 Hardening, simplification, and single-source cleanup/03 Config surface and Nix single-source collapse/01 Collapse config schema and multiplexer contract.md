@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 touches:
   - config/defaults.yaml
   - config/schema.yaml
@@ -12,6 +12,7 @@ touches:
   - internal/config/archive_test.go
   - internal/config/config_test.go
   - internal/cli/flags.go
+  - internal/cli/config_cmds.go
   - internal/cli/cli_test.go
   - internal/cli/launch_cmd.go
   - internal/launch/mux_title.go
@@ -27,6 +28,7 @@ touches:
   - nix/modules/home-manager.nix
   - nix/modules/nixos.nix
   - dev/checks/modules/
+  - tests/conformance/testdata/canary.yaml
 observed-commit: d4dd0e8
 ---
 

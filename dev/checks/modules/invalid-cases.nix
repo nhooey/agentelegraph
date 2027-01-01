@@ -4,7 +4,6 @@
 }:
 let
   inherit (harness)
-    dummyPlugin
     userOverrideFile
     evalWith
     ;
@@ -13,36 +12,6 @@ let
 
   # Table-driven invalid configuration cases shared across Home Manager, Darwin, and NixOS.
   invalidConfigCases = [
-    {
-      name = "external-plugin-missing-command";
-      service = {
-        plugins.multiplexer.plugins.broken = { };
-      };
-    }
-    {
-      name = "external-plugin-blank-command";
-      service = {
-        plugins.multiplexer.plugins.blank.command = "   ";
-      };
-    }
-    {
-      name = "external-plugin-conflicting-command";
-      service = {
-        plugins.multiplexer.plugins.conflict = {
-          package = dummyPlugin;
-          command = "/usr/bin/other-mux";
-        };
-      };
-    }
-    {
-      name = "bbolt-backend-with-external-fields";
-      service = {
-        plugins.storage.backends.bbolt = {
-          kind = "bbolt";
-          package = dummyPlugin;
-        };
-      };
-    }
     {
       name = "identity-both-secrets";
       service = {
@@ -124,7 +93,7 @@ let
         federation = {
           mode = "peer";
           peers."Bad-Peer" = {
-            url = "http://10.0.0.2:7337";
+            leafUrl = "nats://10.0.0.2:7422";
             secretEnv = "PEER_SECRET";
           };
         };
@@ -137,141 +106,46 @@ let
         federation = {
           mode = "peer";
           peers.laptop1 = {
-            url = "http://127.0.0.1:7337";
+            leafUrl = "nats://127.0.0.1:7422";
             secretEnv = "SELF_SECRET";
           };
         };
       };
     }
     {
-      name = "peer-url-not-a-url";
+      name = "peer-leaf-url-blank";
       service = {
         node.id = "laptop1";
         federation = {
           mode = "peer";
           peers.laptop2 = {
-            url = "not-a-url";
+            leafUrl = "";
             secretEnv = "PEER_SECRET";
           };
         };
       };
     }
     {
-      name = "peer-url-ftp-scheme";
+      name = "peer-leaf-url-port-out-of-range";
       service = {
         node.id = "laptop1";
         federation = {
           mode = "peer";
           peers.laptop2 = {
-            url = "ftp://laptop2:7337";
+            leafUrl = "nats://laptop2:99999";
             secretEnv = "PEER_SECRET";
           };
         };
       };
     }
     {
-      name = "peer-url-missing-host";
+      name = "peer-leaf-url-whitespace";
       service = {
         node.id = "laptop1";
         federation = {
           mode = "peer";
           peers.laptop2 = {
-            url = "http://";
-            secretEnv = "PEER_SECRET";
-          };
-        };
-      };
-    }
-    {
-      name = "peer-url-port-only";
-      service = {
-        node.id = "laptop1";
-        federation = {
-          mode = "peer";
-          peers.laptop2 = {
-            url = "http://:7337";
-            secretEnv = "PEER_SECRET";
-          };
-        };
-      };
-    }
-    {
-      name = "peer-url-triple-slash";
-      service = {
-        node.id = "laptop1";
-        federation = {
-          mode = "peer";
-          peers.laptop2 = {
-            url = "http:///no-host";
-            secretEnv = "PEER_SECRET";
-          };
-        };
-      };
-    }
-    {
-      name = "peer-url-embedded-credentials";
-      mustNotContain = [
-        "hunter2-inline"
-        "alice:"
-      ];
-      service = {
-        node.id = "laptop1";
-        federation = {
-          mode = "peer";
-          peers.laptop2 = {
-            url = "https://alice:hunter2-inline@laptop2.example:7337";
-            secretEnv = "PEER_SECRET";
-          };
-        };
-      };
-    }
-    {
-      name = "peer-url-query";
-      service = {
-        node.id = "laptop1";
-        federation = {
-          mode = "peer";
-          peers.laptop2 = {
-            url = "http://laptop2:7337?foo=bar";
-            secretEnv = "PEER_SECRET";
-          };
-        };
-      };
-    }
-    {
-      name = "peer-url-fragment";
-      service = {
-        node.id = "laptop1";
-        federation = {
-          mode = "peer";
-          peers.laptop2 = {
-            url = "http://laptop2:7337#frag";
-            secretEnv = "PEER_SECRET";
-          };
-        };
-      };
-    }
-    {
-      name = "peer-url-port-out-of-range";
-      service = {
-        node.id = "laptop1";
-        federation = {
-          mode = "peer";
-          peers.laptop2 = {
-            url = "http://laptop2:99999";
-            secretEnv = "PEER_SECRET";
-          };
-        };
-      };
-    }
-    {
-      name = "peer-url-whitespace";
-      service = {
-        node.id = "laptop1";
-        federation = {
-          mode = "peer";
-          peers.laptop2 = {
-            url = " http://laptop2:7337 ";
+            leafUrl = " nats://laptop2:7422 ";
             secretEnv = "PEER_SECRET";
           };
         };
@@ -284,7 +158,7 @@ let
         federation = {
           mode = "peer";
           peers.laptop2 = {
-            url = "http://laptop2:7337";
+            leafUrl = "nats://laptop2:7422";
           };
         };
       };
@@ -296,7 +170,7 @@ let
         federation = {
           mode = "peer";
           peers.laptop2 = {
-            url = "http://laptop2:7337";
+            leafUrl = "nats://laptop2:7422";
             secretEnv = "PEER_SECRET";
             secretFile = "/run/agentelegraph-secrets/laptop2.secret";
           };
@@ -310,7 +184,7 @@ let
         federation = {
           mode = "peer";
           peers.laptop2 = {
-            url = "http://laptop2:7337";
+            leafUrl = "nats://laptop2:7422";
             secretEnv = "PEER=BAD";
           };
         };
@@ -323,7 +197,7 @@ let
         federation = {
           mode = "peer";
           peers.laptop2 = {
-            url = "http://laptop2:7337";
+            leafUrl = "nats://laptop2:7422";
             secretFile = "   ";
           };
         };
@@ -336,7 +210,7 @@ let
         federation = {
           mode = "peer";
           peers.laptop2 = {
-            url = "http://laptop2:7337";
+            leafUrl = "nats://laptop2:7422";
             secretFile = userOverrideFile;
           };
         };
@@ -349,7 +223,7 @@ let
         federation = {
           mode = "peer";
           peers.laptop2 = {
-            url = "http://laptop2:7337";
+            leafUrl = "nats://laptop2:7422";
             secretEnv = "PEER_SECRET";
             trustedRelay = false;
             relayForNodes = [ "laptop3" ];
@@ -364,7 +238,7 @@ let
         federation = {
           mode = "peer";
           peers.relay = {
-            url = "http://relay:7337";
+            leafUrl = "nats://relay:7422";
             secretEnv = "RELAY_SECRET";
             trustedRelay = true;
             relayForNodes = [
@@ -382,7 +256,7 @@ let
         federation = {
           mode = "peer";
           peers.laptop2 = {
-            url = "http://laptop2:7337";
+            leafUrl = "nats://laptop2:7422";
             secretEnv = "PEER_SECRET";
             via = "ghost-relay";
           };
@@ -396,7 +270,7 @@ let
         federation = {
           mode = "peer";
           peers.relay = {
-            url = "http://relay:7337";
+            leafUrl = "nats://relay:7422";
             secretEnv = "RELAY_SECRET";
             trustedRelay = true;
             via = "relay";
@@ -412,11 +286,11 @@ let
           mode = "peer";
           peers = {
             peer-b = {
-              url = "http://10.0.0.2:7337";
+              leafUrl = "nats://10.0.0.2:7422";
               secretEnv = "B_SECRET";
             };
             laptop2 = {
-              url = "http://10.0.0.3:7337";
+              leafUrl = "nats://10.0.0.3:7422";
               secretEnv = "L_SECRET";
               via = "peer-b";
             };
@@ -432,13 +306,13 @@ let
           mode = "peer";
           peers = {
             relay-a = {
-              url = "http://10.0.0.2:7337";
+              leafUrl = "nats://10.0.0.2:7422";
               secretEnv = "A_SECRET";
               trustedRelay = true;
               via = "relay-b";
             };
             relay-b = {
-              url = "http://10.0.0.3:7337";
+              leafUrl = "nats://10.0.0.3:7422";
               secretEnv = "B_SECRET";
               trustedRelay = true;
               via = "relay-a";
@@ -475,7 +349,7 @@ let
           mode = "peer";
           defaultRelay = "laptop2";
           peers.laptop2 = {
-            url = "http://10.0.0.2:7337";
+            leafUrl = "nats://10.0.0.2:7422";
             secretEnv = "L_SECRET";
           };
         };
@@ -490,12 +364,12 @@ let
           defaultRelay = "relay-a";
           peers = {
             relay-root = {
-              url = "http://10.0.0.2:7337";
+              leafUrl = "nats://10.0.0.2:7422";
               secretEnv = "R_SECRET";
               trustedRelay = true;
             };
             relay-a = {
-              url = "http://10.0.0.3:7337";
+              leafUrl = "nats://10.0.0.3:7422";
               secretEnv = "A_SECRET";
               trustedRelay = true;
               via = "relay-root";
@@ -538,7 +412,6 @@ let
         federation = {
           mode = "peer";
           peers.laptop2 = {
-            url = "http://laptop2:7337";
             leafUrl = "http://laptop2:7422";
             secretEnv = "PEER_SECRET";
           };
@@ -552,7 +425,6 @@ let
         federation = {
           mode = "peer";
           peers.laptop2 = {
-            url = "http://laptop2:7337";
             leafUrl = "nats://laptop2";
             secretEnv = "PEER_SECRET";
           };
@@ -570,7 +442,6 @@ let
         federation = {
           mode = "peer";
           peers.laptop2 = {
-            url = "http://laptop2:7337";
             leafUrl = "nats://alice:hunter2-inline@laptop2:7422";
             secretEnv = "PEER_SECRET";
           };
@@ -584,7 +455,6 @@ let
         federation = {
           mode = "peer";
           peers.laptop2 = {
-            url = "http://laptop2:7337";
             leafUrl = "nats://laptop2:7422?foo=bar";
             secretEnv = "PEER_SECRET";
           };
@@ -598,7 +468,6 @@ let
         federation = {
           mode = "peer";
           peers.laptop2 = {
-            url = "http://laptop2:7337";
             leafUrl = "nats://laptop2:7422#frag";
             secretEnv = "PEER_SECRET";
           };
@@ -612,7 +481,6 @@ let
         federation = {
           mode = "peer";
           peers.laptop2 = {
-            url = "http://laptop2:7337";
             leafUrl = "nats://laptop2:7422/extra";
             secretEnv = "PEER_SECRET";
           };
@@ -816,7 +684,7 @@ let
                 federation = {
                   mode = "peer";
                   peers.laptop2 = {
-                    url = "http://laptop2:7337";
+                    leafUrl = "nats://laptop2:7422";
                     secret = "inline-forbidden";
                   };
                 };

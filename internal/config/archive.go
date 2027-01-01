@@ -8,8 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gobwas/glob"
-
+	"github.com/nhooey/agentelegraph/internal/core"
 	"github.com/nhooey/agentelegraph/internal/core/retention"
 )
 
@@ -157,6 +156,13 @@ func CompileRetentionPolicy(cfg StorageArchiveConfig) (retention.Policy, error) 
 		return retention.Policy{}, invalidValue("storage.archive.mode", string(cfg.Mode), `must be "any" or "all"`)
 	}
 
+	if err := validateUint64Bounds([]uint64Bound{
+		{key: "storage.archive.max_active_bytes", val: cfg.MaxActiveBytes, max: MaxInt64Bytes},
+		{key: "storage.archive.max_active_messages", val: cfg.MaxActiveMessages, max: MaxInt64Bytes},
+	}); err != nil {
+		return retention.Policy{}, err
+	}
+
 	rules := make([]retention.RuleSpec, 0, len(cfg.Rules))
 	for i, rule := range cfg.Rules {
 		prefix := fmt.Sprintf("storage.archive.rules[%d]", i)
@@ -172,15 +178,15 @@ func CompileRetentionPolicy(cfg StorageArchiveConfig) (retention.Policy, error) 
 			spec.WhenAge = &d
 		}
 		if rule.WhenSizeBytes != nil {
-			if *rule.WhenSizeBytes == 0 {
-				return retention.Policy{}, invalidValue(prefix+".when_size_bytes", "0", "must be >= 1")
+			if err := validateUint64Range(prefix+".when_size_bytes", *rule.WhenSizeBytes, 1, MaxInt64Bytes); err != nil {
+				return retention.Policy{}, err
 			}
 			v := *rule.WhenSizeBytes
 			spec.WhenSizeBytes = &v
 		}
 		if rule.WhenCount != nil {
-			if *rule.WhenCount == 0 {
-				return retention.Policy{}, invalidValue(prefix+".when_count", "0", "must be >= 1")
+			if err := validateUint64Range(prefix+".when_count", *rule.WhenCount, 1, MaxInt64Bytes); err != nil {
+				return retention.Policy{}, err
 			}
 			v := *rule.WhenCount
 			spec.WhenCount = &v
@@ -190,7 +196,7 @@ func CompileRetentionPolicy(cfg StorageArchiveConfig) (retention.Policy, error) 
 			if strings.TrimSpace(pat) == "" {
 				return retention.Policy{}, invalidValue(prefix+".match_session", pat, "must not be empty")
 			}
-			if _, err := glob.Compile(pat); err != nil {
+			if _, err := core.CompileGlob(pat); err != nil {
 				return retention.Policy{}, &ConfigError{
 					Key:    prefix + ".match_session",
 					Value:  pat,
@@ -205,7 +211,7 @@ func CompileRetentionPolicy(cfg StorageArchiveConfig) (retention.Policy, error) 
 			if strings.TrimSpace(pat) == "" {
 				return retention.Policy{}, invalidValue(prefix+".match_thread", pat, "must not be empty")
 			}
-			if _, err := glob.Compile(pat); err != nil {
+			if _, err := core.CompileGlob(pat); err != nil {
 				return retention.Policy{}, &ConfigError{
 					Key:    prefix + ".match_thread",
 					Value:  pat,
@@ -238,21 +244,15 @@ func CompileRetentionPolicy(cfg StorageArchiveConfig) (retention.Policy, error) 
 }
 
 func validateStorageExtensions(s StorageConfig) error {
-	if strings.TrimSpace(s.BboltPath) == "" {
-		return invalidValue("storage.bbolt_path", s.BboltPath, "must not be empty")
-	}
-	if strings.ContainsRune(s.BboltPath, 0) {
-		return invalidValue("storage.bbolt_path", strings.ReplaceAll(s.BboltPath, "\x00", `\0`), "must not contain NUL bytes")
+	if err := validateNonEmptyPath("storage.bbolt_path", s.BboltPath); err != nil {
+		return err
 	}
 	return validateStorageArchiveConfig(s.Archive)
 }
 
 func validateStorageArchiveConfig(a StorageArchiveConfig) error {
-	if strings.TrimSpace(a.Dir) == "" {
-		return invalidValue("storage.archive.dir", a.Dir, "must not be empty")
-	}
-	if strings.ContainsRune(a.Dir, 0) {
-		return invalidValue("storage.archive.dir", strings.ReplaceAll(a.Dir, "\x00", `\0`), "must not contain NUL bytes")
+	if err := validateNonEmptyPath("storage.archive.dir", a.Dir); err != nil {
+		return err
 	}
 	sweepInterval, err := ParseRetentionDuration(a.SweepInterval)
 	if err != nil {
