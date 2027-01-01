@@ -18,13 +18,12 @@ Restructure `README.md` and align `docs/harnesses.md` so first-time readers imme
 | `grok` CLI has no `harness.Adapter`, plugin bundle, launcher, credential store, `wake_command` recipe, hooks, or Nix permission rules | Day-1 `grok` CLI MCP/plugin/launch/credential/`wake_command` support plus smoke-gated Phase 2 hooks (`SessionStart`, 6-tool `PreToolUse`, `PostToolUse`, `summary.json` title parity), Nix permissions, and E2E coverage |
 | `README.md` opens with terminal art and a flat 12-bullet feature list without a clear motivation section, vendor-grouped CLI/Desktop table, or explicit networking/wakeup boundary guide | `README.md` leads with the problem and value proposition, presents a vendor-grouped CLI and Desktop capabilities matrix, and states exact boundaries (loopback vs. Tailscale/WireGuard/SSH, no UI automation, and remote-HTTPS-only cloud apps) |
 
-**Scope:** Feature addition, preparatory refactoring, and documentation restructure · Targets `nhooey/agentelegraph` Go binary, embedded harness plugins, Nix packaging, and `README.md` / `docs/` · Zero storage schema migrations required; Phase 2 hooks and permissions remain gated behind a live `grok` binary smoke check.
+**Scope:** Feature addition, preparatory refactoring, and documentation restructure · Targets `nhooey/agentelegraph` Go binary, embedded harness plugins, Nix packaging, and `README.md` / `docs/` · Zero storage schema migrations required; Phase 2 hooks and permissions target the `grok 2.0.31` schemas verified in `live-grok-binary-smoke-gate`.
 
 ## Decisions needed
 
 | Decision | Recommended default | Blocks | Details in `_1-decisions.md` |
 | --- | --- | --- | --- |
-| Live `grok` binary hook, plugin, title, and permission schemas | Verify all 6 empirical checks against an installed `grok` binary before implementing Phase 2 | `live-grok-binary-smoke-gate` | [Live grok binary schema verification](_1-decisions.md#live-grok-binary-schema-verification) |
 | Nix packaging for `plugins/grok/` | Emit `packages.<system>.grok-plugin` directly in `flake.nix` via `pkgs.runCommand` until `agent-plugins-nix` adds `grokPlugin` | `grok-nix-permissions-packaging-and-e2e` | [Nix plugin packaging for Grok](_1-decisions.md#nix-plugin-packaging-for-grok) |
 
 ## Desired state
@@ -52,8 +51,7 @@ Restructure `README.md` and align `docs/harnesses.md` so first-time readers imme
 ### Rabbit Holes
 
 > [!WARNING]
-> Do not implement Phase 2 Grok hooks or `nix/harness-permissions.nix` rules from unverified secondary docs before clearing `live-grok-binary-smoke-gate`; hook stdin casing, `updatedInput` envelope shape, and `[permission]` TOML keys differ across third-party summaries.
-> Do not add a format-preserving TOML dependency to `go.mod` unless `live-grok-binary-smoke-gate` proves `~/.grok/config.toml` registration is required.
+> Keep `plugins/grok/plugin.json` declaring explicit `"mcpServers": "./mcp.json"` and `"hooks": "./hooks.json"` overrides, and merge `"agentelegraph"` into `[plugins].enabled` in `~/.grok/config.toml` via a structured Go TOML library (never regex or string splicing), because `grok 2.0.31` leaves plugins under `~/.grok/plugins/` disabled until enabled in `config.toml`.
 > Do not hardcode keystroke injection or UI scripting to simulate idle `listen` wakeups in Agents Window or `grok`; keep idle wakeup strictly protocol- and API-driven.
 
 ## Architecture and domains
