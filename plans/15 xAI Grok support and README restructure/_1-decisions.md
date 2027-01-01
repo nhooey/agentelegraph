@@ -87,8 +87,8 @@
 
 ## Nix plugin packaging for Grok
 
-- **Status:** Open (blocks `grok-nix-permissions-packaging-and-e2e`).
-- **Recommended default:** Export `packages.<system>.grok-plugin` directly in `flake.nix` using `pkgs.runCommand` (mirroring `codexPlugin`/`claudePlugin` layout and `substituteInPlace` binary rewriting) so `agentelegraph` does not block on a cross-repo `agent-plugins-nix` release, and migrate to `agent-plugins-nix.flakeModules.grokPlugin` once added upstream.
+- **Status:** Settled (implemented in `grok-nix-permissions-packaging-and-e2e`).
+- **Decision:** Export `packages.<system>.grok-plugin` directly in `flake.nix` using `pkgs.runCommand` (mirroring `codexPlugin`/`claudePlugin` layout and `substituteInPlace` binary rewriting) so `agentelegraph` does not block on a cross-repo `agent-plugins-nix` release, and migrate to `agent-plugins-nix.flakeModules.grokPlugin` once added upstream.
 
 ### Alternatives Considered
 

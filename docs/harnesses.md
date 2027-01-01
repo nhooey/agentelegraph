@@ -32,7 +32,7 @@ This table mirrors [README.md](../README.md#supported-harnesses-and-apps), expan
 | OpenAI | [ChatGPT.app](#cli-coding-harnesses-vs-desktop-apps) | Desktop | Remote HTTPS MCP (outside local perimeter) | None | — | ❌ | — | ❌ |
 | OpenCode | [OpenCode CLI](#opencode) (`opencode`) | CLI | Stdio `mcp-proxy` (`local` in `opencode.json`, or `--direct-http` `remote`) | Plugin listener via `promptAsync` | `opencode run` | ✅ | Native + mux tab | ✅<br/>`--clients opencode` |
 | OpenCode | [OpenCode Desktop](#opencode) | Desktop | Shared `opencode.json` (`local` or `--direct-http` `remote`) | Plugin listener via `promptAsync` | — | ✅ | Native (`session.update`) | ✅<br/>`--clients opencode` |
-| xAI | [Grok Build CLI](#grok-build-cli) (`grok`) | CLI | Stdio `mcp-proxy` (`"type": "stdio"` in `mcp.json`, or `--direct-http` `"type": "streamable-http"`) | Bounded `wait` only (6000s default tool timeout) | `grok --permission-mode dontAsk -p` | ✅ | Launch + mux tab | ✅<br/>`--clients grok` |
+| xAI | [Grok Build CLI](#grok-build-cli) (`grok`) | CLI | Stdio `mcp-proxy` (`"type": "stdio"` in `mcp.json`, or `--direct-http` `"type": "streamable-http"`) | Bounded `wait` only (6000s default tool timeout) | `grok --permission-mode dontAsk -p` | ✅ | Native (`summary.json`) + mux tab | ✅<br/>`--clients grok` |
 | xAI | [Agents Window](#agents-window) | Desktop | Stdio `mcp-proxy` in `~/.cursor/mcp.json` (or `--direct-http` `"type": "http"`) | None (bounded `wait` during active turn) | — | ✅ | — | ✅<br/>`--clients agents-window` |
 | xAI | [Grok Bot](#grok-bot) | Cloud / Web | Remote HTTPS MCP (outside local perimeter) | None | — | ❌ | — | ❌ |
 
@@ -66,15 +66,17 @@ Install the Codex plugin via `agentelegraph setup --clients codex` (or point Cod
 
 ### Grok Build CLI
 
-Install the `agent-plugins.org` v1.1.0 root plugin bundle under `~/.grok/plugins/agentelegraph/` (`plugin.json`, `mcp.json`, and `skills/agentelegraph/SKILL.md`) with `agentelegraph setup --clients grok`:
+Install the `agent-plugins.org` v1.1.0 root plugin bundle under `~/.grok/plugins/agentelegraph/` (`plugin.json`, `mcp.json`, `hooks.json`, and `skills/agentelegraph/SKILL.md`) and enable `"agentelegraph"` under `[plugins].enabled` in `~/.grok/config.toml` with `agentelegraph setup --clients grok`:
 
 ```bash
 agentelegraph setup --clients grok --dry-run
 agentelegraph setup --clients grok
 ```
 
-`agentelegraph setup` writes `"type": "stdio"` running `agentelegraph mcp-proxy` into `~/.grok/plugins/agentelegraph/mcp.json` by default, or `"type": "streamable-http"` pointing at the broker URL when `--direct-http` is passed.
-`agentelegraph launch grok` resolves the session name (with collision prompting and `<repo>: <topic>` shorthand), pre-registers over loopback HTTP before `exec` when `launch.hook_pre_register` is enabled, caches `0o600` credentials under `$XDG_STATE_HOME/agentelegraph/grok/`, scrubs inherited `GROK_SESSION_ID` on fresh launches, preserves session titles on `-c` / `--continue` / `-r` / `--resume`, and synchronizes multiplexer or terminal tab titles.
+`agentelegraph setup` writes `"type": "stdio"` running `agentelegraph mcp-proxy` into `~/.grok/plugins/agentelegraph/mcp.json` by default, or `"type": "streamable-http"` pointing at the broker URL when `--direct-http` is passed, and merges `"agentelegraph"` non-destructively into `[plugins].enabled` in `~/.grok/config.toml`.
+The bundled `hooks.json` wires `SessionStart`, `UserPromptSubmit`, `PreToolUse`, and `PostToolUse` to `agentelegraph hook grok-*` subcommands so sessions pre-register over loopback HTTP, enforce `/rename` title parity from `$GROK_HOME/sessions/<encoded-cwd>/<uuid>/summary.json`, patch all six compact MCP tools on `PreToolUse`, and cache `0o600` credentials under `$XDG_STATE_HOME/agentelegraph/grok/`.
+Nix users can also consume `packages.<system>.grok-plugin` and `lib.harnessPermissions.grok.allow` directly from the flake.
+`agentelegraph launch grok` resolves the session name (with collision prompting and `<repo>: <topic>` shorthand), scrubs inherited `GROK_SESSION_ID` on fresh launches, preserves session titles on `-c` / `--continue` / `-r` / `--resume`, and synchronizes multiplexer or terminal tab titles.
 Zero-LLM CLI subcommands (`send`, `wait`, `query`, `unread`, `messages`, `revoke`, `ack`) resolve Grok credentials from `GROK_SESSION_ID` and `$XDG_STATE_HOME/agentelegraph/grok/`.
 Interactive Grok sessions call `wait` with a bounded `timeout_seconds` value within `grok`'s 6000-second default tool timeout (`echo_rendered: true`), and headless permanent bots use `["grok", "--permission-mode", "dontAsk", "-p", "<prompt>"]` via `wake_command`.
 

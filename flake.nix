@@ -100,6 +100,16 @@
 
           agentelegraphBin = pkgs.lib.getExe agentelegraph;
 
+          grokPlugin = pkgs.runCommand "grok-plugin-agentelegraph-0.6.1" { } ''
+            mkdir -p "$out/skills/agentelegraph"
+            cp ${./plugins/grok/plugin.json} "$out/plugin.json"
+            cp ${./plugins/grok/mcp.json} "$out/mcp.json"
+            cp ${./plugins/grok/hooks.json} "$out/hooks.json"
+            install -D --mode=u=rw,go=r ${./skills/agentelegraph/SKILL.md} "$out/skills/agentelegraph/SKILL.md"
+            substituteInPlace "$out/mcp.json" --replace-fail '"command": "agentelegraph"' '"command": "${agentelegraphBin}"'
+            substituteInPlace "$out/hooks.json" --replace-fail '"command": "agentelegraph"' '"command": "${agentelegraphBin}"'
+          '';
+
           muxE2eApp = pkgs.writeShellApplication {
             name = "agentelegraph-mux-e2e";
             runtimeInputs = [
@@ -205,6 +215,7 @@
           packages = {
             inherit agentelegraph agentelegraph-slim;
             agentelegraph-mux-e2e = muxE2eApp;
+            grok-plugin = grokPlugin;
             default = agentelegraph;
           };
 

@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - live-grok-binary-smoke-gate
   - grok-lifecycle-hooks-and-title-parity
@@ -8,9 +8,12 @@ touches:
   - flake.nix
   - dev/checks/harness-permissions.nix
   - dev/checks/default.nix
+  - internal/muxe2e/reconcile.go
+  - cmd/agentelegraph-live-test/runner.go
   - docs/harnesses.md
+  - docs/cli-and-mcp.md
   - README.md
-observed-commit: cad3dd3
+observed-commit: 6d483eb
 ---
 
 # Grok Nix permissions packaging and E2E

@@ -39,4 +39,24 @@
     "Bash(agentelegraph config print-default:*)"
     "Bash(agentelegraph config schema:*)"
   ];
+
+  grok.allow = [
+    "MCPTool(agentelegraph__*)"
+    "Bash(agentelegraph session-title *)"
+    "Bash(agentelegraph status *)"
+    "Bash(agentelegraph activity *)"
+    "Bash(agentelegraph query *)"
+    "Bash(agentelegraph unread *)"
+    "Bash(agentelegraph send *)"
+    "Bash(agentelegraph wait *)"
+    "Bash(agentelegraph revoke *)"
+    "Bash(agentelegraph ack *)"
+    "Bash(agentelegraph messages *)"
+    "Bash(agentelegraph cancel-waiter *)"
+    "Bash(agentelegraph preview *)"
+    "Bash(agentelegraph config show *)"
+    "Bash(agentelegraph config check *)"
+    "Bash(agentelegraph config print-default *)"
+    "Bash(agentelegraph config schema *)"
+  ];
 }
