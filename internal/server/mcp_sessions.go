@@ -25,11 +25,27 @@ import (
 	"github.com/nhooey/agentelegraph/internal/protocol"
 )
 
+const (
+	// DefaultMCPSessionIdleTTL is the default idle duration before a disconnected in-memory
+	// ServerSession with zero active HTTP requests or SSE streams is evicted.
+	// Persisted BrokerStore rows remain intact so returning clients transparently re-hydrate.
+	DefaultMCPSessionIdleTTL = 5 * time.Minute
+
+	// DefaultMCPSessionEvictInterval is the default upper bound between idle-session eviction sweeps.
+	DefaultMCPSessionEvictInterval = 1 * time.Minute
+
+	minMCPSessionEvictInterval = 5 * time.Millisecond
+)
+
+var errMCPSessionManagerClosed = errors.New("MCP session manager is closed")
+
 // McpSessionManagerOptions configures McpSessionManager.
 type McpSessionManagerOptions struct {
 	Version            string
 	SSEKeepAlive       time.Duration
 	SSEDropGraceWindow time.Duration
+	SessionIdleTTL     time.Duration
+	EvictInterval      time.Duration
 	Logger             *slog.Logger
 }
 
@@ -68,10 +84,14 @@ func (c *postSSECommitConn) Read(ctx context.Context) (jsonrpc.Message, error) {
 	// is safe to commit HTTP 200 OK and start SSE keep-alives for potentially long-lived
 	// calls (such as wait or send with wait_reply_seconds). Skip initialize so any
 	// protocol-version error override from the SDK can still set its own HTTP status.
-	if jreq, ok := msg.(*jsonrpc.Request); ok && jreq.IsCall() && jreq.Method != "initialize" {
+	if jreq, ok := msg.(*jsonrpc.Request); ok && jreq.IsCall() {
 		if extra, ok := jreq.Extra.(*mcp.RequestExtra); ok && extra != nil && extra.Header != nil {
 			if token := extra.Header.Get(internalPostStreamTokenHeader); token != "" {
-				c.transport.commitPostSSE(token)
+				if jreq.Method == "initialize" {
+					c.transport.disablePostSSECommit(token)
+				} else {
+					c.transport.commitPostSSE(token)
+				}
 			}
 		}
 	}
@@ -124,6 +144,15 @@ func (t *notifyingTransport) commitPostSSE(token string) {
 	}
 }
 
+func (t *notifyingTransport) disablePostSSECommit(token string) {
+	t.postMu.Lock()
+	kw := t.postWriters[token]
+	t.postMu.Unlock()
+	if kw != nil {
+		kw.disableCommit()
+	}
+}
+
 func (t *notifyingTransport) SendNotification(_ context.Context, notification channels.MCPNotification) error {
 	t.mu.RLock()
 	conn := t.conn
@@ -144,11 +173,13 @@ func (t *notifyingTransport) SendNotification(_ context.Context, notification ch
 }
 
 type managedMCPSession struct {
-	id        string
-	server    *mcp.Server
-	session   *mcp.ServerSession
-	transport *notifyingTransport
-	handler   *brokerMCPHandler
+	id         string
+	server     *mcp.Server
+	session    *mcp.ServerSession
+	transport  *notifyingTransport
+	handler    *brokerMCPHandler
+	inFlight   int
+	lastActive time.Time
 }
 
 // mcpStreamTracker tracks active GET /mcp SSE streams per Mcp-Session-Id and delays
@@ -156,6 +187,7 @@ type managedMCPSession struct {
 type mcpStreamTracker struct {
 	mu          sync.Mutex
 	entries     map[string]*mcpStreamEntry
+	closed      bool
 	graceWindow time.Duration
 	logger      *slog.Logger
 }
@@ -178,9 +210,12 @@ func newMCPStreamTracker(graceWindow time.Duration, logger *slog.Logger) *mcpStr
 	}
 }
 
-func (t *mcpStreamTracker) onGetOpen(mcpSessionID string) {
+func (t *mcpStreamTracker) onGetOpen(mcpSessionID string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.closed {
+		return false
+	}
 	entry, ok := t.entries[mcpSessionID]
 	if !ok {
 		entry = &mcpStreamEntry{}
@@ -191,10 +226,15 @@ func (t *mcpStreamTracker) onGetOpen(mcpSessionID string) {
 		entry.pendingCleanup.Stop()
 		entry.pendingCleanup = nil
 	}
+	return true
 }
 
 func (t *mcpStreamTracker) onGetDrop(mcpSessionID string, svc *broker.BrokerService) {
 	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		return
+	}
 	entry, ok := t.entries[mcpSessionID]
 	if !ok {
 		t.mu.Unlock()
@@ -231,6 +271,9 @@ func (t *mcpStreamTracker) onGetDrop(mcpSessionID string, svc *broker.BrokerServ
 func (t *mcpStreamTracker) takeIfIdle(mcpSessionID string, cleanupID uint64) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.closed {
+		return false
+	}
 	entry, ok := t.entries[mcpSessionID]
 	if !ok || entry.activeStreams > 0 || entry.pendingID != cleanupID {
 		return false
@@ -253,6 +296,7 @@ func (t *mcpStreamTracker) cancelCleanup(mcpSessionID string) {
 func (t *mcpStreamTracker) stopAll() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.closed = true
 	for id, entry := range t.entries {
 		if entry.pendingCleanup != nil {
 			entry.pendingCleanup.Stop()
@@ -261,19 +305,42 @@ func (t *mcpStreamTracker) stopAll() {
 	}
 }
 
+func (t *mcpStreamTracker) hasActiveOrPending(mcpSessionID string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	entry, ok := t.entries[mcpSessionID]
+	if !ok {
+		return false
+	}
+	return entry.activeStreams > 0 || entry.pendingCleanup != nil
+}
+
+func (t *mcpStreamTracker) pendingCleanupCount() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	count := 0
+	for _, entry := range t.entries {
+		if entry.pendingCleanup != nil {
+			count++
+		}
+	}
+	return count
+}
+
 // sseKeepAliveResponseWriter wraps an http.ResponseWriter to emit SSE comment keep-alive
 // frames (`:\n\n`) whenever a text/event-stream response is idle for interval.
 type sseKeepAliveResponseWriter struct {
 	w        http.ResponseWriter
 	interval time.Duration
 
-	mu          sync.Mutex
-	wroteHeader bool
-	isSSE       bool
-	lastWrite   time.Time
-	stopCh      chan struct{}
-	doneCh      chan struct{}
-	stopped     bool
+	mu             sync.Mutex
+	wroteHeader    bool
+	commitDisabled bool
+	isSSE          bool
+	lastWrite      time.Time
+	stopCh         chan struct{}
+	doneCh         chan struct{}
+	stopped        bool
 }
 
 func newSSEKeepAliveResponseWriter(w http.ResponseWriter, interval time.Duration) *sseKeepAliveResponseWriter {
@@ -284,7 +351,21 @@ func newSSEKeepAliveResponseWriter(w http.ResponseWriter, interval time.Duration
 }
 
 func (k *sseKeepAliveResponseWriter) Header() http.Header {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.wroteHeader {
+		// Headers are already committed to k.w; isolate any post-commit header
+		// mutations (such as go-sdk SEP-2575 overrideStatus) from k.w.Header()
+		// so they cannot race with net/http or keep-alive flushes.
+		return make(http.Header)
+	}
 	return k.w.Header()
+}
+
+func (k *sseKeepAliveResponseWriter) disableCommit() {
+	k.mu.Lock()
+	k.commitDisabled = true
+	k.mu.Unlock()
 }
 
 func (k *sseKeepAliveResponseWriter) WriteHeader(statusCode int) {
@@ -299,7 +380,7 @@ func (k *sseKeepAliveResponseWriter) WriteHeader(statusCode int) {
 func (k *sseKeepAliveResponseWriter) commitSSE() {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if k.stopped || k.wroteHeader {
+	if k.stopped || k.wroteHeader || k.commitDisabled {
 		return
 	}
 	if !isEventStreamContentType(k.w.Header().Get("Content-Type")) {
@@ -341,6 +422,10 @@ func (k *sseKeepAliveResponseWriter) Write(p []byte) (int, error) {
 func (k *sseKeepAliveResponseWriter) Flush() {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	if !k.wroteHeader {
+		k.wroteHeader = true
+		k.lastWrite = time.Now()
+	}
 	if flusher, ok := k.w.(http.Flusher); ok {
 		flusher.Flush()
 	}
@@ -414,6 +499,19 @@ func isEventStreamContentType(raw string) bool {
 	return strings.EqualFold(mediaType, "text/event-stream")
 }
 
+type sessionOpKind uint8
+
+const (
+	sessionOpRestoring sessionOpKind = iota + 1
+	sessionOpDeleting
+	sessionOpEvicting
+)
+
+type sessionLifecycleOp struct {
+	kind sessionOpKind
+	done chan struct{}
+}
+
 // McpSessionManager wraps github.com/modelcontextprotocol/go-sdk's StreamableServerTransport
 // and (*mcp.Server).Connect with a thin BrokerStore-backed persistence layer over mcp_sessions.
 //
@@ -421,20 +519,22 @@ func isEventStreamContentType(raw string) bool {
 // initialize_params_json through initialize + notifications/initialized before forwarding
 // client traffic, preserving session_epoch ownership and zero idle eviction for parked waiters.
 type McpSessionManager struct {
-	broker        *broker.BrokerService
-	version       string
-	sseKeepAlive  time.Duration
-	logger        *slog.Logger
-	cancellations *mcpSessionCancellations
-	streams       *mcpStreamTracker
+	broker         *broker.BrokerService
+	version        string
+	sseKeepAlive   time.Duration
+	sessionIdleTTL time.Duration
+	logger         *slog.Logger
+	cancellations  *mcpSessionCancellations
+	streams        *mcpStreamTracker
 
-	ctx    context.Context
-	cancel context.CancelFunc
+	ctx       context.Context
+	cancel    context.CancelFunc
+	evictDone chan struct{}
 
-	mu        sync.Mutex
-	sessions  map[string]*managedMCPSession
-	restoring map[string]chan struct{}
-	closed    bool
+	mu       sync.Mutex
+	sessions map[string]*managedMCPSession
+	ops      map[string]*sessionLifecycleOp
+	closed   bool
 }
 
 // NewMcpSessionManager creates a stateful Streamable HTTP MCP session manager backed by svc.
@@ -447,23 +547,131 @@ func NewMcpSessionManager(svc *broker.BrokerService, opts McpSessionManagerOptio
 	if grace == 0 {
 		grace = DefaultSSEDropGraceWindow
 	}
+	idleTTL := opts.SessionIdleTTL
+	if idleTTL == 0 {
+		idleTTL = DefaultMCPSessionIdleTTL
+	}
+	evictInterval := opts.EvictInterval
+	if idleTTL > 0 && evictInterval <= 0 {
+		evictInterval = min(idleTTL/2, DefaultMCPSessionEvictInterval)
+		if evictInterval < minMCPSessionEvictInterval {
+			evictInterval = minMCPSessionEvictInterval
+		}
+	}
 	logger := opts.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &McpSessionManager{
-		broker:        svc,
-		version:       version,
-		sseKeepAlive:  opts.SSEKeepAlive,
-		logger:        logger,
-		cancellations: newMCPSessionCancellations(),
-		streams:       newMCPStreamTracker(grace, logger),
-		ctx:           ctx,
-		cancel:        cancel,
-		sessions:      make(map[string]*managedMCPSession),
-		restoring:     make(map[string]chan struct{}),
+	m := &McpSessionManager{
+		broker:         svc,
+		version:        version,
+		sseKeepAlive:   opts.SSEKeepAlive,
+		sessionIdleTTL: idleTTL,
+		logger:         logger,
+		cancellations:  newMCPSessionCancellations(),
+		streams:        newMCPStreamTracker(grace, logger),
+		ctx:            ctx,
+		cancel:         cancel,
+		sessions:       make(map[string]*managedMCPSession),
+		ops:            make(map[string]*sessionLifecycleOp),
 	}
+	if idleTTL > 0 {
+		m.evictDone = make(chan struct{})
+		go m.runEvictionLoop(evictInterval, m.evictDone)
+	}
+	return m
+}
+
+func (m *McpSessionManager) runEvictionLoop(interval time.Duration, done chan struct{}) {
+	defer close(done)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-m.ctx.Done():
+			return
+		case <-ticker.C:
+			m.evictIdle(time.Now())
+		}
+	}
+}
+
+// ActiveSessionCount returns the number of currently active in-memory MCP sessions.
+func (m *McpSessionManager) ActiveSessionCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.sessions)
+}
+
+// PendingStreamCleanupCount returns the number of armed SSE grace-window cleanup timers.
+func (m *McpSessionManager) PendingStreamCleanupCount() int {
+	return m.streams.pendingCleanupCount()
+}
+
+// EvictIdleSessions closes and removes disconnected in-memory sessions whose idle duration
+// has reached SessionIdleTTL and that have zero active HTTP requests or SSE streams.
+func (m *McpSessionManager) EvictIdleSessions() int {
+	return m.evictIdle(time.Now())
+}
+
+func (m *McpSessionManager) evictIdle(now time.Time) int {
+	if m.sessionIdleTTL <= 0 {
+		return 0
+	}
+
+	type evictedEntry struct {
+		sess *managedMCPSession
+		op   *sessionLifecycleOp
+	}
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return 0
+	}
+	var evicted []evictedEntry
+	for id, sess := range m.sessions {
+		if sess.inFlight > 0 {
+			continue
+		}
+		if _, busy := m.ops[id]; busy {
+			continue
+		}
+		if m.streams.hasActiveOrPending(id) {
+			continue
+		}
+		if now.Sub(sess.lastActive) >= m.sessionIdleTTL {
+			op := &sessionLifecycleOp{kind: sessionOpEvicting, done: make(chan struct{})}
+			m.ops[id] = op
+			delete(m.sessions, id)
+			evicted = append(evicted, evictedEntry{sess: sess, op: op})
+		}
+	}
+	m.mu.Unlock()
+
+	if len(evicted) == 0 {
+		return 0
+	}
+
+	defer func() {
+		m.mu.Lock()
+		for _, item := range evicted {
+			if m.ops[item.sess.id] == item.op {
+				delete(m.ops, item.sess.id)
+			}
+			close(item.op.done)
+		}
+		m.mu.Unlock()
+	}()
+
+	for _, item := range evicted {
+		m.cancellations.cancelSession(item.sess.id)
+		m.broker.UnregisterClaudeChannelByMCPSession(item.sess.id)
+		_ = item.sess.session.Close()
+		m.logger.Debug("evicted idle disconnected MCP session", "mcp_session_id", item.sess.id)
+	}
+	return len(evicted)
 }
 
 // CloseAll closes all active MCP server sessions and cancels pending cleanup timers.
@@ -474,6 +682,7 @@ func (m *McpSessionManager) CloseAll() {
 		return
 	}
 	m.closed = true
+	m.streams.stopAll()
 	active := make([]*managedMCPSession, 0, len(m.sessions))
 	for id, sess := range m.sessions {
 		active = append(active, sess)
@@ -481,8 +690,10 @@ func (m *McpSessionManager) CloseAll() {
 	}
 	m.mu.Unlock()
 
-	m.streams.stopAll()
 	m.cancel()
+	if m.evictDone != nil {
+		<-m.evictDone
+	}
 	for _, sess := range active {
 		m.cancellations.cancelSession(sess.id)
 		_ = sess.session.Close()
@@ -555,52 +766,117 @@ func (m *McpSessionManager) createSession(sessionID string, persistOnInit bool) 
 	}, nil
 }
 
-// lookupOrRestore returns the active in-memory session for sessionID, or transparently
-// re-hydrates a persisted post-restart session from BrokerStore by synthetically replaying
-// persisted initialize_params_json through initialize + notifications/initialized.
-func (m *McpSessionManager) lookupOrRestore(sessionID string) (*managedMCPSession, bool, error) {
+func (m *McpSessionManager) isClosed() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.closed
+}
+
+func (m *McpSessionManager) isSessionActive(sessionID string, managed *managedMCPSession) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return !m.closed && m.sessions[sessionID] == managed
+}
+
+func (m *McpSessionManager) releaseSession(managed *managedMCPSession) {
+	if managed == nil {
+		return
+	}
+	m.mu.Lock()
+	if managed.inFlight > 0 {
+		managed.inFlight--
+	}
+	managed.lastActive = time.Now()
+	m.mu.Unlock()
+}
+
+// acquireSession returns the active in-memory session for sessionID (incrementing inFlight),
+// or transparently re-hydrates a persisted post-restart session from BrokerStore by synthetically
+// replaying persisted initialize_params_json through initialize + notifications/initialized.
+// Per-session restore and delete transitions are serialized through m.ops so concurrent
+// DELETE /mcp can never race with lookupOrRestore and resurrect a deleted session.
+func (m *McpSessionManager) acquireSession(sessionID string, openStream bool) (*managedMCPSession, bool, error) {
 	for {
 		m.mu.Lock()
 		if m.closed {
 			m.mu.Unlock()
-			return nil, false, errors.New("MCP session manager is closed")
+			return nil, false, errMCPSessionManagerClosed
+		}
+		if op, busy := m.ops[sessionID]; busy {
+			done := op.done
+			m.mu.Unlock()
+			<-done
+			continue
 		}
 		if sess, ok := m.sessions[sessionID]; ok {
+			if openStream && !m.streams.onGetOpen(sessionID) {
+				m.mu.Unlock()
+				return nil, false, errMCPSessionManagerClosed
+			}
+			sess.inFlight++
+			sess.lastActive = time.Now()
 			m.mu.Unlock()
 			return sess, true, nil
 		}
-		if waitCh, inFlight := m.restoring[sessionID]; inFlight {
-			m.mu.Unlock()
-			<-waitCh
-			continue
-		}
-		waitCh := make(chan struct{})
-		m.restoring[sessionID] = waitCh
+		op := &sessionLifecycleOp{kind: sessionOpRestoring, done: make(chan struct{})}
+		m.ops[sessionID] = op
 		m.mu.Unlock()
 
-		sess, found, err := m.restoreFromStore(sessionID)
+		return m.finishRestoreOp(sessionID, openStream, op)
+	}
+}
 
-		m.mu.Lock()
-		closed := m.closed
-		if err == nil && found && sess != nil && !closed {
+func (m *McpSessionManager) finishRestoreOp(
+	sessionID string,
+	openStream bool,
+	op *sessionLifecycleOp,
+) (*managedMCPSession, bool, error) {
+	var opDone bool
+	defer func() {
+		if !opDone {
+			m.mu.Lock()
+			if m.ops[sessionID] == op {
+				delete(m.ops, sessionID)
+			}
+			close(op.done)
+			m.mu.Unlock()
+		}
+	}()
+
+	sess, found, err := m.restoreFromStore(sessionID)
+
+	m.mu.Lock()
+	closed := m.closed
+	if err == nil && found && sess != nil && !closed {
+		if openStream && !m.streams.onGetOpen(sessionID) {
+			closed = true
+		} else {
+			sess.inFlight = 1
+			sess.lastActive = time.Now()
 			m.sessions[sessionID] = sess
 		}
-		delete(m.restoring, sessionID)
-		close(waitCh)
-		m.mu.Unlock()
-
-		if err != nil || !found {
-			if sess != nil {
-				_ = sess.session.Close()
-			}
-			return nil, found, err
-		}
-		if closed {
-			_ = sess.session.Close()
-			return nil, false, errors.New("MCP session manager is closed")
-		}
-		return sess, true, nil
 	}
+	if m.ops[sessionID] == op {
+		delete(m.ops, sessionID)
+	}
+	close(op.done)
+	opDone = true
+	m.mu.Unlock()
+
+	if closed {
+		if sess != nil {
+			m.broker.UnregisterClaudeChannelByMCPSession(sessionID)
+			_ = sess.session.Close()
+		}
+		return nil, false, errMCPSessionManagerClosed
+	}
+	if err != nil || !found {
+		if sess != nil {
+			_ = sess.session.Close()
+		}
+		return nil, found, err
+	}
+	return sess, true, nil
 }
 
 func (m *McpSessionManager) restoreFromStore(sessionID string) (*managedMCPSession, bool, error) {
@@ -687,8 +963,12 @@ func (m *McpSessionManager) serveGET(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Bad Request: GET requires an Mcp-Session-Id header", http.StatusBadRequest)
 		return
 	}
-	managed, found, err := m.lookupOrRestore(sessionID)
+	managed, found, err := m.acquireSession(sessionID, true)
 	if err != nil {
+		if errors.Is(err, errMCPSessionManagerClosed) {
+			http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+			return
+		}
 		m.logger.Warn("failed to restore MCP session on GET", "mcp_session_id", sessionID, "error", err)
 		http.Error(w, "failed to restore session", http.StatusInternalServerError)
 		return
@@ -697,12 +977,13 @@ func (m *McpSessionManager) serveGET(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "session not found", http.StatusNotFound)
 		return
 	}
+	defer m.releaseSession(managed)
+	defer m.streams.onGetDrop(sessionID, m.broker)
 
 	// Ensure Claude push channel is registered when GET /mcp opens (including after grace-window drop).
-	managed.handler.resolveBoundSession(true)
-
-	m.streams.onGetOpen(sessionID)
-	defer m.streams.onGetDrop(sessionID, m.broker)
+	if m.isSessionActive(sessionID, managed) {
+		managed.handler.resolveBoundSession(true)
+	}
 
 	kw := newSSEKeepAliveResponseWriter(w, m.sseKeepAlive)
 	defer kw.stop()
@@ -725,8 +1006,12 @@ func (m *McpSessionManager) servePOST(w http.ResponseWriter, r *http.Request) {
 	sessionID := strings.TrimSpace(req.Header.Get(protocol.HeaderMCPSessionID))
 
 	if sessionID != "" {
-		managed, found, lookupErr := m.lookupOrRestore(sessionID)
+		managed, found, lookupErr := m.acquireSession(sessionID, false)
 		if lookupErr != nil {
+			if errors.Is(lookupErr, errMCPSessionManagerClosed) {
+				http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+				return
+			}
 			m.logger.Warn("failed to restore MCP session on POST", "mcp_session_id", sessionID, "error", lookupErr)
 			http.Error(w, "failed to restore session", http.StatusInternalServerError)
 			return
@@ -735,14 +1020,23 @@ func (m *McpSessionManager) servePOST(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "session not found", http.StatusNotFound)
 			return
 		}
+		defer m.releaseSession(managed)
 		managed.transport.servePOSTWithKeepAlive(w, req, m.sseKeepAlive)
 		return
 	}
 
 	// New session initialization (no Mcp-Session-Id header).
+	if m.isClosed() {
+		http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+		return
+	}
 	newID := uuid.NewString()
 	managed, err := m.createSession(newID, true)
 	if err != nil {
+		if m.isClosed() {
+			http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+			return
+		}
 		m.logger.Error("failed to create MCP session", "error", err)
 		http.Error(w, "failed connection", http.StatusInternalServerError)
 		return
@@ -755,14 +1049,19 @@ func (m *McpSessionManager) servePOST(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "server shutting down", http.StatusServiceUnavailable)
 		return
 	}
+	managed.inFlight = 1
+	managed.lastActive = time.Now()
 	m.sessions[newID] = managed
 	m.mu.Unlock()
+	defer m.releaseSession(managed)
 
 	managed.transport.servePOSTWithKeepAlive(w, req, m.sseKeepAlive)
 
 	if managed.session.InitializeParams() == nil {
 		m.mu.Lock()
-		delete(m.sessions, newID)
+		if m.sessions[newID] == managed {
+			delete(m.sessions, newID)
+		}
 		m.mu.Unlock()
 		_ = managed.session.Close()
 	}
@@ -775,14 +1074,49 @@ func (m *McpSessionManager) serveDELETE(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	var managed *managedMCPSession
+	var inMem bool
+	var op *sessionLifecycleOp
+
+	for {
+		m.mu.Lock()
+		if m.closed {
+			m.mu.Unlock()
+			http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+			return
+		}
+		if existingOp, busy := m.ops[sessionID]; busy {
+			done := existingOp.done
+			m.mu.Unlock()
+			<-done
+			continue
+		}
+		op = &sessionLifecycleOp{kind: sessionOpDeleting, done: make(chan struct{})}
+		m.ops[sessionID] = op
+		managed, inMem = m.sessions[sessionID]
+		delete(m.sessions, sessionID)
+		m.streams.cancelCleanup(sessionID)
+		m.mu.Unlock()
+		break
+	}
+
+	finishDeleteOp := func() {
+		m.mu.Lock()
+		if m.ops[sessionID] == op {
+			delete(m.ops, sessionID)
+		}
+		close(op.done)
+		m.mu.Unlock()
+	}
+
+	var opDone bool
+	defer func() {
+		if !opDone {
+			finishDeleteOp()
+		}
+	}()
+
 	m.cancellations.cancelSession(sessionID)
-	m.streams.cancelCleanup(sessionID)
-
-	m.mu.Lock()
-	managed, inMem := m.sessions[sessionID]
-	delete(m.sessions, sessionID)
-	m.mu.Unlock()
-
 	if inMem {
 		_ = managed.session.Close()
 	}
@@ -791,13 +1125,19 @@ func (m *McpSessionManager) serveDELETE(w http.ResponseWriter, r *http.Request) 
 	if loadErr != nil {
 		m.logger.Warn("failed to check persisted MCP session on DELETE", "mcp_session_id", sessionID, "error", loadErr)
 	}
+
+	if inMem || stored != nil {
+		if err := m.broker.DeleteMCPSession(r.Context(), sessionID); err != nil {
+			m.logger.Warn("failed to delete persisted MCP session", "mcp_session_id", sessionID, "error", err)
+		}
+	}
+
+	opDone = true
+	finishDeleteOp()
+
 	if !inMem && stored == nil {
 		http.Error(w, "session not found", http.StatusNotFound)
 		return
-	}
-
-	if err := m.broker.DeleteMCPSession(r.Context(), sessionID); err != nil {
-		m.logger.Warn("failed to delete persisted MCP session", "mcp_session_id", sessionID, "error", err)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

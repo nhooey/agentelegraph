@@ -145,6 +145,12 @@ func (s *FileSink) Write(ctx context.Context, event Envelope) error {
 		return ErrSinkClosed
 	}
 
+	if s.file == nil {
+		if err := s.reopenLocked(); err != nil {
+			return err
+		}
+	}
+
 	if s.size > 0 && s.size+int64(len(line)) > s.maxSizeBytes {
 		if err := s.rotateLocked(); err != nil {
 			return err
@@ -189,47 +195,77 @@ func (s *FileSink) Close(_ context.Context) error {
 	return errors.Join(errs...)
 }
 
+func (s *FileSink) reopenLocked() error {
+	dir := filepath.Dir(s.path)
+	if err := ensurePrivateDir(dir); err != nil {
+		return fmt.Errorf("ensure event log parent directory %q: %w", dir, err)
+	}
+	f, size, err := openPrivateLogFile(s.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY)
+	if err != nil {
+		return fmt.Errorf("reopen event log file %q: %w", s.path, err)
+	}
+	s.file = f
+	s.size = size
+	return nil
+}
+
 func (s *FileSink) rotateLocked() error {
 	if s.file != nil {
+		f := s.file
 		if s.syncWrite {
-			if err := s.file.Sync(); err != nil {
+			if err := f.Sync(); err != nil {
 				return fmt.Errorf("sync event log file %q before rotation: %w", s.path, err)
 			}
 		}
-		if err := s.file.Close(); err != nil {
+		s.file = nil
+		if err := f.Close(); err != nil {
 			return fmt.Errorf("close event log file %q before rotation: %w", s.path, err)
 		}
-		s.file = nil
 	}
 
+	var postRotateErrs []error
 	if s.maxBackups == 0 {
 		if err := os.Remove(s.path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("remove rotated event log %q: %w", s.path, err)
 		}
+		s.size = 0
 	} else {
 		s.rotationSeq++
 		backupPath := backupFilePath(s.path, s.now().UTC(), s.rotationSeq)
 		if err := os.Chmod(s.path, FileLogPerm); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("enforce 0600 before rotation on %q: %w", s.path, err)
 		}
-		if err := os.Rename(s.path, backupPath); err != nil {
-			return fmt.Errorf("rename rotated event log %q -> %q: %w", s.path, backupPath, err)
+		renameErr := os.Rename(s.path, backupPath)
+		if renameErr != nil && !errors.Is(renameErr, os.ErrNotExist) {
+			return fmt.Errorf("rename rotated event log %q -> %q: %w", s.path, backupPath, renameErr)
 		}
-		if err := os.Chmod(backupPath, FileLogPerm); err != nil {
-			return fmt.Errorf("enforce 0600 on rotated backup %q: %w", backupPath, err)
+		// Active path is no longer present on disk; clear size immediately so a
+		// subsequent reopen failure cannot loop on ENOENT or nil-deref s.file.
+		s.size = 0
+		if renameErr == nil {
+			if err := os.Chmod(backupPath, FileLogPerm); err != nil {
+				postRotateErrs = append(postRotateErrs, fmt.Errorf("enforce 0600 on rotated backup %q: %w", backupPath, err))
+			}
+			if err := s.pruneBackupsLocked(); err != nil {
+				postRotateErrs = append(postRotateErrs, err)
+			}
 		}
-		if err := s.pruneBackupsLocked(); err != nil {
-			return err
-		}
+	}
+
+	dir := filepath.Dir(s.path)
+	if err := ensurePrivateDir(dir); err != nil {
+		postRotateErrs = append(postRotateErrs, fmt.Errorf("ensure event log parent directory %q: %w", dir, err))
+		return errors.Join(postRotateErrs...)
 	}
 
 	f, size, err := openPrivateLogFile(s.path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC)
 	if err != nil {
-		return fmt.Errorf("reopen rotated event log %q: %w", s.path, err)
+		postRotateErrs = append(postRotateErrs, fmt.Errorf("reopen rotated event log %q: %w", s.path, err))
+		return errors.Join(postRotateErrs...)
 	}
 	s.file = f
 	s.size = size
-	return nil
+	return errors.Join(postRotateErrs...)
 }
 
 type backupEntry struct {

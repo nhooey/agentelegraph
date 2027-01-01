@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 touches:
   - internal/server/daemon.go
   - internal/server/mcp_sessions.go

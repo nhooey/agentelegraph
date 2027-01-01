@@ -5,11 +5,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -549,4 +552,685 @@ doneReading:
 	if !strings.Contains(dataPayload, "hello after keepalive") {
 		t.Fatalf("JSON-RPC wait result missing delivered message body: %s", dataPayload)
 	}
+}
+
+func TestMCPSessionManagerEvictsIdleDisconnectedSessionsOnly(t *testing.T) {
+	store := storage.NewInMemoryStore()
+	svc := broker.NewBrokerService(store, broker.DefaultBrokerOptions())
+	t.Cleanup(func() { _ = svc.Shutdown(context.Background()) })
+
+	mgr := server.NewMcpSessionManager(svc, server.McpSessionManagerOptions{
+		SSEKeepAlive:   25 * time.Millisecond,
+		SessionIdleTTL: 80 * time.Millisecond,
+		EvictInterval:  15 * time.Millisecond,
+	})
+	t.Cleanup(mgr.CloseAll)
+
+	ts := httptest.NewServer(mgr)
+	defer ts.Close()
+
+	initAndRegister := func(name, vendor string, claudeChannel bool) string {
+		t.Helper()
+		initResp, initBody := mcpPOST(t, ts.URL, "", map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "initialize",
+			"params": map[string]any{
+				"protocolVersion": "2025-03-26",
+				"capabilities":    map[string]any{},
+				"clientInfo":      map[string]any{"name": name, "version": "1.0.0"},
+			},
+		})
+		if initResp.StatusCode != http.StatusOK {
+			t.Fatalf("initialize %s = %d: %s", name, initResp.StatusCode, initBody)
+		}
+		mcpID := initResp.Header.Get(protocol.HeaderMCPSessionID)
+		mcpPOST(t, ts.URL, mcpID, map[string]any{
+			"jsonrpc": "2.0",
+			"method":  "notifications/initialized",
+			"params":  map[string]any{},
+		})
+		args := map[string]any{
+			"session_id": name,
+			"vendor":     vendor,
+			"workspace":  "/repo",
+		}
+		if claudeChannel {
+			args["supports_claude_channel"] = true
+		}
+		regResp, regBody := mcpPOST(t, ts.URL, mcpID, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      2,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      "register",
+				"arguments": args,
+			},
+		})
+		if regResp.StatusCode != http.StatusOK || !strings.Contains(regBody, name) {
+			t.Fatalf("register %s = %d: %s", name, regResp.StatusCode, regBody)
+		}
+		return mcpID
+	}
+
+	idleMcpID := initAndRegister("idle-peer", "codex", false)
+	waiterMcpID := initAndRegister("active-waiter-peer", "codex", false)
+	sseMcpID := initAndRegister("active-sse-peer", "claude-code", true)
+
+	// Open a standalone GET /mcp SSE stream on active-sse-peer so it stays active.
+	sseCtx, sseCancel := context.WithCancel(context.Background())
+	defer sseCancel()
+	getReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/mcp", nil)
+	getReq.Header.Set("Accept", "text/event-stream")
+	getReq.Header.Set(protocol.HeaderMCPSessionID, sseMcpID)
+	sseResp, err := http.DefaultClient.Do(getReq)
+	if err != nil {
+		t.Fatalf("GET /mcp for active-sse-peer: %v", err)
+	}
+	if sseResp.StatusCode != http.StatusOK {
+		_ = sseResp.Body.Close()
+		t.Fatalf("GET /mcp for active-sse-peer status = %d, want 200", sseResp.StatusCode)
+	}
+	sseLinesCh := make(chan string, 64)
+	go func() {
+		defer close(sseLinesCh)
+		defer func() { _ = sseResp.Body.Close() }()
+		scanner := bufio.NewScanner(sseResp.Body)
+		for scanner.Scan() {
+			sseLinesCh <- scanner.Text()
+		}
+	}()
+
+	// Park a long-lived POST /mcp wait on active-waiter-peer.
+	waitPayload, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "wait",
+			"arguments": map[string]any{"timeout_seconds": -1},
+		},
+	})
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer waitCancel()
+	waitReq, _ := http.NewRequestWithContext(waitCtx, http.MethodPost, ts.URL+"/mcp", bytes.NewReader(waitPayload))
+	waitReq.Header.Set("Content-Type", "application/json")
+	waitReq.Header.Set("Accept", "application/json, text/event-stream")
+	waitReq.Header.Set(protocol.HeaderMCPSessionID, waiterMcpID)
+
+	waitDoneCh := make(chan string, 1)
+	waitErrCh := make(chan error, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(waitReq)
+		if err != nil {
+			waitErrCh <- err
+			return
+		}
+		defer func() { _ = resp.Body.Close() }()
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil {
+			waitErrCh <- err
+			return
+		}
+		waitDoneCh <- string(raw)
+	}()
+
+	// Wait until idle-peer is evicted while active-waiter-peer and active-sse-peer remain retained.
+	deadline := time.Now().Add(3 * time.Second)
+	for mgr.ActiveSessionCount() != 2 && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := mgr.ActiveSessionCount(); got != 2 {
+		t.Fatalf("ActiveSessionCount() after idle TTL = %d, want 2 (idle evicted, parked waiter + GET SSE kept)", got)
+	}
+
+	// Verify parked waiter and active GET SSE session are both still live after eviction.
+	senderID := "evict-sender"
+	senderReg, err := svc.Register(context.Background(), broker.RegisterParams{
+		SessionID: &senderID,
+		Vendor:    "codex",
+		Workspace: "/repo",
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("register sender: %v", err)
+	}
+	senderSec := senderReg.Data.SessionSecret
+
+	sseTarget := "active-sse-peer"
+	sseSendRes, err := svc.Send(context.Background(), broker.SendMessageParams{
+		FromSession:   &senderID,
+		SessionSecret: &senderSec,
+		ToSession:     &sseTarget,
+		Body:          "sse push after idle eviction",
+	}, nil)
+	if err != nil {
+		t.Fatalf("send to active-sse-peer: %v", err)
+	}
+	if sseSendRes.Data.PushedViaClaudeChannel == nil || !*sseSendRes.Data.PushedViaClaudeChannel {
+		t.Fatalf("expected active-sse-peer Claude push channel to stay live after idle eviction")
+	}
+	sawSSEPush := false
+	ssePushDeadline := time.After(2 * time.Second)
+	for !sawSSEPush {
+		select {
+		case line, ok := <-sseLinesCh:
+			if !ok {
+				t.Fatalf("active-sse-peer GET /mcp stream closed unexpectedly during idle eviction")
+			}
+			if strings.Contains(line, "sse push after idle eviction") {
+				sawSSEPush = true
+			}
+		case <-ssePushDeadline:
+			t.Fatalf("timed out waiting for SSE push on retained active-sse-peer")
+		}
+	}
+	sseCancel()
+
+	target := "active-waiter-peer"
+	if _, err := svc.Send(context.Background(), broker.SendMessageParams{
+		FromSession:   &senderID,
+		SessionSecret: &senderSec,
+		ToSession:     &target,
+		Body:          "still parked after idle eviction",
+	}, nil); err != nil {
+		t.Fatalf("send to active-waiter-peer: %v", err)
+	}
+
+	select {
+	case err := <-waitErrCh:
+		t.Fatalf("parked wait failed: %v", err)
+	case body := <-waitDoneCh:
+		if !strings.Contains(body, "still parked after idle eviction") {
+			t.Fatalf("parked wait missing message body: %s", body)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for parked wait response")
+	}
+
+	// Verify idle-peer transparently re-hydrates from BrokerStore if the client later returns.
+	qResp, qBody := mcpPOST(t, ts.URL, idleMcpID, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      4,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "query",
+			"arguments": map[string]any{"view": "sessions"},
+		},
+	})
+	if qResp.StatusCode != http.StatusOK || !strings.Contains(qBody, "idle-peer") {
+		t.Fatalf("re-hydrated idle session query = %d: %s", qResp.StatusCode, qBody)
+	}
+}
+
+func TestMCPSessionManagerConcurrentEvictVsRehydrate(t *testing.T) {
+	store := storage.NewInMemoryStore()
+	svc := broker.NewBrokerService(store, broker.DefaultBrokerOptions())
+	t.Cleanup(func() { _ = svc.Shutdown(context.Background()) })
+
+	mgr := server.NewMcpSessionManager(svc, server.McpSessionManagerOptions{
+		SSEKeepAlive:       25 * time.Millisecond,
+		SSEDropGraceWindow: 50 * time.Millisecond,
+		SessionIdleTTL:     time.Millisecond,
+		EvictInterval:      5 * time.Millisecond,
+	})
+	t.Cleanup(mgr.CloseAll)
+
+	ts := httptest.NewServer(mgr)
+	defer ts.Close()
+
+	for iter := range 20 {
+		sessName := fmt.Sprintf("rehydrate-claude-%d", iter)
+		initResp, initBody := mcpPOST(t, ts.URL, "", map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "initialize",
+			"params": map[string]any{
+				"protocolVersion": "2025-03-26",
+				"capabilities":    map[string]any{},
+				"clientInfo":      map[string]any{"name": sessName, "version": "1.0.0"},
+			},
+		})
+		if initResp.StatusCode != http.StatusOK {
+			t.Fatalf("iter %d initialize = %d: %s", iter, initResp.StatusCode, initBody)
+		}
+		mcpID := initResp.Header.Get(protocol.HeaderMCPSessionID)
+		mcpPOST(t, ts.URL, mcpID, map[string]any{
+			"jsonrpc": "2.0",
+			"method":  "notifications/initialized",
+			"params":  map[string]any{},
+		})
+		regResp, regBody := mcpPOST(t, ts.URL, mcpID, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      2,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "register",
+				"arguments": map[string]any{
+					"session_id":              sessName,
+					"vendor":                  "claude-code",
+					"workspace":               "/repo",
+					"supports_claude_channel": true,
+				},
+			},
+		})
+		if regResp.StatusCode != http.StatusOK || !strings.Contains(regBody, sessName) {
+			t.Fatalf("iter %d register = %d: %s", iter, regResp.StatusCode, regBody)
+		}
+
+		// Wait past SessionIdleTTL so explicit eviction and returning client traffic race directly.
+		time.Sleep(3 * time.Millisecond)
+
+		startCh := make(chan struct{})
+		var wg sync.WaitGroup
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			mgr.EvictIdleSessions()
+		}()
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			resp, body := mcpPOST(t, ts.URL, mcpID, map[string]any{
+				"jsonrpc": "2.0",
+				"id":      3,
+				"method":  "tools/call",
+				"params": map[string]any{
+					"name":      "query",
+					"arguments": map[string]any{"view": "sessions"},
+				},
+			})
+			if resp.StatusCode != http.StatusOK || !strings.Contains(body, sessName) {
+				t.Errorf("iter %d concurrent re-hydrate POST = %d: %s", iter, resp.StatusCode, body)
+			}
+		}()
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			sseCtx, sseCancel := context.WithCancel(context.Background())
+			defer sseCancel()
+			req, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/mcp", nil)
+			req.Header.Set("Accept", "text/event-stream")
+			req.Header.Set(protocol.HeaderMCPSessionID, mcpID)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Errorf("iter %d concurrent GET /mcp: %v", iter, err)
+				return
+			}
+			if resp.StatusCode != http.StatusOK {
+				_ = resp.Body.Close()
+				t.Errorf("iter %d concurrent GET /mcp status = %d, want 200", iter, resp.StatusCode)
+				return
+			}
+			// Keep GET open briefly while concurrent evictIdle runs; eviction must never
+			// strip the Claude push channel of the live re-hydrated session.
+			time.Sleep(5 * time.Millisecond)
+			sid, _ := core.ParseSessionId(sessName)
+			if !svc.PushChannels().HasSubscriberForMCPSession(sid, mcpID) {
+				t.Errorf("iter %d Claude push channel missing while GET /mcp is active after concurrent eviction", iter)
+			}
+			sseCancel()
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}()
+
+		close(startCh)
+		wg.Wait()
+	}
+}
+
+func TestMCPSessionConcurrentDeleteVsRestoreNoResurrection(t *testing.T) {
+	store := storage.NewInMemoryStore()
+	svc := broker.NewBrokerService(store, broker.DefaultBrokerOptions())
+	t.Cleanup(func() { _ = svc.Shutdown(context.Background()) })
+
+	mgr := server.NewMcpSessionManager(svc, server.McpSessionManagerOptions{
+		SessionIdleTTL: -1,
+	})
+	t.Cleanup(mgr.CloseAll)
+
+	ts := httptest.NewServer(mgr)
+	defer ts.Close()
+
+	initParams := `{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"race-client","version":"1.0.0"}}`
+
+	for iter := range 20 {
+		mcpID := fmt.Sprintf("persisted-race-session-%d", iter)
+		sessName := fmt.Sprintf("race-peer-%d", iter)
+		reg, err := svc.Register(context.Background(), broker.RegisterParams{
+			SessionID: &sessName,
+			Vendor:    "codex",
+			Workspace: "/repo",
+		}, nil, nil)
+		if err != nil {
+			t.Fatalf("iter %d register: %v", iter, err)
+		}
+		now, err := svc.Clock().NowMs()
+		if err != nil {
+			t.Fatalf("Clock.NowMs: %v", err)
+		}
+		boundID := reg.Data.Session.SessionID
+		if err := svc.SaveMCPSession(storage.StoredMcpSession{
+			McpSessionID:         mcpID,
+			InitializeParamsJSON: initParams,
+			BoundSessionID:       &boundID,
+			SessionEpoch:         reg.Data.Session.SessionEpoch,
+			UpdatedAtMs:          now,
+		}); err != nil {
+			t.Fatalf("iter %d SaveMCPSession: %v", iter, err)
+		}
+
+		// On odd iterations, pre-warm into memory so we exercise BOTH in-memory DELETE
+		// racing restore AND persisted-only DELETE racing restore.
+		if iter%2 == 1 {
+			warmResp, warmBody := mcpPOST(t, ts.URL, mcpID, map[string]any{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"method":  "tools/list",
+				"params":  map[string]any{},
+			})
+			if warmResp.StatusCode != http.StatusOK {
+				t.Fatalf("iter %d warm POST = %d: %s", iter, warmResp.StatusCode, warmBody)
+			}
+		}
+
+		startCh := make(chan struct{})
+		var wg sync.WaitGroup
+		var deleteStatus atomic.Int32
+
+		// Concurrent DELETE /mcp.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			req, _ := http.NewRequest(http.MethodDelete, ts.URL+"/mcp", nil)
+			req.Header.Set(protocol.HeaderMCPSessionID, mcpID)
+			resp, reqErr := http.DefaultClient.Do(req)
+			if reqErr != nil {
+				t.Errorf("iter %d DELETE /mcp: %v", iter, reqErr)
+				return
+			}
+			_ = resp.Body.Close()
+			deleteStatus.Store(int32(resp.StatusCode))
+		}()
+
+		// Concurrent POST /mcp callers attempting to restore or use the same session.
+		for worker := range 3 {
+			wg.Add(1)
+			go func(w int) {
+				defer wg.Done()
+				<-startCh
+				resp, _ := mcpPOST(t, ts.URL, mcpID, map[string]any{
+					"jsonrpc": "2.0",
+					"id":      w + 10,
+					"method":  "tools/list",
+					"params":  map[string]any{},
+				})
+				if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNotFound {
+					t.Errorf("iter %d concurrent POST status = %d, want 200 or 404", iter, resp.StatusCode)
+				}
+			}(worker)
+		}
+
+		close(startCh)
+		wg.Wait()
+
+		if got := deleteStatus.Load(); got != http.StatusNoContent {
+			t.Fatalf("iter %d DELETE /mcp status = %d, want 204", iter, got)
+		}
+
+		// After DELETE completes, the session must never be resurrected in memory or storage.
+		stored, err := svc.LoadMCPSession(mcpID)
+		if err != nil {
+			t.Fatalf("iter %d LoadMCPSession: %v", iter, err)
+		}
+		if stored != nil {
+			t.Fatalf("iter %d persisted MCP session still present after DELETE", iter)
+		}
+		if got := mgr.ActiveSessionCount(); got != 0 {
+			t.Fatalf("iter %d ActiveSessionCount() = %d after DELETE, want 0 (session resurrected)", iter, got)
+		}
+		afterResp, afterBody := mcpPOST(t, ts.URL, mcpID, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      99,
+			"method":  "tools/list",
+			"params":  map[string]any{},
+		})
+		if afterResp.StatusCode != http.StatusNotFound {
+			t.Fatalf("iter %d POST after DELETE status = %d (want 404, body=%s)", iter, afterResp.StatusCode, afterBody)
+		}
+	}
+}
+
+func TestMCPPostCloseAllGetAndPostTimerHygiene(t *testing.T) {
+	store := storage.NewInMemoryStore()
+	svc := broker.NewBrokerService(store, broker.DefaultBrokerOptions())
+	t.Cleanup(func() { _ = svc.Shutdown(context.Background()) })
+
+	// Use a long grace window so any leaked timer armed on or after CloseAll remains observable.
+	mgr := server.NewMcpSessionManager(svc, server.McpSessionManagerOptions{
+		SSEKeepAlive:       25 * time.Millisecond,
+		SSEDropGraceWindow: 5 * time.Second,
+		SessionIdleTTL:     -1,
+	})
+
+	ts := httptest.NewServer(mgr)
+	defer ts.Close()
+
+	initResp, initBody := mcpPOST(t, ts.URL, "", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params": map[string]any{
+			"protocolVersion": "2025-03-26",
+			"capabilities":    map[string]any{},
+			"clientInfo":      map[string]any{"name": "claude-hygiene", "version": "1.0.0"},
+		},
+	})
+	if initResp.StatusCode != http.StatusOK {
+		t.Fatalf("initialize status = %d: %s", initResp.StatusCode, initBody)
+	}
+	mcpSessionID := initResp.Header.Get(protocol.HeaderMCPSessionID)
+	mcpPOST(t, ts.URL, mcpSessionID, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "notifications/initialized",
+		"params":  map[string]any{},
+	})
+	mcpPOST(t, ts.URL, mcpSessionID, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "register",
+			"arguments": map[string]any{
+				"session_id":              "claude-closeall",
+				"vendor":                  "claude-code",
+				"workspace":               "/repo",
+				"supports_claude_channel": true,
+			},
+		},
+	})
+
+	// Open an active GET /mcp SSE stream before calling CloseAll.
+	getReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/mcp", nil)
+	getReq.Header.Set("Accept", "text/event-stream")
+	getReq.Header.Set(protocol.HeaderMCPSessionID, mcpSessionID)
+	sseResp, err := http.DefaultClient.Do(getReq)
+	if err != nil {
+		t.Fatalf("GET /mcp: %v", err)
+	}
+	if sseResp.StatusCode != http.StatusOK {
+		_ = sseResp.Body.Close()
+		t.Fatalf("GET /mcp status = %d, want 200", sseResp.StatusCode)
+	}
+	sseDoneCh := make(chan struct{})
+	go func() {
+		defer close(sseDoneCh)
+		defer func() { _ = sseResp.Body.Close() }()
+		_, _ = io.Copy(io.Discard, sseResp.Body)
+	}()
+
+	// CloseAll must terminate active GET /mcp streams without arming grace cleanup timers.
+	mgr.CloseAll()
+
+	select {
+	case <-sseDoneCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for GET /mcp to exit after CloseAll")
+	}
+
+	// Post-CloseAll GET, POST (existing & new), and DELETE requests must fail with 503 and arm zero timers.
+	postCloseGetReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/mcp", nil)
+	postCloseGetReq.Header.Set("Accept", "text/event-stream")
+	postCloseGetReq.Header.Set(protocol.HeaderMCPSessionID, mcpSessionID)
+	postCloseGetResp, err := http.DefaultClient.Do(postCloseGetReq)
+	if err != nil {
+		t.Fatalf("post-CloseAll GET /mcp: %v", err)
+	}
+	_ = postCloseGetResp.Body.Close()
+	if postCloseGetResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("post-CloseAll GET /mcp status = %d, want 503", postCloseGetResp.StatusCode)
+	}
+
+	postExistingResp, _ := mcpPOST(t, ts.URL, mcpSessionID, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "tools/list",
+		"params":  map[string]any{},
+	})
+	if postExistingResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("post-CloseAll POST (existing session) status = %d, want 503", postExistingResp.StatusCode)
+	}
+
+	postNewResp, _ := mcpPOST(t, ts.URL, "", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      4,
+		"method":  "initialize",
+		"params": map[string]any{
+			"protocolVersion": "2025-03-26",
+			"capabilities":    map[string]any{},
+			"clientInfo":      map[string]any{"name": "post-close", "version": "1.0.0"},
+		},
+	})
+	if postNewResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("post-CloseAll POST (new session) status = %d, want 503", postNewResp.StatusCode)
+	}
+
+	delReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/mcp", nil)
+	delReq.Header.Set(protocol.HeaderMCPSessionID, mcpSessionID)
+	delResp, err := http.DefaultClient.Do(delReq)
+	if err != nil {
+		t.Fatalf("post-CloseAll DELETE /mcp: %v", err)
+	}
+	_ = delResp.Body.Close()
+	if delResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("post-CloseAll DELETE /mcp status = %d, want 503", delResp.StatusCode)
+	}
+
+	if got := mgr.PendingStreamCleanupCount(); got != 0 {
+		t.Fatalf("PendingStreamCleanupCount() after CloseAll = %d, want 0 (leaked grace timer)", got)
+	}
+	if got := mgr.ActiveSessionCount(); got != 0 {
+		t.Fatalf("ActiveSessionCount() after CloseAll = %d, want 0", got)
+	}
+}
+
+func TestMCPHeaderSyncWithProtocolOverrideStatus(t *testing.T) {
+	store := storage.NewInMemoryStore()
+	svc := broker.NewBrokerService(store, broker.DefaultBrokerOptions())
+	t.Cleanup(func() { _ = svc.Shutdown(context.Background()) })
+
+	mgr := server.NewMcpSessionManager(svc, server.McpSessionManagerOptions{
+		SSEKeepAlive:   10 * time.Millisecond,
+		SessionIdleTTL: -1,
+	})
+	t.Cleanup(mgr.CloseAll)
+
+	ts := httptest.NewServer(mgr)
+	defer ts.Close()
+
+	// 1. Stateful initialize with SEP-2575 Mcp-Protocol-Version: 2026-07-28 triggers
+	// protocol-level error overrideStatus (400 application/json).
+	badInitRaw, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params": map[string]any{
+			"protocolVersion": "2026-07-28",
+			"capabilities":    map[string]any{},
+			"clientInfo":      map[string]any{"name": "sep2575-client", "version": "1.0.0"},
+		},
+	})
+	badInitReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", bytes.NewReader(badInitRaw))
+	badInitReq.Header.Set("Content-Type", "application/json")
+	badInitReq.Header.Set("Accept", "application/json, text/event-stream")
+	badInitReq.Header.Set("Mcp-Protocol-Version", "2026-07-28")
+	badInitResp, err := http.DefaultClient.Do(badInitReq)
+	if err != nil {
+		t.Fatalf("POST unsupported protocol initialize: %v", err)
+	}
+	badInitBytes, _ := io.ReadAll(badInitResp.Body)
+	_ = badInitResp.Body.Close()
+	if badInitResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("unsupported protocol initialize status = %d, want 400 (body=%s)", badInitResp.StatusCode, string(badInitBytes))
+	}
+	if ct := badInitResp.Header.Get("Content-Type"); !strings.Contains(ct, "application/json") {
+		t.Fatalf("unsupported protocol initialize Content-Type = %q, want application/json", ct)
+	}
+
+	// 2. Valid session followed by concurrent POST requests (including SEP-2575 header/error paths)
+	// must complete cleanly under -race without mutating committed SSE response headers.
+	initResp, initBody := mcpPOST(t, ts.URL, "", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "initialize",
+		"params": map[string]any{
+			"protocolVersion": "2025-03-26",
+			"capabilities":    map[string]any{},
+			"clientInfo":      map[string]any{"name": "sync-client", "version": "1.0.0"},
+		},
+	})
+	if initResp.StatusCode != http.StatusOK {
+		t.Fatalf("initialize status = %d: %s", initResp.StatusCode, initBody)
+	}
+	mcpSessionID := initResp.Header.Get(protocol.HeaderMCPSessionID)
+	mcpPOST(t, ts.URL, mcpSessionID, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "notifications/initialized",
+		"params":  map[string]any{},
+	})
+
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			payload, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      id + 100,
+				"method":  "tools/list",
+				"params":  map[string]any{},
+			})
+			req, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", bytes.NewReader(payload))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json, text/event-stream")
+			req.Header.Set(protocol.HeaderMCPSessionID, mcpSessionID)
+			if id%2 == 0 {
+				req.Header.Set("Mcp-Protocol-Version", "2026-07-28")
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Errorf("concurrent POST %d failed: %v", id, err)
+				return
+			}
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+		}(i)
+	}
+	wg.Wait()
 }

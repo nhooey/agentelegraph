@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
@@ -47,10 +47,11 @@ type NATSSinkOptions struct {
 // NATSSink publishes serialized CloudEvents 1.0 NDJSON records to the local JetStream
 // stream using jetstream.WithMsgID(event.ID) for idempotent deduplication.
 type NATSSink struct {
-	mu     sync.RWMutex
-	js     jetstream.JetStream
-	stream string
-	closed bool
+	js          jetstream.JetStream
+	stream      string
+	closed      atomic.Bool
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
 }
 
 // NewNATSSink provisions or updates the bounded JetStream stream and returns a ready NATSSink.
@@ -90,9 +91,12 @@ func NewNATSSink(ctx context.Context, opts NATSSinkOptions) (*NATSSink, error) {
 		return nil, fmt.Errorf("create or update JetStream stream %q: %w", streamName, err)
 	}
 
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	return &NATSSink{
-		js:     opts.JS,
-		stream: streamName,
+		js:          opts.JS,
+		stream:      streamName,
+		closeCtx:    closeCtx,
+		closeCancel: closeCancel,
 	}, nil
 }
 
@@ -123,6 +127,9 @@ func (s *NATSSink) Write(ctx context.Context, event Envelope) error {
 			return err
 		}
 	}
+	if s.closed.Load() {
+		return ErrSinkClosed
+	}
 	if strings.TrimSpace(event.ID) == "" {
 		return errors.New("eventlog nats sink requires non-empty event.ID for MsgID deduplication")
 	}
@@ -136,22 +143,33 @@ func (s *NATSSink) Write(ctx context.Context, event Envelope) error {
 		return err
 	}
 
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.closed {
+	pubCtx := ctx
+	if pubCtx == nil {
+		pubCtx = context.Background()
+	}
+	if s.closeCtx != nil {
+		var cancel context.CancelFunc
+		pubCtx, cancel = context.WithCancel(pubCtx)
+		defer cancel()
+		stopAfter := context.AfterFunc(s.closeCtx, cancel)
+		defer stopAfter()
+	}
+	if s.closed.Load() {
 		return ErrSinkClosed
 	}
 
-	if _, err := s.js.Publish(ctx, subject, payload, jetstream.WithMsgID(event.ID)); err != nil {
+	if _, err := s.js.Publish(pubCtx, subject, payload, jetstream.WithMsgID(event.ID)); err != nil {
 		return fmt.Errorf("publish event %s to JetStream subject %q: %w", event.ID, subject, err)
 	}
 	return nil
 }
 
-// Close marks the sink closed without closing the caller-owned NATS connection.
+// Close marks the sink closed and cancels any in-flight publishes without closing the
+// caller-owned NATS connection or blocking on stalled JetStream publishes.
 func (s *NATSSink) Close(_ context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.closed = true
+	s.closed.Store(true)
+	if s.closeCancel != nil {
+		s.closeCancel()
+	}
 	return nil
 }
