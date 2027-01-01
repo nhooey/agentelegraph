@@ -4,45 +4,45 @@
 
 | Sub-capability | Tier | Pinned library / tool | Verified public API entry point |
 | --- | --- | --- | --- |
-| Non-destructive JSON MCP config merging (`opencode.json`, `claude_desktop_config.json`, `~/.cursor/mcp.json`) | 3 (Factor out shared unit over Tier 4 `serde_json 1`) | `serde_json 1` (already in `Cargo.toml`) + shared `src/setup/mod.rs` merger | `serde_json::from_str`, `serde_json::Map::entry`, `serde_json::to_string_pretty` |
-| Locked `0o600` credential persistence and cross-harness lookup (`$XDG_STATE_HOME/agentelegraph/grok/`) | 2 (Existing local unit) | `src/hooks/state_store.rs` over `std::fs::File::lock` | `save_credential_in_dir`, `load_credential_in_dir`, `find_credential_across_dirs_by_session_id` |
-| 6-tool `PreToolUse` argument and `session_secret` patching (`register`, `wait`, `send`, `revoke`, `ack`, `query`) | 2 (Existing local unit) | `src/hooks/patch.rs` and `src/hooks/mod.rs` | `McpToolKind::from_tool_name`, `compute_tool_input_patch`, `apply_tool_input_patch`, `matches_mcp_tool_name` |
-| Loopback HTTP pre-registration and `SessionStart` / `PreToolUse` / `PostToolUse` hook shell | 3 (Factor out shared unit) | `src/hooks/lifecycle.rs` (factored from `src/hooks/claude/` over `BrokerClient`) | `BrokerClient::from_base_url`, `BrokerClient::register_session`, shared `pre_register_hook_session` |
-| Percent-encoding `<cwd>` for `$GROK_HOME/sessions/<encoded-cwd>/<uuid>/summary.json` | 4 (Third-party, already in `Cargo.lock`) | `percent-encoding 2.3.2` (already transitive in `Cargo.lock`; declare direct dep in Phase 2) | `percent_encoding::utf8_percent_encode`, `percent_encoding::AsciiSet`, `percent_encoding::NON_ALPHANUMERIC` |
-| Format-preserving `~/.grok/config.toml` merge (only if smoke gate requires TOML edits) | 4 (Third-party, already in `Cargo.lock`) | `toml_edit 0.25.21+spec-1.1.0` (already transitive in `Cargo.lock`; conditional on smoke gate) | `toml_edit::DocumentMut`, `DocumentMut::entry`, `toml_edit::Item::Table`, `toml_edit::value` |
-| Headless idle bot wakeup for `grok` (`["grok", "--permission-mode", "dontAsk", "-p", "<prompt>"]`) | 1 (Native / built-in) | Existing `src/broker/wake.rs` + native `grok -p` | `sessions.identities.<id>.wake_command` in `config/defaults.yaml` (zero new Rust code) |
+| Non-destructive JSON MCP config merging (`opencode.json`, `claude_desktop_config.json`, `~/.cursor/mcp.json`) | 3 (Factor out shared unit over Tier 1 `encoding/json`) | Go stdlib `encoding/json` + shared `internal/setup/setup.go` merger | `json.Unmarshal`, `json.MarshalIndent`, `setup.MergeMCPServersJSON` |
+| Locked `0o600` credential persistence and cross-harness lookup (`$XDG_STATE_HOME/agentelegraph/grok/`) | 2 (Existing local unit) | `internal/client/state_store.go` over `syscall.Flock` | `SaveCredentialInDir`, `LoadCredentialInDir`, `FindCredentialAcrossDirsBySessionID` |
+| 6-tool `PreToolUse` argument and `session_secret` patching (`register`, `wait`, `send`, `revoke`, `ack`, `query`) | 2 (Existing local unit) | `internal/hooks/patch.go` and `internal/hooks/hooks.go` | `ParseMCPToolKind`, `ComputeToolInputPatch`, `ApplyToolInputPatch`, `MatchesMCPToolName` |
+| Loopback HTTP pre-registration and `SessionStart` / `PreToolUse` / `PostToolUse` hook shell | 3 (Factor out shared unit) | `internal/hooks/lifecycle.go` (factored from `internal/hooks/claude.go` over `client.BrokerClient`) | `client.FromBaseURL`, `BrokerClient.RegisterSession`, `hooks.PreRegisterHookSession` |
+| Percent-encoding `<cwd>` for `$GROK_HOME/sessions/<encoded-cwd>/<uuid>/summary.json` | 1 (Native / built-in) | Go stdlib `net/url` | `url.PathEscape` |
+| Format-preserving `~/.grok/config.toml` merge (only if smoke gate requires TOML edits) | 4 (Third-party, conditional on smoke gate) | Go TOML library added to `go.mod` only if smoke gate requires TOML edits | Structured TOML parse/edit/encode API (never regex or string splicing) |
+| Headless idle bot wakeup for `grok` (`["grok", "--permission-mode", "dontAsk", "-p", "<prompt>"]`) | 1 (Native / built-in) | Existing `internal/broker/wake.go` + native `grok -p` | `sessions.identities.<id>.wake_command` in `config/defaults.yaml` (zero new Go code) |
 | Nix plugin packaging for `plugins/grok/` | 2 / 4 (Estate flake or `nixpkgs` derivation) | `github:nhooey/agent-plugins-nix` (`ac63959`, exports `claudePlugin`, `antigravityPlugin`, `codexPlugin`, `openCodePlugin`) or `nixpkgs` `pkgs.runCommand` | `pkgs.runCommand` + `substituteInPlace` (or `agent-plugins-nix.flakeModules.grokPlugin` once added upstream) |
 
 ### Explicit compromise disclosures
 
-- **Conditional `toml_edit 0.25.21+spec-1.1.0` dependency:** `Cargo.lock` already pins `toml_edit`, and Phase 1 avoids adding it to `Cargo.toml` by shipping a declarative JSON plugin bundle (`plugins/grok/plugin.json` + `plugins/grok/mcp.json` using the `agent-plugins.org` v1.1.0 root layout).
-  Only if `live-grok-binary-smoke-gate` proves `grok` ignores `~/.grok/plugins/agentelegraph/` without a `~/.grok/config.toml` entry will Phase 2 add `toml_edit` directly to `Cargo.toml` (never hand-editing TOML with regex or string splicing).
-- **Direct `percent-encoding 2.3.2` plus directory fallback scan:** `grok-build` falls back to a short hashed slug plus `.cwd` marker when the percent-encoded `<cwd>` exceeds 255 bytes.
-  Using already-pinned `percent-encoding` for O(1) direct lookup with a bounded fallback scan across `$GROK_HOME/sessions/*/<session-id>/summary.json` handles long paths and encoding edge cases cleanly without duplicating `grok-build`'s hash function.
+- **Conditional Go TOML dependency:** Phase 1 avoids adding a TOML editing dependency to `go.mod` by shipping a declarative JSON plugin bundle (`plugins/grok/plugin.json` + `plugins/grok/mcp.json` using the `agent-plugins.org` v1.1.0 root layout).
+  Only if `live-grok-binary-smoke-gate` proves `grok` ignores `~/.grok/plugins/agentelegraph/` without a `~/.grok/config.toml` entry will Phase 2 add a format-preserving Go TOML library to `go.mod` (never hand-editing TOML with regex or string splicing).
+- **Stdlib `net/url` percent-encoding plus directory fallback scan:** `grok-build` falls back to a short hashed slug plus `.cwd` marker when the percent-encoded `<cwd>` exceeds 255 bytes.
+  Using Go stdlib `net/url` (`url.PathEscape`) for O(1) direct lookup with a bounded fallback scan across `$GROK_HOME/sessions/*/<session-id>/summary.json` handles long paths and encoding edge cases cleanly without duplicating `grok-build`'s hash function.
 - **No autonomous idle `listen` wakeup for xAI clients yet:** live research confirms neither `grok` CLI nor Agents Window exposes MCP Channels, background-always MCP calls, an in-process `promptAsync` API, or a standalone TUI/desktop IPC push API.
   Accepting bounded `wait` (6000s default in `grok`), `on-demand`, `send-only`, and headless `wake_command` keeps `agentelegraph` free of brittle UI automation or terminal keystroke injection.
 
 ## `agent-plugins.org` v1.1.0 layout for `plugins/grok/` and `McpConfigSchema` dialect
 
-- **Decision:** Ship `plugins/grok/` in the portable `agent-plugins.org` v1.1.0 root layout (`plugins/grok/plugin.json` and `plugins/grok/mcp.json`, installed under `~/.grok/plugins/agentelegraph/` alongside `skills/agentelegraph/SKILL.md`), and parameterize `HarnessSetupKind::PluginBundle` and `render_mcp_config()` with an explicit `McpConfigSchema` enum (`LegacyClaude`, `Antigravity`, `AgentPluginsV1`).
-- **Drivers:** Using the explicit `McpConfigSchema` dialect preserves byte-identical rendering for existing Claude, Codex (`LegacyClaude`), and Antigravity (`Antigravity`) configs while ensuring `AgentPluginsV1` keeps `"$schema"` and writes `"type": "stdio"` on `StdioProxy` and `"type": "streamable-http"` on `DirectHttp` without stale keys.
+- **Decision:** Ship `plugins/grok/` in the portable `agent-plugins.org` v1.1.0 root layout (`plugins/grok/plugin.json` and `plugins/grok/mcp.json`, installed under `~/.grok/plugins/agentelegraph/` alongside `skills/agentelegraph/SKILL.md`), and parameterize `harness.SetupLayoutPluginBundle` and MCP config rendering with an explicit `harness.McpConfigSchema` (`McpConfigSchemaLegacyClaude`, `McpConfigSchemaAntigravity`, `McpConfigSchemaAgentPluginsV1`).
+- **Drivers:** Using the explicit `harness.McpConfigSchema` dialect preserves byte-identical rendering for existing Claude, Codex (`McpConfigSchemaLegacyClaude`), and Antigravity (`McpConfigSchemaAntigravity`) configs while ensuring `McpConfigSchemaAgentPluginsV1` keeps `"$schema"` and writes `"type": "stdio"` on `MCPTransportStdioProxy` and `"type": "streamable-http"` on `MCPTransportDirectHTTP` without stale keys.
   Keeping root `plugin.json` and `mcp.json` aligns new harness plugins with the portable `agent-plugins.org` v1.1.0 schema and avoids inventing another dot-prefixed vendor manifest directory before live binary verification.
 
 ### Alternatives Considered
 
 - **Ship `.grok-plugin/plugin.json` and `.mcp.json` mirroring Claude Code:** Rejected because `agent-plugins.org` v1.1.0 standardizes root `plugin.json` and `mcp.json` with explicit `"$schema"` and transport `"type"` fields; `live-grok-binary-smoke-gate` will still confirm whether `grok` requires any manifest path or `hooks.json` vs. `hooks/hooks.json` adjustment.
-- **Infer MCP JSON dialect implicitly from server key names inside `render_mcp_config()`:** Rejected because Claude, Codex, and Grok all use the `"agentelegraph"` server key while expecting different `"type"` and `"$schema"` contracts.
+- **Infer MCP JSON dialect implicitly from server key names during MCP config rendering:** Rejected because Claude, Codex, and Grok all use the `"agentelegraph"` server key while expecting different `"type"` and `"$schema"` contracts.
 
 ## Prefactoring before adding a fifth harness
 
 - **Decision:** Land behavior-preserving preparatory refactorings in `01 Prefactoring` (and `02 Extract shared lifecycle hook helpers` ahead of Phase 2 hooks) as dedicated commits/PRs before adding xAI feature code.
-- **Drivers:** `src/setup/mod.rs` takes hardcoded positional `existing_*` parameters per JSON client, `src/hooks/state_store.rs` and `src/cli/broker/credentials.rs` hardcode `[Harness; 4]` and four per-harness struct fields, `src/launch/mod.rs` hardcodes `should_scrub_codex_thread_id` and `codex_pre_registered`, and `src/hooks/claude/` couples reusable loopback pre-registration and 6-tool `PreToolUse` orchestration to Claude JSONL parsing.
-  Fixing those seams first makes adding `Grok` and `AgentsWindow` (and any future harness) small, declarative, and free of copy-paste drift.
+- **Drivers:** Setup originally took hardcoded positional `existing_*` parameters per JSON client, state-store and CLI credential lookup hardcoded fixed four-harness lists and four per-harness struct fields, launch hardcoded Codex-only scrubbing and pre-registration, and Claude hooks coupled reusable loopback pre-registration and 6-tool `PreToolUse` orchestration to Claude JSONL parsing.
+  Factoring those seams into `internal/setup/setup.go`, `internal/client/state_store.go`, `internal/client/credentials.go`, `internal/launch/launch.go`, and `internal/hooks/lifecycle.go` makes adding `harness.HarnessGrok` and `setup.ClientAgentsWindow` (and any future harness) small, declarative, and free of copy-paste drift.
 
 ### Alternatives Considered
 
-- **Add a 5th branch everywhere directly and clean up later:** Rejected because adding a 5th positional parameter to `plan_setup`, a 5th field to `CredentialResolutionContext`, a copy of `pre_register_codex_session`, and a copy of `src/hooks/claude/` compounds duplication across six modules and makes test maintenance harder on every subsequent harness.
-- **Big-bang plugin abstraction rewrite across all four existing harnesses before adding xAI:** Rejected because `HarnessAdapter` already centralizes most dispatch; scoping prefactoring strictly to the setup, launch/credential, and lifecycle-hook seams touched by xAI preserves velocity and keeps diffs reviewable.
+- **Add a 5th branch everywhere directly and clean up later:** Rejected because adding a 5th positional parameter to setup planning, a 5th field to credential resolution, a duplicate launch pre-registration path, and a copy of `internal/hooks/claude.go` compounds duplication across packages and makes test maintenance harder on every subsequent harness.
+- **Big-bang plugin abstraction rewrite across all four existing harnesses before adding xAI:** Rejected because `harness.Adapter` already centralizes most dispatch; scoping prefactoring strictly to the setup, launch/credential, and lifecycle-hook seams touched by xAI preserves velocity and keeps diffs reviewable.
 
 ## README restructure sequencing and vendor × surface grouping
 
@@ -58,7 +58,7 @@
 ## Live grok binary schema verification
 
 - **Status:** Open (blocks `live-grok-binary-smoke-gate` and downstream Phase 2 leaves `03` and `04`).
-- **Recommended default:** Install the official `grok` binary (`curl -fsSL https://x.ai/cli/install.sh | bash` or `npm install -g @xai-official/grok`) and run the 6-point smoke checklist recorded in `01 Live grok binary smoke gate.md` before implementing `src/hooks/grok/` or `nix/harness-permissions.nix` rules.
+- **Recommended default:** Install the official `grok` binary (`curl -fsSL https://x.ai/cli/install.sh | bash` or `npm install -g @xai-official/grok`) and run the 6-point smoke checklist recorded in `01 Live grok binary smoke gate.md` before implementing `internal/hooks/grok.go` or `nix/harness-permissions.nix` rules.
 
 ### Alternatives Considered
 
@@ -75,8 +75,8 @@
 
 ## Agents Window setup target naming and shared config
 
-- **Status:** Open (blocks `agents-window-desktop-setup`).
-- **Recommended default:** Add `SetupClient::AgentsWindow` exposed as `--clients agents-window` (with CLI alias `grok-desktop`) merging `mcpServers.agentelegraph_broker` into `~/.cursor/mcp.json` when `~/.cursor/` already exists, and document clearly that Cursor and Agents Window share `~/.cursor/mcp.json`.
+- **Status:** Settled (implemented in `agents-window-desktop-setup`).
+- **Decision:** Add `setup.ClientAgentsWindow` exposed as `--clients agents-window` (with CLI alias `grok-desktop`) merging `mcpServers.agentelegraph_broker` into `~/.cursor/mcp.json` when `~/.cursor/` already exists, and document clearly that Cursor and Agents Window share `~/.cursor/mcp.json`.
 
 ### Alternatives Considered
 
