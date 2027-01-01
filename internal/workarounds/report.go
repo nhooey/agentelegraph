@@ -107,21 +107,6 @@ type SidecarAgentapiAvailabilityObservation struct {
 	ThrowawaySidecarManifestValid bool                   `json:"throwaway_sidecar_manifest_valid"`
 }
 
-// StdioBackgroundHintsObservation is the JSON telemetry view for `stdio-background-hints`.
-type StdioBackgroundHintsObservation struct {
-	InitializeSeen           bool    `json:"initialize_seen"`
-	ToolsListSeen            bool    `json:"tools_list_seen"`
-	ParkedToolCalled         bool    `json:"parked_tool_called"`
-	BackgroundAckSeen        bool    `json:"background_ack_seen"`
-	TimeoutErrorSeen         bool    `json:"timeout_error_seen"`
-	BannerSeen               bool    `json:"banner_seen"`
-	CancelNotificationSeen   bool    `json:"cancel_notification_seen"`
-	StdinEOFSeen             bool    `json:"stdin_eof_seen"`
-	ExitedCleanlyAfterBanner bool    `json:"exited_cleanly_after_banner"`
-	TimedOut                 bool    `json:"timed_out"`
-	AuthOrNetworkError       *string `json:"auth_or_network_error"`
-}
-
 // ProbeResult is the JSON-serializable outcome of one canary probe.
 type ProbeResult struct {
 	Check              string      `json:"check"`

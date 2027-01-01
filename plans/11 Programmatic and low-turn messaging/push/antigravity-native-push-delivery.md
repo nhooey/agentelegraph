@@ -22,7 +22,7 @@ Antigravity CLI (`agy`) has no documented mechanism to push an asynchronous mess
 
 - `product.v1.ConversationService` documents only `CreateConversation`, `ListConversations`, `GetConversation`, `UpdateConversation`, and `DeleteConversation`, with no `SendMessage` or step-injection RPC.
 - Antigravity MCP (`mcp_config.json`) documents `notifications/tools/list_changed` and MCP Apps (`ui://`), with no server-initiated push channel capability equivalent to Claude Code's `claude/channel`.
-- Antigravity Sidecars (`sidecar.json` with `agentapi send-message`) are documented only for Antigravity App (desktop) and are not supported in `agy` CLI or IDE extensions.
+- Antigravity Sidecars (`sidecar.json` with `agentapi send-message`) are documented only for Antigravity App (desktop): while `agy` 1.6.5 validates plugin `sidecar.json` manifests via `agy plugin validate` and exposes `agentapi send-message` on `PATH` inside agent shells, `agy --help` still does not document CLI sidecar management, so `check-agy-workarounds --check sidecar-agentapi-availability` treats ambient `agentapi` on `PATH` under `agy` CLI as `still-broken` until CLI sidecar management is documented.
 - As a result, `agy` CLI `listen` mode parks `wait_for_message(timeout_seconds: -1)` with `background: "always"`, which occupies a background task slot, requires one re-park call per received message cycle, and requires the PTY `ExitBannerWatcher` workaround in `internal/launch/exit_banner.go` and `internal/launch/pty_runner.go` to prevent `/exit` hangs.
 
 ## The ideal

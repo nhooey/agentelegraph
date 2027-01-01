@@ -363,67 +363,17 @@ func ClassifySidecarAgentapiAvailability(obs SidecarAgentapiAvailabilityObservat
 	switch {
 	case !obs.ThrowawaySidecarManifestValid:
 		return MakeProbeResult(spec, StatusInconclusive, "failed to prepare or verify throwaway sidecar.json probe manifest", obs)
-	case obs.AgentapiOnPath && obs.AgentapiSendMessageSupported:
-		return MakeProbeResult(spec, StatusFixed, "installed Antigravity runtime exposes agentapi send-message support for sidecar push delivery", obs)
+	case obs.SidecarCLISupported && obs.AgentapiOnPath && obs.AgentapiSendMessageSupported:
+		return MakeProbeResult(spec, StatusFixed, "installed agy CLI documents Sidecar management in --help and exposes agentapi send-message support", obs)
 	case obs.SidecarCLISupported:
 		return MakeProbeResult(spec, StatusFixed, "installed agy CLI documents Sidecar management support in --help", obs)
+	case !obs.AgyHelpInspected && obs.AgentapiOnPath && obs.AgentapiSendMessageSupported:
+		return MakeProbeResult(spec, StatusFixed, "installed Antigravity App runtime exposes agentapi send-message support for sidecar push delivery", obs)
 	case !obs.AgyHelpInspected:
 		return MakeProbeResult(spec, StatusInconclusive, "unable to inspect agy --help output and agentapi is not available on PATH", obs)
+	case obs.AgentapiOnPath && obs.AgentapiSendMessageSupported:
+		return MakeProbeResult(spec, StatusStillBroken, "installed agy CLI exposes agentapi send-message on PATH, but agy --help does not document Sidecar management for CLI push delivery", obs)
 	default:
 		return MakeProbeResult(spec, StatusStillBroken, "installed agy CLI does not expose Sidecar management or agentapi send-message support", obs)
-	}
-}
-
-// --- Stdio background hints parser & classifier ---
-
-// StdioMockEvents holds parsed lifecycle flags from the internal stdio mock server log.
-type StdioMockEvents struct {
-	InitializeSeen         bool
-	ToolsListSeen          bool
-	ParkedToolCalled       bool
-	CancelNotificationSeen bool
-	StdinEOFSeen           bool
-}
-
-// ParseStdioMockLog parses newline-delimited key=value lines written by RunInternalStdioMockServer.
-func ParseStdioMockLog(raw string) StdioMockEvents {
-	var events StdioMockEvents
-	for line := range strings.SplitSeq(raw, "\n") {
-		switch strings.TrimSpace(line) {
-		case "initialize=1":
-			events.InitializeSeen = true
-		case "tools_list=1":
-			events.ToolsListSeen = true
-		case "parked_tool_called=1":
-			events.ParkedToolCalled = true
-		case "cancel_notification_seen=1":
-			events.CancelNotificationSeen = true
-		case "stdin_eof_seen=1":
-			events.StdinEOFSeen = true
-		}
-	}
-	return events
-}
-
-// ClassifyStdioBackgroundHints classifies stdio-background-hints observations.
-func ClassifyStdioBackgroundHints(obs StdioBackgroundHintsObservation) ProbeResult {
-	spec := ProbeStdioBackgroundHints.Spec()
-	switch {
-	case obs.AuthOrNetworkError != nil && *obs.AuthOrNetworkError != "":
-		return MakeProbeResult(spec, StatusInconclusive, fmt.Sprintf("agy hit an external auth/network condition (%s)", *obs.AuthOrNetworkError), obs)
-	case !obs.InitializeSeen || !obs.ToolsListSeen:
-		return MakeProbeResult(spec, StatusInconclusive, "bare agy never initialized or requested tools/list from the local stdio MCP server before timeout", obs)
-	case !obs.ParkedToolCalled:
-		return MakeProbeResult(spec, StatusInconclusive, "bare agy connected to the stdio MCP server but never called canary_park before timeout", obs)
-	case obs.TimeoutErrorSeen:
-		return MakeProbeResult(spec, StatusStillBroken, "bare agy timed out the parked stdio MCP tool instead of honoring timeoutSeconds=-1", obs)
-	case !obs.BackgroundAckSeen:
-		return MakeProbeResult(spec, StatusStillBroken, "bare agy called canary_park over stdio but did not park it in the background (background='always' not honored)", obs)
-	case obs.ExitedCleanlyAfterBanner || obs.CancelNotificationSeen || obs.StdinEOFSeen:
-		return MakeProbeResult(spec, StatusFixed, "bare agy honored eager, background='always', and timeoutSeconds=-1 on stdio mcp_config.json and closed/cancelled cleanly on /exit", obs)
-	case obs.BannerSeen:
-		return MakeProbeResult(spec, StatusFixed, "bare agy honored eager, background='always', and timeoutSeconds=-1 on stdio mcp_config.json (note: /exit hung without closing stdio stdin, matching the upstream exit-hang bug)", obs)
-	default:
-		return MakeProbeResult(spec, StatusInconclusive, "bare agy honored stdio background hints, but did not print the /exit resume banner before timeout", obs)
 	}
 }

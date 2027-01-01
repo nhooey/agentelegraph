@@ -410,35 +410,3 @@ func initSidecarProbeWorkspace() (string, string, error) {
 	}
 	return dir, manifestPath, nil
 }
-
-func initStdioBackgroundHintsProbeWorkspace(canaryExe string) (string, string, error) {
-	dir, pluginDir, err := initGitTempWorkspace()
-	if err != nil {
-		return "", "", err
-	}
-	logPath := filepath.Join(pluginDir, "stdio-mock-events.log")
-	mcpConfig := map[string]any{
-		"mcpServers": map[string]any{
-			"canary": map[string]any{
-				"command": canaryExe,
-				"args": []string{
-					"--internal-stdio-mock-server",
-					"--stdio-log-file",
-					logPath,
-				},
-				"timeoutSeconds": -1,
-				"tools": map[string]any{
-					"canary_park": map[string]any{
-						"eager":      true,
-						"background": "always",
-					},
-				},
-			},
-		},
-	}
-	if err := writeJSONFile(filepath.Join(pluginDir, "mcp_config.json"), mcpConfig); err != nil {
-		_ = os.RemoveAll(dir)
-		return "", "", err
-	}
-	return dir, logPath, nil
-}

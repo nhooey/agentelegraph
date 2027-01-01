@@ -16,12 +16,11 @@ const (
 	CanaryPushNotificationMethod         = "notifications/agentelegraph/canary_push"
 	CanaryPushNotificationMarker         = "CANARY_MCP_PUSH_RECEIVED"
 	CanaryPushSetupToken                 = "push-setup"
-	CanaryStdioBgAckMarker               = "CANARY_STDIO_BG_ACK"
 	MCPProtocolVersion                   = "2025-03-26"
 	Turn1ToolsListDelayMs         uint64 = 1500
 )
 
-// ProbeKind identifies one of the 9 upstream Antigravity CLI retirement probes.
+// ProbeKind identifies one of the 8 upstream Antigravity CLI retirement probes.
 type ProbeKind string
 
 const (
@@ -33,10 +32,9 @@ const (
 	ProbePreInvocationTerminateUserMarkdown ProbeKind = "pre-invocation-terminate-user-markdown"
 	ProbeMCPPushChannelCapability           ProbeKind = "mcp-push-channel-capability"
 	ProbeSidecarAgentapiAvailability        ProbeKind = "sidecar-agentapi-availability"
-	ProbeStdioBackgroundHints               ProbeKind = "stdio-background-hints"
 )
 
-// AllProbes lists all 9 probes in canonical execution order.
+// AllProbes lists all 8 probes in canonical execution order.
 var AllProbes = []ProbeKind{
 	ProbeExitHang,
 	ProbeTurn1MCPRace,
@@ -46,7 +44,6 @@ var AllProbes = []ProbeKind{
 	ProbePreInvocationTerminateUserMarkdown,
 	ProbeMCPPushChannelCapability,
 	ProbeSidecarAgentapiAvailability,
-	ProbeStdioBackgroundHints,
 }
 
 // ProbeSpec holds declarative metadata for a single workaround retirement probe.
@@ -157,17 +154,6 @@ var probeSpecs = map[ProbeKind]ProbeSpec{
 		},
 		WorkaroundSymbols:  []string{"ExitBannerWatcher", "agentelegraph push-bridge", "agentapi"},
 		RetirementGuidance: "Enable the opt-in Antigravity sidecar agentapi send-message push bridge when running under a host runtime that supports sidecar.json and agentapi.",
-	},
-	ProbeStdioBackgroundHints: {
-		Name:    "stdio-background-hints",
-		Summary: "Verify whether bare agy honors eager, background='always', and timeoutSeconds=-1 on command-based stdio mcp_config.json entries and closes stdio stdin cleanly on /exit.",
-		PRRef:   "proxy-plugin-wiring-and-canary",
-		WorkaroundFiles: []string{
-			"plugins/antigravity/mcp_config.json",
-			"internal/setup/setup.go",
-		},
-		WorkaroundSymbols:  []string{"agentelegraph mcp-proxy", "RenderMCPConfig"},
-		RetirementGuidance: "Switch plugins/antigravity/mcp_config.json default transport to stdio `agentelegraph mcp-proxy` with eager, background='always', and timeoutSeconds=-1.",
 	},
 }
 

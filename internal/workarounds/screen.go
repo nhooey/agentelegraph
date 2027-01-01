@@ -99,23 +99,6 @@ func DetectProtobufPanicOrHookError(screenText string) bool {
 	return false
 }
 
-// DetectToolTimeoutError reports whether screenText shows an MCP tool timeout error.
-func DetectToolTimeoutError(screenText string) bool {
-	lower := strings.ToLower(StripANSI(screenText))
-	for _, needle := range []string{
-		"tool call timed out",
-		"request timed out",
-		"mcp error -32001",
-		"deadline exceeded",
-		"context deadline exceeded",
-	} {
-		if strings.Contains(lower, needle) {
-			return true
-		}
-	}
-	return false
-}
-
 // DetectSidecarCLIHelp reports whether agy --help documents sidecar support.
 func DetectSidecarCLIHelp(helpText string) bool {
 	return strings.Contains(strings.ToLower(helpText), "sidecar")
@@ -127,12 +110,15 @@ func DetectAgentapiSendMessageHelp(helpText string) bool {
 }
 
 // ClassifyHostSurface determines the Antigravity host surface from probe observations.
+// When agy CLI is installed and inspected, it is reported as HostSurfaceAgyCLI even when
+// agy places its own agentapi helper on PATH; HostSurfaceAntigravityApp is reported when
+// agentapi send-message is available without agy CLI.
 func ClassifyHostSurface(agyHelpInspected, agentapiOnPath, agentapiSendMessageSupported bool) AntigravityHostSurface {
-	if agentapiOnPath && agentapiSendMessageSupported {
-		return HostSurfaceAntigravityApp
-	}
 	if agyHelpInspected {
 		return HostSurfaceAgyCLI
+	}
+	if agentapiOnPath && agentapiSendMessageSupported {
+		return HostSurfaceAntigravityApp
 	}
 	return HostSurfaceUnknown
 }
