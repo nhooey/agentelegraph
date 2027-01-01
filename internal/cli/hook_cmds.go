@@ -40,9 +40,61 @@ func tryFastHookDispatch(args []string) (bool, error) {
 		return true, runAntigravityPostInvocation(os.Stdin, os.Stdout)
 	case "antigravity-post-register":
 		return true, runAntigravityPostRegister(os.Stdin, os.Stdout)
+	case "grok-pre-tool-use", "grok-pre-register":
+		return true, runGrokPreToolUse(os.Stdin, os.Stdout)
+	case "grok-post-tool-use", "grok-post-register":
+		return true, runGrokPostToolUse(os.Stdin)
 	default:
 		return false, nil
 	}
+}
+
+func runGrokPreToolUse(in io.Reader, out io.Writer) error {
+	if hooks.IsHooksDisabledFromEnv() {
+		return nil
+	}
+	input, err := readAllStdin(in)
+	if err != nil {
+		return err
+	}
+	env := hooks.GrokHookEnv{
+		LaunchMode:   client.ReadNonEmptyEnv(client.EnvLaunchMode),
+		LaunchName:   client.ReadNonEmptyEnv(client.EnvLaunchName),
+		StateDir:     client.DefaultHarnessStateDir(harness.HarnessGrok),
+		MuxMetadata:  hooks.CollectMuxPaneMetadataFromEnv(),
+		GrokHome:     hooks.DefaultGrokHome(),
+		EnvSessionID: client.ReadNonEmptyEnv(harness.EnvGrokSessionID),
+	}
+	dec, err := hooks.EvaluateGrokPreToolUse(input, env)
+	if err != nil {
+		return fmt.Errorf("hook error: %w", err)
+	}
+	if payload := dec.ToHookJSON(harness.HarnessGrok); payload != nil {
+		return writeJSONLine(out, payload)
+	}
+	return nil
+}
+
+func runGrokPostToolUse(in io.Reader) error {
+	if hooks.IsHooksDisabledFromEnv() {
+		return nil
+	}
+	input, err := readAllStdin(in)
+	if err != nil {
+		return err
+	}
+	env := hooks.GrokHookEnv{
+		LaunchMode:   client.ReadNonEmptyEnv(client.EnvLaunchMode),
+		LaunchName:   client.ReadNonEmptyEnv(client.EnvLaunchName),
+		StateDir:     client.DefaultHarnessStateDir(harness.HarnessGrok),
+		MuxMetadata:  hooks.CollectMuxPaneMetadataFromEnv(),
+		GrokHome:     hooks.DefaultGrokHome(),
+		EnvSessionID: client.ReadNonEmptyEnv(harness.EnvGrokSessionID),
+	}
+	if outcome := hooks.EvaluateGrokPostToolUse(input, env); outcome != nil {
+		hooks.SyncMuxTitleFromEnv(outcome.RegisteredSessionID)
+	}
+	return nil
 }
 
 func runClaudePreRegister(in io.Reader, out io.Writer) error {
@@ -170,6 +222,10 @@ func newHookCmd() *cobra.Command {
 		newHookAgyPostInvocationCmd(),
 		newHookAgyStopCmd(),
 		newHookCodexCheckSessionCmd(),
+		newHookGrokSessionStartCmd(),
+		newHookGrokPromptSubmitCmd(),
+		newHookGrokPreToolUseCmd(),
+		newHookGrokPostToolUseCmd(),
 	)
 	return hookCmd
 }
@@ -509,4 +565,74 @@ func newHookCodexCheckSessionCmd() *cobra.Command {
 	_ = cmd.MarkFlagRequired("rollout")
 	_ = cmd.MarkFlagRequired("session-id")
 	return cmd
+}
+
+func newHookGrokSessionStartCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "grok-session-start",
+		Short: "Pre-register session over loopback HTTP and sync mux title on Grok SessionStart",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if hooks.IsHooksDisabledFromEnv() {
+				return nil
+			}
+			input, err := readAllStdin(cmd.InOrStdin())
+			if err != nil {
+				return err
+			}
+			env := hooks.GrokHookEnvFromEnv()
+			outcome := hooks.HandleGrokSessionStart(cmd.Context(), input, env)
+			if outcome.MuxTitle != "" {
+				hooks.SyncMuxTitleFromEnv(outcome.MuxTitle)
+			}
+			return nil
+		},
+	}
+}
+
+func newHookGrokPromptSubmitCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "grok-prompt-submit",
+		Short: "Pre-register `/agentelegraph register` prompt on Grok UserPromptSubmit",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if hooks.IsHooksDisabledFromEnv() {
+				return nil
+			}
+			input, err := readAllStdin(cmd.InOrStdin())
+			if err != nil {
+				return err
+			}
+			env := hooks.GrokHookEnvFromEnv()
+			outcome := hooks.HandleGrokPromptSubmit(cmd.Context(), input, hooks.DefaultRegisterTimingDir(), env, hooks.NowUnixMs())
+			if outcome.MuxTitle != "" {
+				hooks.SyncMuxTitleFromEnv(outcome.MuxTitle)
+			}
+			return nil
+		},
+	}
+}
+
+func newHookGrokPreToolUseCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:     "grok-pre-tool-use",
+		Aliases: []string{"grok-pre-register"},
+		Short:   "Enforce Grok summary.json title parity and patch missing MCP tool inputs",
+		Args:    cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runGrokPreToolUse(cmd.InOrStdin(), cmd.OutOrStdout())
+		},
+	}
+}
+
+func newHookGrokPostToolUseCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:     "grok-post-tool-use",
+		Aliases: []string{"grok-post-register"},
+		Short:   "Cache session_secret to 0o600 Grok credentials after register or wait",
+		Args:    cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runGrokPostToolUse(cmd.InOrStdin())
+		},
+	}
 }

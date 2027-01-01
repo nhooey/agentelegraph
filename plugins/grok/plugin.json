@@ -7,5 +7,7 @@
     "name": "nhooey"
   },
   "repository": "https://github.com/nhooey/agentelegraph",
-  "license": "MIT"
+  "license": "MIT",
+  "mcpServers": "./mcp.json",
+  "hooks": "./hooks.json"
 }

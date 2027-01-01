@@ -1,0 +1,50 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agentelegraph",
+            "args": ["hook", "grok-session-start"]
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agentelegraph",
+            "args": ["hook", "grok-prompt-submit"]
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "agentelegraph__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agentelegraph",
+            "args": ["hook", "grok-pre-tool-use"]
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "agentelegraph__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agentelegraph",
+            "args": ["hook", "grok-post-tool-use"]
+          }
+        ]
+      }
+    ]
+  }
+}

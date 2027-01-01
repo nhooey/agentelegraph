@@ -24,7 +24,7 @@ let
   };
 
   version = "0.6.1";
-  vendorHash = "sha256-bPLdXDMOxT1YFG6RoGj/UrR1y2cW9Ji3wNy1aZs+gZ4=";
+  vendorHash = "sha256-hz45eOIxoxXdhAL8DylQaijoIYSOrd/TLNkw42/PtYs=";
 
   tsOmitTags = [
     "ts_omit_ssh"
