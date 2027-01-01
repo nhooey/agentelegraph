@@ -264,3 +264,77 @@ func TestGoldenRenderSessionsTableUnicode(t *testing.T) {
 		t.Fatalf("colored table missing bold header or cyan session styling")
 	}
 }
+
+func TestWrapANSILineToWidthNonCSIEscapesTerminateCleanly(t *testing.T) {
+	cases := []struct {
+		name     string
+		line     string
+		maxWidth int
+		wantText string
+	}{
+		{
+			name:     "OSC 8 BEL-terminated hyperlink wraps words",
+			line:     "\x1b]8;;https://example.com/path\x07click here to inspect\x1b]8;;\x07",
+			maxWidth: 10,
+			wantText: "click here to inspect",
+		},
+		{
+			name:     "OSC 8 ST-terminated oversized hyperlink splits cleanly",
+			line:     "\x1b]8;;https://example.com\x1b\\supercalifragilistic\x1b]8;;\x1b\\",
+			maxWidth: 6,
+			wantText: "supercalifragilistic",
+		},
+		{
+			name:     "charset designation escape wraps cleanly",
+			line:     "\x1b(Bhello world \x1b)0charsettest",
+			maxWidth: 8,
+			wantText: "hello world charsettest",
+		},
+		{
+			name:     "trailing lone ESC in wrapped line terminates",
+			line:     "alpha beta gamma\x1b",
+			maxWidth: 8,
+			wantText: "alpha beta gamma",
+		},
+		{
+			name:     "trailing lone ESC in oversized word terminates",
+			line:     "abcdefghij\x1b",
+			maxWidth: 4,
+			wantText: "abcdefghij",
+		},
+		{
+			name:     "truncated charset and unterminated OSC terminate",
+			line:     "prefix \x1b]8;;unterminated-link",
+			maxWidth: 4,
+			wantText: "prefix",
+		},
+		{
+			name:     "two-byte escape and DCS control string with SGR carryover",
+			line:     "\x1b[32m\x1b7\x1bP1$r0m\x1b\\colored words wrapping\x1b[0m",
+			maxWidth: 10,
+			wantText: "colored words wrapping",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := display.WrapANSILineToWidth(tc.line, tc.maxWidth, true)
+			if len(lines) == 0 {
+				t.Fatalf("expected at least 1 wrapped line")
+			}
+			var stripped []string
+			for _, ln := range lines {
+				if w := display.VisibleWidthANSI(ln); w > tc.maxWidth {
+					t.Fatalf("wrapped line width %d exceeds maxWidth %d: %q", w, tc.maxWidth, ln)
+				}
+				stripped = append(stripped, display.StripANSI(ln))
+			}
+			joined := strings.TrimSpace(strings.Join(stripped, " "))
+			compactWant := strings.Join(strings.Fields(tc.wantText), "")
+			compactGot := strings.Join(strings.Fields(joined), "")
+			if compactGot != compactWant {
+				t.Fatalf("stripped wrapped text = %q (lines=%q), want characters %q", joined, stripped, tc.wantText)
+			}
+		})
+	}
+}

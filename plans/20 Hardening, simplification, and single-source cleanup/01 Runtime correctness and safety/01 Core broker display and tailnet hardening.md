@@ -1,10 +1,11 @@
 ---
-state: approved
+state: implemented
 touches:
   - internal/core/display/wrap.go
   - internal/core/display/display_test.go
   - internal/core/retention/policy.go
   - internal/core/retention/policy_test.go
+  - internal/core/retention/retention_test.go
   - internal/core/session.go
   - internal/core/state_test.go
   - internal/core/harness/harness.go

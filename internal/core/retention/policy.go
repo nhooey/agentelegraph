@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/gobwas/glob"
+
+	"github.com/nhooey/agentelegraph/internal/core"
 )
 
 // Mode controls how age (max_age) and active-set watermarks (max_active_bytes,
@@ -134,7 +136,7 @@ func compileRule(r RuleSpec) (CompiledRule, error) {
 		if strings.TrimSpace(pat) == "" {
 			return CompiledRule{}, errors.New("match_session must not be empty")
 		}
-		compiled, err := glob.Compile(pat)
+		compiled, err := core.CompileGlob(pat)
 		if err != nil {
 			return CompiledRule{}, fmt.Errorf("invalid match_session glob %q: %w", pat, err)
 		}
@@ -145,7 +147,7 @@ func compileRule(r RuleSpec) (CompiledRule, error) {
 		if strings.TrimSpace(pat) == "" {
 			return CompiledRule{}, errors.New("match_thread must not be empty")
 		}
-		compiled, err := glob.Compile(pat)
+		compiled, err := core.CompileGlob(pat)
 		if err != nil {
 			return CompiledRule{}, fmt.Errorf("invalid match_thread glob %q: %w", pat, err)
 		}

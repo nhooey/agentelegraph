@@ -2,6 +2,7 @@ package broker
 
 import (
 	"context"
+	"math"
 	"time"
 
 	"github.com/nhooey/agentelegraph/internal/channels"
@@ -303,19 +304,28 @@ func (s *BrokerService) waitInner(
 	return sessionID, query.NewCommandEnvelopeWithAwareness(resp, awareness), nil
 }
 
+const maxDurationSeconds = uint64(math.MaxInt64) / uint64(time.Second)
+
+func saturatingDurationSeconds(seconds uint64) time.Duration {
+	if seconds > maxDurationSeconds {
+		return time.Duration(math.MaxInt64)
+	}
+	return time.Duration(seconds) * time.Second
+}
+
 func resolveWaitTimeout(requestedSeconds *int64, maxWaitSeconds uint64) (*time.Duration, error) {
 	var requested *time.Duration
 	if requestedSeconds != nil && *requestedSeconds != -1 {
 		if *requestedSeconds < -1 {
 			return nil, newInvalidTimeoutError(*requestedSeconds)
 		}
-		d := time.Duration(*requestedSeconds) * time.Second
+		d := saturatingDurationSeconds(uint64(*requestedSeconds))
 		requested = &d
 	}
 
 	var capDur *time.Duration
 	if maxWaitSeconds > 0 {
-		d := time.Duration(maxWaitSeconds) * time.Second
+		d := saturatingDurationSeconds(maxWaitSeconds)
 		capDur = &d
 	}
 
@@ -333,12 +343,12 @@ func resolveWaitTimeout(requestedSeconds *int64, maxWaitSeconds uint64) (*time.D
 }
 
 func waitHeartbeatInterval(ttlSeconds uint64) time.Duration {
+	if ttlSeconds >= 600 {
+		return 300 * time.Second
+	}
 	halfTTLMs := (ttlSeconds * 1000) / 2
 	if halfTTLMs < 250 {
 		halfTTLMs = 250
-	}
-	if halfTTLMs > 300_000 {
-		halfTTLMs = 300_000
 	}
 	return time.Duration(halfTTLMs) * time.Millisecond
 }

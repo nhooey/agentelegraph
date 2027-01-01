@@ -128,6 +128,7 @@ func ToolDefinitions(fmtCfg display.DisplayFormat) []*mcp.Tool {
 					"exclude_sessions":         propStringArray(),
 					"from_session":             propString(),
 					"group_by":                 propString(),
+					"include_archive":          propBool(),
 					"include_body":             propBool(),
 					"last_seen_within_seconds": propInt(),
 					"limit":                    propInt(),

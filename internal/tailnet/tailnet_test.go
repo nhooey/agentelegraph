@@ -518,3 +518,158 @@ func TestOutboundLeafForwarderSpliceAndCleanup(t *testing.T) {
 		t.Fatal("timed out waiting for OutboundLeafForwarder.Serve to exit")
 	}
 }
+
+type flakyAcceptListener struct {
+	mu      sync.Mutex
+	closed  bool
+	accepts atomic.Int64
+	err     error
+}
+
+func (l *flakyAcceptListener) Accept() (net.Conn, error) {
+	l.mu.Lock()
+	closed := l.closed
+	l.mu.Unlock()
+	if closed {
+		return nil, net.ErrClosed
+	}
+	l.accepts.Add(1)
+	return nil, l.err
+}
+
+func (l *flakyAcceptListener) Close() error {
+	l.mu.Lock()
+	l.closed = true
+	l.mu.Unlock()
+	return nil
+}
+
+func (l *flakyAcceptListener) Addr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 7422}
+}
+
+func TestInboundLeafBridgeAcceptErrorBackoffAndFastClose(t *testing.T) {
+	t.Parallel()
+
+	ln := &flakyAcceptListener{err: errors.New("temporary EMFILE")}
+	bridge := NewInboundLeafBridge(ln, stubWhoIs{fn: func(context.Context, string) (*PeerIdentity, error) {
+		return nil, errors.New("unused")
+	}}, "127.0.0.1:1", "", BridgeOptions{})
+
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- bridge.Serve(context.Background())
+	}()
+
+	// Poll up to 500ms until at least 2 accept attempts occur, then verify backoff keeps
+	// subsequent retries bounded rather than spinning tightly.
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for ln.accepts.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	base := ln.accepts.Load()
+	if base < 2 {
+		t.Fatalf("expected at least 2 accept attempts within 500ms, got %d", base)
+	}
+	time.Sleep(30 * time.Millisecond)
+	if delta := ln.accepts.Load() - base; delta > 10 {
+		t.Fatalf("expected bounded backoff accept rate (<=10 attempts in 30ms), got %d", delta)
+	}
+
+	// Close must interrupt backoff sleep immediately and terminate Serve without blocking.
+	closeStart := time.Now()
+	if err := bridge.Close(); err != nil {
+		t.Fatalf("bridge.Close(): %v", err)
+	}
+	if elapsed := time.Since(closeStart); elapsed > 200*time.Millisecond {
+		t.Fatalf("bridge.Close() took %v, expected non-blocking return", elapsed)
+	}
+
+	select {
+	case err := <-serveDone:
+		if err != nil {
+			t.Fatalf("bridge.Serve returned error after Close: %v", err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for bridge.Serve to exit mid-backoff on Close")
+	}
+
+	// Repeated Close is idempotent.
+	if err := bridge.Close(); err != nil {
+		t.Fatalf("second bridge.Close(): %v", err)
+	}
+}
+
+func TestBridgeCloseIsNonBlockingWhenHandlerBlocked(t *testing.T) {
+	t.Parallel()
+
+	mockLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+
+	whoIsEntered := make(chan struct{})
+	whoIsCtxCanceled := make(chan struct{})
+	releaseWhoIs := make(chan struct{})
+
+	lookup := stubWhoIs{fn: func(ctx context.Context, _ string) (*PeerIdentity, error) {
+		close(whoIsEntered)
+		<-ctx.Done()
+		close(whoIsCtxCanceled)
+		<-releaseWhoIs
+		return nil, ctx.Err()
+	}}
+
+	bridge := NewInboundLeafBridge(mockLn, lookup, "127.0.0.1:1", "", BridgeOptions{
+		WhoIsTimeout: 10 * time.Second,
+	})
+
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- bridge.Serve(context.Background())
+	}()
+
+	conn, err := net.DialTimeout("tcp", mockLn.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	select {
+	case <-whoIsEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for WhoIs handler")
+	}
+
+	// Close must return immediately even while WhoIs is blocked on releaseWhoIs,
+	// and must cancel WhoIs's context immediately.
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- bridge.Close()
+	}()
+
+	select {
+	case closeErr := <-closeDone:
+		if closeErr != nil {
+			t.Fatalf("bridge.Close(): %v", closeErr)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("bridge.Close() blocked waiting for in-flight handler goroutine")
+	}
+
+	select {
+	case <-whoIsCtxCanceled:
+	case <-time.After(1 * time.Second):
+		t.Fatal("bridge.Close() did not cancel in-flight WhoIs context")
+	}
+
+	close(releaseWhoIs)
+	select {
+	case serveErr := <-serveDone:
+		if serveErr != nil {
+			t.Fatalf("bridge.Serve(): %v", serveErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for bridge.Serve to drain after handler unblocked")
+	}
+}

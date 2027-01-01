@@ -151,14 +151,27 @@ type ClientVendor struct {
 }
 
 var canonicalVendorAliases = map[string]string{
-	"antigravity": "antigravity",
-	"agy":         "antigravity",
-	"claude":      "claude-code",
-	"claude-code": "claude-code",
-	"claude_code": "claude-code",
-	"codex":       "codex",
-	"grok":        "grok",
-	"opencode":    "opencode",
+	"antigravity":     "antigravity",
+	"antigravity-cli": "antigravity",
+	"agy":             "antigravity",
+	"claude":          "claude-code",
+	"claude-code":     "claude-code",
+	"claude_code":     "claude-code",
+	"claudecode":      "claude-code",
+	"codex":           "codex",
+	"codex-cli":       "codex",
+	"grok":            "grok",
+	"grok-cli":        "grok",
+	"grok-build":      "grok",
+	"xai":             "grok",
+	"opencode":        "opencode",
+	"open-code":       "opencode",
+}
+
+// CanonicalVendorAliases returns a copy of the canonical vendor alias map
+// mapping lower-case aliases to their canonical ClientVendor labels.
+func CanonicalVendorAliases() map[string]string {
+	return cloneStringMap(canonicalVendorAliases)
 }
 
 // ParseClientVendor parses and canonicalizes a client vendor label.

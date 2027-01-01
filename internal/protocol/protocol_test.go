@@ -168,6 +168,20 @@ func TestMCPToolCatalogGoldenParityAndByteCaps(t *testing.T) {
 	if len(serializedCatalog) > protocol.MaxMCPCatalogBytes || totalBytes > protocol.MaxMCPCatalogBytes {
 		t.Fatalf("serialized catalog (%d B) or tool sum (%d B) exceeds %d B cap", len(serializedCatalog), totalBytes, protocol.MaxMCPCatalogBytes)
 	}
+
+	// Verify query tool exposes optional boolean include_archive.
+	querySchema, ok := expectedByName["query"]["inputSchema"].(map[string]any)
+	if !ok {
+		t.Fatalf("query tool missing inputSchema")
+	}
+	queryProps, ok := querySchema["properties"].(map[string]any)
+	if !ok {
+		t.Fatalf("query inputSchema missing properties")
+	}
+	incArchiveProp, ok := queryProps["include_archive"].(map[string]any)
+	if !ok || incArchiveProp["type"] != "boolean" {
+		t.Fatalf("query tool missing boolean include_archive property: %+v", queryProps["include_archive"])
+	}
 }
 
 func TestToolDescriptionsReflectCustomDisplayPrefixes(t *testing.T) {

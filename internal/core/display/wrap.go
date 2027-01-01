@@ -108,22 +108,75 @@ func applySGRSequence(seq string, activeSGR string) string {
 	return activeSGR + seq
 }
 
+// scanANSIEscape returns the byte offset immediately after the ANSI/VT100 escape sequence
+// starting at s[i] == '\x1b'. It mirrors StripANSI and always advances strictly past i
+// (clamped to len(s)) so callers never stall on non-CSI or truncated escapes.
+func scanANSIEscape(s string, i int) int {
+	n := len(s)
+	if i >= n || s[i] != '\x1b' {
+		return i
+	}
+	if i+1 >= n {
+		return n
+	}
+	switch s[i+1] {
+	case '[':
+		// CSI sequence: ESC [ params intermediates final (0x40..=0x7e)
+		j := i + 2
+		for j < n && (s[j] < 0x40 || s[j] > 0x7e) {
+			j++
+		}
+		if j < n {
+			j++
+		}
+		return j
+	case ']':
+		// OSC sequence (e.g. OSC 8 hyperlinks): terminated by BEL (0x07) or ST (ESC \)
+		j := i + 2
+		for j < n {
+			if s[j] == 0x07 {
+				return j + 1
+			}
+			if s[j] == '\x1b' && j+1 < n && s[j+1] == '\\' {
+				return j + 2
+			}
+			j++
+		}
+		return n
+	case 'P', '_', '^', 'X':
+		// DCS / APC / PM / SOS control string: terminated by ST (ESC \)
+		j := i + 2
+		for j < n {
+			if s[j] == '\x1b' && j+1 < n && s[j+1] == '\\' {
+				return j + 2
+			}
+			j++
+		}
+		return n
+	case '(', ')', '*', '+':
+		// Charset designation: ESC ( X
+		return min(i+3, n)
+	default:
+		// Two-byte escape sequence
+		return i + 2
+	}
+}
+
 func nextSGRState(line string, activeSGR string) string {
 	if !strings.ContainsRune(line, '\x1b') {
 		return activeSGR
 	}
 	n := len(line)
-	for i := 0; i < n; i++ {
-		if line[i] == '\x1b' && i+1 < n && line[i+1] == '[' {
-			start := i
-			i += 2
-			for i < n && (line[i] < 0x40 || line[i] > 0x7e) {
-				i++
-			}
-			if i < n && line[i] == 'm' {
-				activeSGR = applySGRSequence(line[start:i+1], activeSGR)
-			}
+	for i := 0; i < n; {
+		if line[i] != '\x1b' {
+			i++
+			continue
 		}
+		end := scanANSIEscape(line, i)
+		if end > i+2 && line[i+1] == '[' && line[end-1] == 'm' {
+			activeSGR = applySGRSequence(line[i:end], activeSGR)
+		}
+		i = end
 	}
 	return activeSGR
 }
@@ -177,16 +230,10 @@ func tokenizeStyled(text string) []styledToken {
 
 	n := len(text)
 	for i := 0; i < n; {
-		if text[i] == '\x1b' && i+1 < n && text[i+1] == '[' {
-			start := i
-			i += 2
-			for i < n && (text[i] < 0x40 || text[i] > 0x7e) {
-				i++
-			}
-			if i < n {
-				i++
-			}
-			cur.WriteString(text[start:i])
+		if text[i] == '\x1b' {
+			end := scanANSIEscape(text, i)
+			cur.WriteString(text[i:end])
+			i = end
 			continue
 		}
 
@@ -228,16 +275,10 @@ func splitOversizedWord(word string, maxWidth int) []string {
 	curW := 0
 	n := len(word)
 	for i := 0; i < n; {
-		if word[i] == '\x1b' && i+1 < n && word[i+1] == '[' {
-			start := i
-			i += 2
-			for i < n && (word[i] < 0x40 || word[i] > 0x7e) {
-				i++
-			}
-			if i < n {
-				i++
-			}
-			cur.WriteString(word[start:i])
+		if word[i] == '\x1b' {
+			end := scanANSIEscape(word, i)
+			cur.WriteString(word[i:end])
+			i = end
 			continue
 		}
 		nextEsc := strings.IndexByte(word[i:], '\x1b')
