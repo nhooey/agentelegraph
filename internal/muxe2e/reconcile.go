@@ -245,6 +245,81 @@ func peerMockStateFile(runDir, role string) string {
 	return filepath.Join(runDir, "config", "mock-state-"+role+".json")
 }
 
+type embeddedAssetFile struct {
+	relPath string
+	content string
+}
+
+const openCodeHelpersEmbedDir = "plugins/opencode/agentelegraph"
+
+func readOpenCodeHelperAssets() ([]embeddedAssetFile, error) {
+	if overrideDir := os.Getenv("AGENTELEGRAPH_MUX_E2E_ASSETS_DIR"); overrideDir != "" {
+		overrideRoot := filepath.Join(overrideDir, filepath.FromSlash(openCodeHelpersEmbedDir))
+		if info, err := os.Stat(overrideRoot); err == nil && info.IsDir() {
+			var files []embeddedAssetFile
+			err := filepath.WalkDir(overrideRoot, func(path string, d fs.DirEntry, walkErr error) error {
+				if walkErr != nil {
+					return walkErr
+				}
+				if d.IsDir() {
+					return nil
+				}
+				fileInfo, err := os.Stat(path)
+				if err != nil {
+					return err
+				}
+				if !fileInfo.Mode().IsRegular() {
+					return nil
+				}
+				rel, err := filepath.Rel(overrideRoot, path)
+				if err != nil {
+					return err
+				}
+				raw, err := os.ReadFile(path)
+				if err != nil {
+					return err
+				}
+				files = append(files, embeddedAssetFile{
+					relPath: filepath.ToSlash(rel),
+					content: string(raw),
+				})
+				return nil
+			})
+			if err != nil {
+				return nil, RuntimeErr("read override asset dir %s: %v", overrideRoot, err)
+			}
+			return files, nil
+		}
+	}
+
+	var files []embeddedAssetFile
+	err := fs.WalkDir(agentelegraph.PluginsFS, openCodeHelpersEmbedDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() || !d.Type().IsRegular() {
+			return nil
+		}
+		rel, ok := strings.CutPrefix(path, openCodeHelpersEmbedDir+"/")
+		if !ok {
+			return nil
+		}
+		raw, err := fs.ReadFile(agentelegraph.PluginsFS, path)
+		if err != nil {
+			return err
+		}
+		files = append(files, embeddedAssetFile{
+			relPath: rel,
+			content: string(raw),
+		})
+		return nil
+	})
+	if err != nil {
+		return nil, RuntimeErr("read embedded asset dir %s: %v", openCodeHelpersEmbedDir, err)
+	}
+	return files, nil
+}
+
 func readEmbeddedAsset(relPath string) (string, error) {
 	if overrideDir := os.Getenv("AGENTELEGRAPH_MUX_E2E_ASSETS_DIR"); overrideDir != "" {
 		if raw, err := os.ReadFile(filepath.Join(overrideDir, relPath)); err == nil {
@@ -430,6 +505,16 @@ func stageLivePeerFiles(cfg *RunConfig, peer DesiredPeerSpec, h harness.Harness,
 		}
 		if err := writeFile(filepath.Join(peer.WorkDir, ".opencode", "plugins", "agentelegraph.ts"), script); err != nil {
 			return err
+		}
+		helpers, err := readOpenCodeHelperAssets()
+		if err != nil {
+			return err
+		}
+		for _, helper := range helpers {
+			dest := filepath.Join(peer.WorkDir, ".opencode", "plugins", "agentelegraph", filepath.FromSlash(helper.relPath))
+			if err := writeFile(dest, helper.content); err != nil {
+				return err
+			}
 		}
 		return writeFile(filepath.Join(peer.WorkDir, ".opencode", "skills", "agentelegraph", "SKILL.md"), skillMD)
 	}

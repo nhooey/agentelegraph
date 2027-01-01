@@ -74,15 +74,16 @@ const (
 
 // SetupLayout describes the declarative installation layout consumed by `agentelegraph setup`.
 type SetupLayout struct {
-	Kind            SetupLayoutKind
-	RootRel         []string
-	ManifestRel     []string
-	MCPRel          []string
-	MCPSchema       McpConfigSchema
-	HooksRel        []string
-	SidecarRel      []string
-	ConfigFileName  string
-	PluginScriptRel []string
+	Kind             SetupLayoutKind
+	RootRel          []string
+	ManifestRel      []string
+	MCPRel           []string
+	MCPSchema        McpConfigSchema
+	HooksRel         []string
+	SidecarRel       []string
+	ConfigFileName   string
+	PluginScriptRel  []string
+	PluginHelpersRel []string
 }
 
 // RegisterPromptRule encodes when `agentelegraph launch` injects a Turn 1 register prompt.
@@ -316,10 +317,11 @@ var registry = []Adapter{
 		DisplayCapability:    display.DisplayCapabilityProgrammaticTuiToast,
 		PreToolUseHookSchema: PreToolUseHookSchemaNone,
 		Setup: SetupLayout{
-			Kind:            SetupLayoutOpenCodeConfig,
-			RootRel:         []string{".config", "opencode"},
-			ConfigFileName:  "opencode.json",
-			PluginScriptRel: []string{"plugins", "agentelegraph.ts"},
+			Kind:             SetupLayoutOpenCodeConfig,
+			RootRel:          []string{".config", "opencode"},
+			ConfigFileName:   "opencode.json",
+			PluginScriptRel:  []string{"plugins", "agentelegraph.ts"},
+			PluginHelpersRel: []string{"plugins", "agentelegraph"},
 		},
 		RenameHint:             "rename the OpenCode session first",
 		SessionTitleFlags:      []string{"--session-title"},
