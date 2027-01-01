@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "agentelegraph",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "Local Streamable HTTP MCP broker plugin for Grok Build CLI peer-to-peer messaging.",
   "author": {
     "name": "nhooey"

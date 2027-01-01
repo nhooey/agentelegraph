@@ -3,6 +3,18 @@
 All notable user-facing changes to `agentelegraph` are documented in this file.
 Release headings follow Keep a Changelog conventions compatible with `cargo-dist` and `parse-changelog`.
 
+## [0.7.0] - 2027-01-02
+
+### Added
+
+- **xAI Grok Build CLI lifecycle hooks and `/rename` title parity:** Added Grok lifecycle hook subcommands (`agentelegraph hook grok-session-start`, `grok-prompt-submit`, `grok-pre-tool-use`, and `grok-post-tool-use`), bundled `plugins/grok/hooks.json` (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`), resolved manual `/rename` session titles from `$GROK_HOME/sessions/<encoded-cwd>/<uuid>/summary.json` (with a bounded `.cwd` fallback scan), and updated `agentelegraph setup --clients grok` to non-destructively merge `"agentelegraph"` into `[plugins].enabled` in `~/.grok/config.toml` (#322).
+- **Grok Nix plugin package, harness permissions, and E2E wiring:** Added `packages.<system>.grok-plugin`, `lib.harnessPermissions.grok.allow`, and Grok E2E wiring in `agentelegraph-live-test` and `agentelegraph-mux-e2e` alongside Phase 2 documentation across `docs/harnesses.md`, `docs/development.md`, and `README.md` (#321, #323, #324).
+
+### Changed
+
+- **Cohesive Go package splits:** Split oversized Go source files across `internal/broker/`, `internal/cli/`, `internal/hooks/`, `internal/natsfed/`, `internal/proxy/`, `internal/server/`, `internal/storage/`, and `internal/workarounds/` into cohesive intra-package domain files (#319).
+- **Antigravity workaround retirement canaries:** Retired the superseded `stdio-background-hints` probe now that `plugins/antigravity/mcp_config.json` and `agentelegraph setup` default to stdio `agentelegraph mcp-proxy` (confirmed on `agy` 1.6.5), and narrowed `sidecar-agentapi-availability` so `agy` CLI shells exposing `agentapi` on `PATH` without documented CLI sidecar management report `host_surface: "agy-cli"` and `still-broken` rather than a false-positive `fixed` (#325).
+
 ## [0.6.1] - 2026-12-30
 
 ### Fixed
@@ -180,6 +192,7 @@ Initial public release of `agentelegraph`, a local Streamable HTTP MCP broker in
 - **Programmatic display and layered configuration:** Added zero-echo Markdown blockquote message cards, `agentelegraph preview`, and layered YAML configuration with JSON Schema export and `agentelegraph config` subcommands (#19, #27, #30, #44, #69, #118, #122, #148).
 - **Packaging and test harnesses:** Added Nix flake packages, Home Manager and nix-darwin service modules, local `cargo-dist` GitHub Releases and Homebrew tap packaging (`nhooey/tap/agentelegraph`), a live four-agent ring test (`agentelegraph-live-test`), a declarative Rust `tmux` soak driver (`agentelegraph-mux-e2e`), and upstream Antigravity workaround canaries (`check-agy-workarounds`) (#3, #52, #76, #94, #158, #160).
 
+[0.7.0]: https://github.com/nhooey/agentelegraph/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/nhooey/agentelegraph/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/nhooey/agentelegraph/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/nhooey/agentelegraph/compare/v0.4.0...v0.5.0

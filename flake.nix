@@ -100,7 +100,7 @@
 
           agentelegraphBin = pkgs.lib.getExe agentelegraph;
 
-          grokPlugin = pkgs.runCommand "grok-plugin-agentelegraph-0.6.1" { } ''
+          grokPlugin = pkgs.runCommand "grok-plugin-agentelegraph-0.7.0" { } ''
             mkdir -p "$out/skills/agentelegraph"
             cp ${./plugins/grok/plugin.json} "$out/plugin.json"
             cp ${./plugins/grok/mcp.json} "$out/mcp.json"
@@ -205,7 +205,7 @@
               enable = true;
               src = ./plugins/opencode/agentelegraph.ts;
               name = "agentelegraph";
-              version = "0.6.1";
+              version = "0.7.0";
               postPatch = ''
                 install -D --mode=u=rw,go=r ${./skills/agentelegraph/SKILL.md} skills/agentelegraph/SKILL.md
               '';

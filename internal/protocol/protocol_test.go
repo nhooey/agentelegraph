@@ -76,7 +76,7 @@ func TestMCPToolCatalogGoldenParityAndByteCaps(t *testing.T) {
 	}
 
 	// 2. Live mcp.Server tools/list round-trip via low-level (*mcp.Server).AddTool.
-	srv := mcp.NewServer(&mcp.Implementation{Name: "agentelegraph", Version: "0.6.1"}, nil)
+	srv := mcp.NewServer(&mcp.Implementation{Name: "agentelegraph", Version: "0.7.0"}, nil)
 	for _, tool := range tools {
 		srv.AddTool(tool, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			return &mcp.CallToolResult{}, nil
@@ -227,7 +227,7 @@ func TestCancelWaitersRequestValidation(t *testing.T) {
 }
 
 func TestHealthResponseRoundTrip(t *testing.T) {
-	okResp := protocol.NewHealthResponseOK("0.6.1", 2, 3, 1, 7)
+	okResp := protocol.NewHealthResponseOK("0.7.0", 2, 3, 1, 7)
 	if !okResp.IsOK() {
 		t.Fatalf("expected okResp.IsOK() == true")
 	}
