@@ -70,6 +70,28 @@ let
 
         test -f "${pluginPackages.opencode-plugin}/skills/agentelegraph/SKILL.md"
 
+        jq --exit-status '
+          .name == "agentelegraph"
+          and .mcpServers == "./mcp.json"
+          and .hooks == "./hooks.json"
+        ' "${pluginPackages.grok-plugin}/plugin.json" > /dev/null
+
+        jq --exit-status --arg bin "${agentelegraphBin}" '
+          .mcpServers.agentelegraph.type == "stdio"
+          and .mcpServers.agentelegraph.command == $bin
+          and .mcpServers.agentelegraph.args == ["mcp-proxy"]
+          and (.mcpServers.agentelegraph | has("url") | not)
+        ' "${pluginPackages.grok-plugin}/mcp.json" > /dev/null
+
+        jq --exit-status --arg bin "${agentelegraphBin}" '
+          .hooks.SessionStart[0].hooks[0].command == $bin
+          and .hooks.UserPromptSubmit[0].hooks[0].command == $bin
+          and .hooks.PreToolUse[0].hooks[0].command == $bin
+          and .hooks.PostToolUse[0].hooks[0].command == $bin
+        ' "${pluginPackages.grok-plugin}/hooks.json" > /dev/null
+
+        test -f "${pluginPackages.grok-plugin}/skills/agentelegraph/SKILL.md"
+
         touch "$out"
       '';
 in
@@ -80,6 +102,7 @@ in
   claude-plugin = pluginPackages.plugin;
   antigravity-plugin = pluginPackages.antigravity-plugin;
   codex-plugin = pluginPackages.codex-plugin;
+  grok-plugin = pluginPackages.grok-plugin;
   opencode-plugin = pluginPackages.opencode-plugin;
   harness-permissions = harnessPermissionsCheck;
   plugin-proxy-wiring = pluginProxyWiringCheck;

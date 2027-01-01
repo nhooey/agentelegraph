@@ -204,3 +204,29 @@ func TestHeadlessAgyMCPConfigAndProtocolPrompts(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildHeadlessInvocationGrokStagingAndFlags(t *testing.T) {
+	root := t.TempDir()
+	workdir := t.TempDir()
+	inv, err := buildHeadlessInvocation(harness.HarnessGrok, root, workdir, "http://127.0.0.1:7337/mcp", "ping peer", 60, false, true)
+	if err != nil {
+		t.Fatalf("buildHeadlessInvocation grok: %v", err)
+	}
+	wantArgs := []string{"--always-approve", "--continue", "-p", "ping peer"}
+	if len(inv.Args) != len(wantArgs) {
+		t.Fatalf("args = %v, want %v", inv.Args, wantArgs)
+	}
+	for i := range wantArgs {
+		if inv.Args[i] != wantArgs[i] {
+			t.Fatalf("args[%d] = %q, want %q", i, inv.Args[i], wantArgs[i])
+		}
+	}
+	pluginJSON := inv.StagedFiles[workdir+"/.grok/plugins/agentelegraph-live-test/plugin.json"]
+	if !strings.Contains(pluginJSON, `"mcpServers": "./mcp.json"`) {
+		t.Fatalf("expected mcpServers override in staged plugin.json:\n%s", pluginJSON)
+	}
+	cfgTOML := inv.StagedFiles[workdir+"/.grok/config.toml"]
+	if !strings.Contains(cfgTOML, `enabled = ["agentelegraph-live-test"]`) {
+		t.Fatalf("expected [plugins].enabled in staged .grok/config.toml:\n%s", cfgTOML)
+	}
+}

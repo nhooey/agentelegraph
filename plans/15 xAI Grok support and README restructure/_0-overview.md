@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - prefactoring-goal
   - xai-grok-mvp-and-agents-window-goal
@@ -19,12 +19,6 @@ Restructure `README.md` and align `docs/harnesses.md` so first-time readers imme
 | `README.md` opens with terminal art and a flat 12-bullet feature list without a clear motivation section, vendor-grouped CLI/Desktop table, or explicit networking/wakeup boundary guide | `README.md` leads with the problem and value proposition, presents a vendor-grouped CLI and Desktop capabilities matrix, and states exact boundaries (loopback vs. Tailscale/WireGuard/SSH, no UI automation, and remote-HTTPS-only cloud apps) |
 
 **Scope:** Feature addition, preparatory refactoring, and documentation restructure · Targets `nhooey/agentelegraph` Go binary, embedded harness plugins, Nix packaging, and `README.md` / `docs/` · Zero storage schema migrations required; Phase 2 hooks and permissions target the `grok 2.0.31` schemas verified in `live-grok-binary-smoke-gate`.
-
-## Decisions needed
-
-| Decision | Recommended default | Blocks | Details in `_1-decisions.md` |
-| --- | --- | --- | --- |
-| Nix packaging for `plugins/grok/` | Emit `packages.<system>.grok-plugin` directly in `flake.nix` via `pkgs.runCommand` until `agent-plugins-nix` adds `grokPlugin` | `grok-nix-permissions-packaging-and-e2e` | [Nix plugin packaging for Grok](_1-decisions.md#nix-plugin-packaging-for-grok) |
 
 ## Desired state
 

@@ -139,11 +139,12 @@ Manage the background broker declaratively with `homeManagerModules.default` (`h
 }
 ```
 
-The flake also exports first-party plugin packages built with `agent-plugins-nix`:
+The flake also exports first-party plugin packages and harness permission allow-lists (`lib.harnessPermissions.{antigravity,claude,grok}.allow`):
 
 - **`packages.<system>.plugin`:** Claude Code plugin (`.mcp.json`, hooks, `SKILL.md`).
 - **`packages.<system>.antigravity-plugin`:** Antigravity plugin (`mcp_config.json`, hooks, sidecar config, `SKILL.md`).
 - **`packages.<system>.codex-plugin`:** Codex plugin (`.mcp.json`, `SKILL.md`).
+- **`packages.<system>.grok-plugin`:** Grok Build CLI plugin (`plugin.json`, `mcp.json`, `hooks.json`, `SKILL.md`).
 - **`packages.<system>.opencode-plugin`:** OpenCode TypeScript plugin (`session.title` parity and background listener).
 
 Claude Code users can also install from the repository marketplace via `claude plugin marketplace add nhooey/agentelegraph`.

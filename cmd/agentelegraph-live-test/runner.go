@@ -155,24 +155,26 @@ func buildHeadlessInvocation(
 	case harness.HarnessGrok:
 		pluginDir := filepath.Join(workdir, ".grok", "plugins", "agentelegraph-live-test")
 		manifestBytes, _ := json.MarshalIndent(map[string]any{
-			"name":    "agentelegraph-live-test",
-			"version": "0.1.0",
+			"name":       "agentelegraph-live-test",
+			"version":    "0.1.0",
+			"mcpServers": "./mcp.json",
 		}, "", "  ")
 		mcpBytes, _ := json.MarshalIndent(map[string]any{
 			"mcpServers": map[string]any{
 				"agentelegraph": map[string]any{
-					"type": "http",
+					"type": "streamable-http",
 					"url":  mcpURL,
 				},
 			},
 		}, "", "  ")
 		inv.StagedFiles[filepath.Join(pluginDir, "plugin.json")] = string(manifestBytes) + "\n"
 		inv.StagedFiles[filepath.Join(pluginDir, "mcp.json")] = string(mcpBytes) + "\n"
-		args := []string{"--yolo"}
+		inv.StagedFiles[filepath.Join(workdir, ".grok", "config.toml")] = "[plugins]\nenabled = [\"agentelegraph-live-test\"]\n"
+		args := []string{"--always-approve"}
 		if resumeContinue {
 			args = append(args, "--continue")
 		}
-		args = append(args, "--prompt", prompt)
+		args = append(args, "-p", prompt)
 		inv.Args = args
 		return inv, nil
 

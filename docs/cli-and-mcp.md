@@ -181,6 +181,7 @@ Harness hooks, plugins, and `agentelegraph launch` inject native conversation ID
 | Claude Code | Hook payload `session_id` | `transcript_path`, `tmux_pane` | `PreToolUse` `"updatedInput"` and HTTP pre-registration |
 | OpenCode | `input.sessionID` | `tmux_pane` | `tool.execute.before` and `session.created` plugin hooks |
 | Codex | `CODEX_THREAD_ID` (fallback: rollout session ID under `$CODEX_HOME/sessions/`) | `rollout_path`, `tmux_pane` | Rollout extraction wired through `agentelegraph launch` |
+| Grok Build CLI | Hook payload `sessionId` (fallback: `GROK_SESSION_ID`) | `transcript_path` (`updates.jsonl`), `tmux_pane` | `PreToolUse` `"updatedInput"` and HTTP pre-registration |
 
 Hook metadata sanitization strips control sockets (`TMUX`) and secret-like keys (`secret`, `token`, `password`, `credential`, `api_key`, `auth`, `bearer`, `cookie`, `csrf`).
 When hooks are inactive or harness environment variables are absent, `conversation_id` and `metadata` remain optional and `register` succeeds cleanly without them.

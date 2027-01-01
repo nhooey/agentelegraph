@@ -390,10 +390,20 @@ func stageLivePeerFiles(cfg *RunConfig, peer DesiredPeerSpec, h harness.Harness,
 		if err != nil {
 			return err
 		}
+		hooksTmpl, err := readEmbeddedAsset("plugins/grok/hooks.json")
+		if err != nil {
+			return err
+		}
 		if err := writeFile(filepath.Join(root, "plugin.json"), manifest); err != nil {
 			return err
 		}
 		if err := writeFile(filepath.Join(root, "mcp.json"), setup.RenderMCPConfig(mcpTmpl, brokerBin, mcpURL, mode, harness.McpConfigSchemaAgentPluginsV1)); err != nil {
+			return err
+		}
+		if err := writeFile(filepath.Join(root, "hooks.json"), setup.RenderHooksConfig(hooksTmpl, brokerBin)); err != nil {
+			return err
+		}
+		if err := writeFile(filepath.Join(peer.WorkDir, ".grok", "config.toml"), "[plugins]\nenabled = [\"agentelegraph\"]\n"); err != nil {
 			return err
 		}
 		return writeFile(filepath.Join(root, "skills", "agentelegraph", "SKILL.md"), skillMD)
@@ -511,7 +521,7 @@ func BuildPeerCommand(cfg *RunConfig, peer DesiredPeerSpec, brokerBin string, po
 		quotedURL, _ := json.Marshal(mcpURL)
 		trailingArgs = []string{"--dangerously-bypass-approvals-and-sandbox", "-c", "mcp_servers.agentelegraph.url=" + string(quotedURL)}
 	case harness.HarnessGrok:
-		trailingArgs = []string{"--yolo"}
+		trailingArgs = []string{"--always-approve"}
 		if resume {
 			trailingArgs = append(trailingArgs, "--continue")
 		}

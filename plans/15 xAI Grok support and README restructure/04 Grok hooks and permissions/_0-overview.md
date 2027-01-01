@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - live-grok-binary-smoke-gate
   - extract-shared-lifecycle-hook-helpers
