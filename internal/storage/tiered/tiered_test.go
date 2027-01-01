@@ -1,15 +1,19 @@
 package tiered_test
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/nhooey/agentelegraph/internal/broker"
+	"github.com/nhooey/agentelegraph/internal/channels"
 	"github.com/nhooey/agentelegraph/internal/core"
 	"github.com/nhooey/agentelegraph/internal/core/query"
 	"github.com/nhooey/agentelegraph/internal/core/retention"
@@ -811,4 +815,242 @@ func TestTieredLiveDeletionAndMissingArchiveResilience(t *testing.T) {
 		t.Fatalf("missingDirStore.Query: %v", err)
 	}
 	assertQueryEqual(t, "missing archive dir query", gotMissing, wantActive)
+}
+
+func TestTieredListMessagesPendingOnlyAndActiveSufficientFastPath(t *testing.T) {
+	fx := buildFixture(t)
+
+	// 1. Pending-only ListMessagesByState bypasses archive decompression even when
+	// IncludeInQueries=true and even with an explicit include_archive=true override.
+	for _, override := range []*bool{nil, boolPtr(true)} {
+		fx.tracker.reset()
+		pending, err := fx.tiered.ListMessagesByState(
+			core.MessageHistoryQuery{CallerSession: fx.alice, Limit: 20},
+			[]core.DeliveryState{core.DeliveryStatePending},
+			override,
+		)
+		if err != nil {
+			t.Fatalf("ListMessagesByState(pending, override=%v): %v", override, err)
+		}
+		if len(pending) != 1 || pending[0].ID != fx.marPendingID {
+			t.Fatalf("pending messages = %+v, want [%s]", pending, fx.marPendingID)
+		}
+		if opened := fx.tracker.opened(); len(opened) != 0 {
+			t.Fatalf("pending-only ListMessagesByState opened archive partitions %v, want none", opened)
+		}
+	}
+
+	// 2. Live-only states (pending + queued_for_peer) also open zero archive partitions.
+	fx.tracker.reset()
+	liveOnly, err := fx.tiered.ListMessagesByState(
+		core.MessageHistoryQuery{CallerSession: fx.alice, Limit: 20},
+		[]core.DeliveryState{core.DeliveryStatePending, core.DeliveryStateQueuedForPeer},
+		boolPtr(true),
+	)
+	if err != nil {
+		t.Fatalf("ListMessagesByState(live-only): %v", err)
+	}
+	if len(liveOnly) != 1 || liveOnly[0].ID != fx.marPendingID {
+		t.Fatalf("live-only messages = %+v, want [%s]", liveOnly, fx.marPendingID)
+	}
+	if opened := fx.tracker.opened(); len(opened) != 0 {
+		t.Fatalf("live-only ListMessagesByState opened archive partitions %v, want none", opened)
+	}
+
+	// 3. Active-sufficient Limit fast path: alice has 2 active messages in 2025-03 whose IDs
+	// are strictly greater than all archived MaxIDs, so Limit=2 without SinceID opens ZERO
+	// archive partitions while returning exact parity with the reference store.
+	fx.tracker.reset()
+	hq := core.MessageHistoryQuery{CallerSession: fx.alice, Limit: 2}
+	wantLatest, err := fx.ref.ListMessages(hq)
+	if err != nil {
+		t.Fatalf("ref.ListMessages(limit=2): %v", err)
+	}
+	gotLatest, err := fx.tiered.ListMessagesWithArchive(hq, nil)
+	if err != nil {
+		t.Fatalf("tiered.ListMessagesWithArchive(limit=2): %v", err)
+	}
+	if !reflect.DeepEqual(gotLatest, wantLatest) {
+		t.Fatalf("active-sufficient ListMessages mismatch:\n got=%+v\nwant=%+v", gotLatest, wantLatest)
+	}
+	if opened := fx.tracker.opened(); len(opened) != 0 {
+		t.Fatalf("active-sufficient ListMessages opened archive partitions %v, want none", opened)
+	}
+
+	// 4. Terminal state filter (delivered) still consults archives when needed.
+	fx.tracker.reset()
+	delivered, err := fx.tiered.ListMessagesByState(
+		core.MessageHistoryQuery{CallerSession: fx.alice, Limit: 20},
+		[]core.DeliveryState{core.DeliveryStateDelivered},
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("ListMessagesByState(delivered): %v", err)
+	}
+	if len(delivered) != 4 {
+		t.Fatalf("expected 4 delivered messages across archive+active, got %d", len(delivered))
+	}
+	for _, m := range delivered {
+		if !m.Status.IsDelivered() {
+			t.Fatalf("non-delivered message %s returned by delivered filter", m.ID)
+		}
+	}
+}
+
+func TestTieredStaleManifestAutoRebuildsOnQueryAndGetMessage(t *testing.T) {
+	fx := buildFixture(t)
+	metaPath := archive.ManifestPath(fx.archiveDir, "2025-02")
+	staleMetaBytes, err := os.ReadFile(metaPath)
+	if err != nil {
+		t.Fatalf("ReadFile(2025-02.meta.json): %v", err)
+	}
+
+	// Seal a new archived message into 2025-02 with a higher ID than febAckedID,
+	// then restore the stale manifest to simulate a crash between partition and manifest renames.
+	newID := mustMID(t, 999)
+	newTS := mustTS(t, fx.febTime.Add(2*time.Hour))
+	newMsg := core.MessageRecord{
+		ID:          newID,
+		FromSession: fx.alice,
+		ToSession:   fx.bob,
+		Body:        "crash-window-archived-message",
+		Status:      core.DeliveredStatus(newTS),
+		CreatedAt:   newTS,
+		AckState:    core.AckStateUnacked,
+	}
+	if _, err := archive.NewWriter(fx.archiveDir).SealMessages([]core.MessageRecord{newMsg}); err != nil {
+		t.Fatalf("SealMessages: %v", err)
+	}
+	if err := os.WriteFile(metaPath, staleMetaBytes, 0o600); err != nil {
+		t.Fatalf("restore stale 2025-02 manifest: %v", err)
+	}
+
+	got, err := fx.tiered.GetMessage(fx.alice, newID)
+	if err != nil {
+		t.Fatalf("GetMessage(newID) with stale manifest: %v", err)
+	}
+	if got.ID != newID || got.Body != "crash-window-archived-message" {
+		t.Fatalf("unexpected message after stale manifest rebuild: %+v", got)
+	}
+}
+
+func TestBrokerTieredHotPathAndUnlockedArchiveDecompression(t *testing.T) {
+	fx := buildFixture(t)
+
+	var onOpenMu sync.Mutex
+	var onOpenFn func(month string)
+	var openedMonths []string
+
+	reader := tiered.NewArchiveReader(fx.archiveDir, tiered.WithOnPartitionOpen(func(month string) {
+		onOpenMu.Lock()
+		openedMonths = append(openedMonths, month)
+		fn := onOpenFn
+		onOpenMu.Unlock()
+		if fn != nil {
+			fn(month)
+		}
+	}))
+	ts, err := tiered.New(tiered.Options{
+		Active:           fx.active,
+		Archive:          reader,
+		IncludeInQueries: true,
+	})
+	if err != nil {
+		t.Fatalf("tiered.New: %v", err)
+	}
+
+	clk, err := broker.NewManualClockMillis(fx.now.Int64())
+	if err != nil {
+		t.Fatalf("NewManualClockMillis: %v", err)
+	}
+	opts := broker.DefaultBrokerOptions()
+	opts.Clock = clk
+	svc := broker.NewBrokerService(ts, opts)
+	t.Cleanup(func() {
+		_ = svc.Shutdown(context.Background())
+	})
+
+	// 1. wait_reply_seconds exit with active push subscriber must open ZERO archive partitions.
+	var pushedCount atomic.Int32
+	svc.PushChannels().Register(fx.alice, channels.ClaudeMcpChannel(channels.MCPNotifierFunc(func(_ context.Context, _ channels.MCPNotification) error {
+		pushedCount.Add(1)
+		return nil
+	})))
+
+	aliceSecret := "sec-alice"
+	aliceName := fx.alice.String()
+	bobName := fx.bob.String()
+	replyCtx, cancelReply := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancelReply()
+
+	onOpenMu.Lock()
+	openedMonths = nil
+	onOpenFn = nil
+	onOpenMu.Unlock()
+
+	if _, err := svc.Send(replyCtx, broker.SendMessageParams{
+		FromSession:      &aliceName,
+		SessionSecret:    &aliceSecret,
+		ToSession:        &bobName,
+		ThreadID:         strPtr("hot-path-thread"),
+		Body:             "ping with wait_reply_seconds",
+		WaitReplySeconds: u64Ptr(5),
+	}, nil); err != nil {
+		t.Fatalf("Send(wait_reply_seconds): %v", err)
+	}
+
+	onOpenMu.Lock()
+	openedDuringReplyWait := slices.Clone(openedMonths)
+	onOpenMu.Unlock()
+	if len(openedDuringReplyWait) != 0 {
+		t.Fatalf("wait_reply_seconds timeout fallback opened archive partitions %v, want none", openedDuringReplyWait)
+	}
+
+	// 2. Prove deterministically that archive decompression runs OUTSIDE BrokerService.storeMu.Lock()
+	// across Query, GetMessageWithArchive, and Register(IncludeRecentMessages). Calling svc.HealthMetrics()
+	// synchronously from inside onPartitionOpen would deadlock immediately if storeMu were held.
+	var healthChecksInArchive atomic.Int32
+	onOpenMu.Lock()
+	openedMonths = nil
+	onOpenFn = func(_ string) {
+		if _, hmErr := svc.HealthMetrics(); hmErr != nil {
+			t.Errorf("HealthMetrics inside archive decompression failed: %v", hmErr)
+			return
+		}
+		healthChecksInArchive.Add(1)
+	}
+	onOpenMu.Unlock()
+
+	// 2a. BrokerService.Query with archive partitions
+	if _, err := svc.Query(context.Background(), query.MessagesQuery(query.MessageFilter{}), &fx.alice); err != nil {
+		t.Fatalf("svc.Query(archive): %v", err)
+	}
+	if healthChecksInArchive.Load() == 0 {
+		t.Fatalf("expected svc.Query to open archive partitions and invoke onPartitionOpen")
+	}
+
+	// 2b. BrokerService.GetMessageWithArchive for an archived message
+	beforeGet := healthChecksInArchive.Load()
+	if _, err := svc.GetMessageWithArchive(&aliceName, &aliceSecret, fx.janDeliveredID.Int64(), nil, boolPtr(true)); err != nil {
+		t.Fatalf("svc.GetMessageWithArchive(janDeliveredID): %v", err)
+	}
+	if healthChecksInArchive.Load() <= beforeGet {
+		t.Fatalf("expected svc.GetMessageWithArchive to open archive partition outside storeMu")
+	}
+
+	// 2c. BrokerService.Register with IncludeRecentMessages spanning archive
+	beforeReg := healthChecksInArchive.Load()
+	recentLimit := 10
+	if _, err := svc.Register(context.Background(), broker.RegisterParams{
+		SessionID:             &aliceName,
+		Vendor:                "antigravity",
+		Workspace:             "/repo/app",
+		SessionSecret:         &aliceSecret,
+		IncludeRecentMessages: &recentLimit,
+	}, nil, nil); err != nil {
+		t.Fatalf("svc.Register(IncludeRecentMessages): %v", err)
+	}
+	if healthChecksInArchive.Load() <= beforeReg {
+		t.Fatalf("expected svc.Register(IncludeRecentMessages) to open archive partitions outside storeMu")
+	}
 }

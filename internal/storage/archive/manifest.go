@@ -361,36 +361,54 @@ func ManifestPath(dir, month string) string {
 	return filepath.Join(dir, month+ManifestFileExt)
 }
 
-// ReadManifest reads YYYY-MM.meta.json for month. If the manifest file is missing on disk
-// while the partition file exists, ReadManifest transparently reconstructs the manifest by
-// streaming YYYY-MM.ndjson.zst and atomically persists the rebuilt sidecar.
+// ReadManifest reads YYYY-MM.meta.json for month. If the manifest file is missing,
+// corrupt, or stale relative to the on-disk YYYY-MM.ndjson.zst file size (for example
+// after a crash between renaming the partition and renaming the manifest), ReadManifest
+// transparently reconstructs the manifest by streaming YYYY-MM.ndjson.zst and atomically
+// persists the rebuilt sidecar.
 func ReadManifest(dir, month string) (PartitionManifest, error) {
 	if !IsValidMonth(month) {
 		return PartitionManifest{}, fmt.Errorf("invalid archive partition month %q", month)
 	}
 	metaPath := ManifestPath(dir, month)
+	partPath := PartitionPath(dir, month)
+
+	rebuildAndPersist := func() (PartitionManifest, error) {
+		rebuilt, rebuildErr := RebuildManifest(dir, month)
+		if rebuildErr != nil {
+			return PartitionManifest{}, rebuildErr
+		}
+		// Persist reconstructed manifest only when the on-disk partition size still matches
+		// what we hashed so a concurrent sealMonth rename is never overwritten with an older
+		// sidecar.
+		if partInfo, statErr := os.Stat(partPath); statErr == nil && partInfo.Size() == rebuilt.CompressedBytes {
+			_ = WriteManifestAtomic(dir, rebuilt)
+		}
+		return rebuilt, nil
+	}
+
 	raw, err := os.ReadFile(metaPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			rebuilt, rebuildErr := RebuildManifest(dir, month)
-			if rebuildErr != nil {
-				return PartitionManifest{}, rebuildErr
-			}
-			// Persist reconstructed manifest so subsequent reads are O(1).
-			_ = WriteManifestAtomic(dir, rebuilt)
-			return rebuilt, nil
+			return rebuildAndPersist()
 		}
 		return PartitionManifest{}, storage.NewIoError(metaPath, err)
 	}
 
+	partInfo, statErr := os.Stat(partPath)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return PartitionManifest{}, statErr
+		}
+		return PartitionManifest{}, storage.NewIoError(partPath, statErr)
+	}
+
 	var manifest PartitionManifest
 	if err := json.Unmarshal(raw, &manifest); err != nil {
-		return PartitionManifest{}, storage.NewSerializationError(fmt.Errorf("decode manifest %s: %w", metaPath, err))
+		return rebuildAndPersist()
 	}
-	if manifest.Month != month {
-		return PartitionManifest{}, storage.NewSerializationError(
-			fmt.Errorf("manifest %s has month %q (expected %q)", metaPath, manifest.Month, month),
-		)
+	if manifest.Month != month || manifest.CompressedBytes != partInfo.Size() {
+		return rebuildAndPersist()
 	}
 	return manifest, nil
 }
@@ -455,7 +473,7 @@ func RebuildManifest(dir, month string) (PartitionManifest, error) {
 	return manifest, nil
 }
 
-// WriteManifestAtomic writes manifest to YYYY-MM.meta.json using a 0o600 temp file,
+// WriteManifestAtomic writes manifest to YYYY-MM.meta.json using a unique 0o600 temp file,
 // fsync, atomic rename, and directory fsync.
 func WriteManifestAtomic(dir string, manifest PartitionManifest) error {
 	if !IsValidMonth(manifest.Month) {
@@ -469,9 +487,9 @@ func WriteManifestAtomic(dir string, manifest PartitionManifest) error {
 		return err
 	}
 	finalPath := ManifestPath(dir, manifest.Month)
-	tmpPath := finalPath + ".tmp"
-	if err := writeTempFileAndSync(tmpPath, raw); err != nil {
-		return storage.NewIoError(tmpPath, err)
+	tmpPath, err := writeTempFileAndSync(dir, "."+manifest.Month+ManifestFileExt+".*.tmp", raw)
+	if err != nil {
+		return err
 	}
 	if err := os.Rename(tmpPath, finalPath); err != nil {
 		_ = os.Remove(tmpPath)
@@ -556,11 +574,12 @@ func marshalManifest(manifest PartitionManifest) ([]byte, error) {
 	return append(raw, '\n'), nil
 }
 
-func writeTempFileAndSync(tmpPath string, data []byte) error {
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, archiveFileMode)
+func writeTempFileAndSync(dir, pattern string, data []byte) (string, error) {
+	f, err := os.CreateTemp(dir, pattern)
 	if err != nil {
-		return err
+		return "", storage.NewIoError(dir, err)
 	}
+	tmpPath := f.Name()
 	cleanup := true
 	defer func() {
 		if cleanup {
@@ -569,21 +588,21 @@ func writeTempFileAndSync(tmpPath string, data []byte) error {
 	}()
 	if err := restrictFilePermissions(tmpPath); err != nil {
 		_ = f.Close()
-		return err
+		return "", storage.NewIoError(tmpPath, err)
 	}
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
-		return err
+		return "", storage.NewIoError(tmpPath, err)
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
-		return err
+		return "", storage.NewIoError(tmpPath, err)
 	}
 	if err := f.Close(); err != nil {
-		return err
+		return "", storage.NewIoError(tmpPath, err)
 	}
 	cleanup = false
-	return nil
+	return tmpPath, nil
 }
 
 func ensureOwnerOnlyDir(dir string) error {

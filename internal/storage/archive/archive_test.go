@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -658,5 +659,634 @@ func TestListPartitionsGracefullyHandlesMissingDir(t *testing.T) {
 	})
 	if !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected os.ErrNotExist, got %v", err)
+	}
+}
+
+func TestSweeperConcurrentPostDeliveryAckAndResolvedOutboundSafety(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "broker.bbolt")
+	archiveDir := filepath.Join(tmp, "archive")
+
+	store, err := bbolt.Open(dbPath, nil)
+	if err != nil {
+		t.Fatalf("bbolt.Open: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	baseTime := time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC)
+	alice := mustRegister(t, store, "alice", mustTimestampMs(t, baseTime))
+	bob := mustRegister(t, store, "bob", mustTimestampMs(t, baseTime))
+
+	sendMsg := func(offset time.Duration, body string) core.MessageId {
+		stored, sendErr := store.SendMessage(core.SendMessageInput{
+			FromSession: alice,
+			ToSession:   bob,
+			Body:        body,
+			Now:         mustTimestampMs(t, baseTime.Add(offset)),
+		})
+		if sendErr != nil {
+			t.Fatalf("SendMessage(%s): %v", body, sendErr)
+		}
+		return stored.Message.ID
+	}
+
+	msgUnchanged := sendMsg(1*time.Minute, "unchanged")
+	msgAckFinished := sendMsg(2*time.Minute, "ack-finished-during-sweep")
+	msgAckStarted := sendMsg(3*time.Minute, "ack-started-during-sweep")
+	msgResolved := sendMsg(4*time.Minute, "resolved-outbound-during-sweep")
+
+	// Mark msgResolved as surfaced before delivery so ClaimResolvedOutboundUnreads can later update it.
+	surfaced, err := store.MarkOutboundUnreadSurfaced(alice, []core.MessageId{msgResolved}, mustTimestampMs(t, baseTime.Add(5*time.Minute)))
+	if err != nil || surfaced != 1 {
+		t.Fatalf("MarkOutboundUnreadSurfaced: surfaced=%d err=%v", surfaced, err)
+	}
+
+	if _, err := store.DrainUnread(bob, mustTimestampMs(t, baseTime.Add(10*time.Minute)), core.DisabledRedeliveryPolicy()); err != nil {
+		t.Fatalf("DrainUnread: %v", err)
+	}
+
+	policy, err := retention.CompilePolicy(retention.PolicySpec{
+		MinAge:            1 * time.Hour,
+		MaxAge:            24 * time.Hour,
+		MaxActiveBytes:    64 << 20,
+		MaxActiveMessages: 50000,
+		TargetRatio:       0.8,
+		Mode:              retention.ModeAny,
+	})
+	if err != nil {
+		t.Fatalf("CompilePolicy: %v", err)
+	}
+
+	sweepNow := baseTime.Add(48 * time.Hour)
+	finishedNote := "ack-during-sweep"
+	startedNote := "working-on-it"
+
+	// Sweep 1: inject concurrent post-delivery acks and ClaimResolvedOutboundUnreads between
+	// Phase 1 (archive seal) and Phase 2 (atomic compare-and-delete).
+	sweeper1, err := archive.NewSweeper(archive.SweeperOptions{
+		Store:      store,
+		ArchiveDir: archiveDir,
+		Policy:     policy,
+		Now:        func() time.Time { return sweepNow },
+		AfterPhase1Hook: func(_ []core.MessageRecord, _ []archive.PartitionManifest) error {
+			if _, ackErr := store.AckMessage(core.AckMessageInput{
+				CallerSession: bob,
+				MessageID:     msgAckFinished,
+				Status:        core.AckStatusFinished,
+				Note:          &finishedNote,
+				Now:           mustTimestampMs(t, sweepNow),
+			}); ackErr != nil {
+				return ackErr
+			}
+			if _, ackErr := store.AckMessage(core.AckMessageInput{
+				CallerSession: bob,
+				MessageID:     msgAckStarted,
+				Status:        core.AckStatusStarted,
+				Note:          &startedNote,
+				Now:           mustTimestampMs(t, sweepNow.Add(time.Second)),
+			}); ackErr != nil {
+				return ackErr
+			}
+			resolved, resErr := store.ClaimResolvedOutboundUnreads(alice, mustTimestampMs(t, sweepNow.Add(2*time.Second)))
+			if resErr != nil {
+				return resErr
+			}
+			if len(resolved) != 1 || resolved[0].MessageID != msgResolved {
+				t.Errorf("unexpected ClaimResolvedOutboundUnreads result: %+v", resolved)
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewSweeper(1): %v", err)
+	}
+
+	res1, err := sweeper1.Sweep()
+	if err != nil {
+		t.Fatalf("Sweep 1: %v", err)
+	}
+	if res1.DeletedCount != 1 || res1.SkippedCount != 3 {
+		t.Fatalf("Sweep 1: deleted=%d skipped=%d, want deleted=1 skipped=3", res1.DeletedCount, res1.SkippedCount)
+	}
+
+	// Only msgUnchanged should be deleted; all 3 concurrently mutated records must remain intact in active bbolt.
+	stateAfter1 := store.State().Messages
+	if _, exists := stateAfter1[msgUnchanged]; exists {
+		t.Fatalf("expected msgUnchanged to be deleted from active bbolt")
+	}
+	if rec, ok := stateAfter1[msgAckFinished]; !ok || rec.AckState != core.AckStateFinished || rec.AckNote == nil || *rec.AckNote != finishedNote {
+		t.Fatalf("concurrent finished ack was lost or corrupted: %+v", rec)
+	}
+	if rec, ok := stateAfter1[msgAckStarted]; !ok || rec.AckState != core.AckStateStarted || rec.AckNote == nil || *rec.AckNote != startedNote {
+		t.Fatalf("concurrent started ack was lost or corrupted: %+v", rec)
+	}
+	if rec, ok := stateAfter1[msgResolved]; !ok || rec.UnreadResolvedNotifiedAt == nil {
+		t.Fatalf("concurrent resolved_outbound update was lost: %+v", rec)
+	}
+
+	// Sweep 2: re-seals updated msgAckFinished and msgResolved (overwriting stale copies in archive)
+	// while keeping in-progress msgAckStarted active because it is non-terminal.
+	sweeper2, err := archive.NewSweeper(archive.SweeperOptions{
+		Store:      store,
+		ArchiveDir: archiveDir,
+		Policy:     policy,
+		Now:        func() time.Time { return sweepNow.Add(time.Minute) },
+	})
+	if err != nil {
+		t.Fatalf("NewSweeper(2): %v", err)
+	}
+	res2, err := sweeper2.Sweep()
+	if err != nil {
+		t.Fatalf("Sweep 2: %v", err)
+	}
+	if res2.DeletedCount != 2 || res2.SkippedCount != 0 {
+		t.Fatalf("Sweep 2: deleted=%d skipped=%d, want deleted=2 skipped=0", res2.DeletedCount, res2.SkippedCount)
+	}
+
+	// Verify msgAckStarted stayed active while msgAckFinished and msgResolved were updated in archive.
+	stateAfter2 := store.State().Messages
+	if len(stateAfter2) != 1 {
+		t.Fatalf("expected only msgAckStarted remaining active, got %d messages", len(stateAfter2))
+	}
+	if _, ok := stateAfter2[msgAckStarted]; !ok {
+		t.Fatalf("expected msgAckStarted to remain active while in-progress")
+	}
+
+	archivedMsgs, err := archive.ReadPartitionMessages(archiveDir, "2026-07")
+	if err != nil {
+		t.Fatalf("ReadPartitionMessages: %v", err)
+	}
+	byID := make(map[core.MessageId]core.MessageRecord, len(archivedMsgs))
+	for _, m := range archivedMsgs {
+		byID[m.ID] = m
+	}
+	if got := byID[msgAckFinished]; got.AckState != core.AckStateFinished || got.AckNote == nil || *got.AckNote != finishedNote {
+		t.Fatalf("archive did not overwrite stale msgAckFinished copy: %+v", got)
+	}
+	if got := byID[msgResolved]; got.UnreadResolvedNotifiedAt == nil {
+		t.Fatalf("archive did not overwrite stale msgResolved copy: %+v", got)
+	}
+
+	// Once bob completes msgAckStarted, Sweep 3 archives the final finished state cleanly.
+	doneNote := "finished-now"
+	if _, err := store.AckMessage(core.AckMessageInput{
+		CallerSession: bob,
+		MessageID:     msgAckStarted,
+		Status:        core.AckStatusFinished,
+		Note:          &doneNote,
+		Now:           mustTimestampMs(t, sweepNow.Add(2*time.Minute)),
+	}); err != nil {
+		t.Fatalf("AckMessage(finish started): %v", err)
+	}
+	res3, err := sweeper2.Sweep()
+	if err != nil {
+		t.Fatalf("Sweep 3: %v", err)
+	}
+	if res3.DeletedCount != 1 {
+		t.Fatalf("Sweep 3: deleted=%d, want 1", res3.DeletedCount)
+	}
+	if len(store.State().Messages) != 0 {
+		t.Fatalf("expected 0 active messages after Sweep 3, got %d", len(store.State().Messages))
+	}
+	finalArchived, err := archive.ReadPartitionMessages(archiveDir, "2026-07")
+	if err != nil {
+		t.Fatalf("ReadPartitionMessages(final): %v", err)
+	}
+	if len(finalArchived) != 4 {
+		t.Fatalf("expected 4 archived messages, got %d", len(finalArchived))
+	}
+	for _, m := range finalArchived {
+		if m.ID == msgAckStarted && (m.AckState != core.AckStateFinished || m.AckNote == nil || *m.AckNote != doneNote) {
+			t.Fatalf("expected archived msgAckStarted finished with note %q, got %+v", doneNote, m)
+		}
+	}
+}
+
+func TestSweeperAndConcurrentAcksRaceNoLostAcks(t *testing.T) {
+	tmp := t.TempDir()
+	store, err := bbolt.Open(filepath.Join(tmp, "broker.bbolt"), nil)
+	if err != nil {
+		t.Fatalf("bbolt.Open: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	archiveDir := filepath.Join(tmp, "archive")
+	baseTime := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+	alice := mustRegister(t, store, "alice", mustTimestampMs(t, baseTime))
+	bob := mustRegister(t, store, "bob", mustTimestampMs(t, baseTime))
+
+	const totalMsgs = 40
+	ids := make([]core.MessageId, 0, totalMsgs)
+	for i := 0; i < totalMsgs; i++ {
+		stored, sendErr := store.SendMessage(core.SendMessageInput{
+			FromSession: alice,
+			ToSession:   bob,
+			Body:        "race-msg",
+			Now:         mustTimestampMs(t, baseTime.Add(time.Duration(i)*time.Second)),
+		})
+		if sendErr != nil {
+			t.Fatalf("SendMessage(%d): %v", i, sendErr)
+		}
+		ids = append(ids, stored.Message.ID)
+	}
+	if _, err := store.DrainUnread(bob, mustTimestampMs(t, baseTime.Add(time.Minute)), core.DisabledRedeliveryPolicy()); err != nil {
+		t.Fatalf("DrainUnread: %v", err)
+	}
+
+	policy, err := retention.CompilePolicy(retention.PolicySpec{
+		MinAge:            1 * time.Hour,
+		MaxAge:            24 * time.Hour,
+		MaxActiveBytes:    64 << 20,
+		MaxActiveMessages: 50000,
+		TargetRatio:       0.8,
+		Mode:              retention.ModeAny,
+	})
+	if err != nil {
+		t.Fatalf("CompilePolicy: %v", err)
+	}
+	sweepNow := baseTime.Add(48 * time.Hour)
+	sweeper, err := archive.NewSweeper(archive.SweeperOptions{
+		Store:      store,
+		ArchiveDir: archiveDir,
+		Policy:     policy,
+		Now:        func() time.Time { return sweepNow },
+	})
+	if err != nil {
+		t.Fatalf("NewSweeper: %v", err)
+	}
+
+	var ackedMu sync.Mutex
+	ackedIDs := make(map[core.MessageId]struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+		for _, id := range ids {
+			note := "acked-in-race"
+			if _, ackErr := store.AckMessage(core.AckMessageInput{
+				CallerSession: bob,
+				MessageID:     id,
+				Status:        core.AckStatusFinished,
+				Note:          &note,
+				Now:           mustTimestampMs(t, sweepNow),
+			}); ackErr == nil {
+				ackedMu.Lock()
+				ackedIDs[id] = struct{}{}
+				ackedMu.Unlock()
+			}
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 6; i++ {
+			if _, sweepErr := sweeper.Sweep(); sweepErr != nil {
+				t.Errorf("concurrent Sweep(%d): %v", i, sweepErr)
+				return
+			}
+		}
+	}()
+
+	wg.Wait()
+
+	// Final quiescent sweep ensures any skipped concurrently-acked messages are cleanly re-sealed.
+	if _, err := sweeper.Sweep(); err != nil {
+		t.Fatalf("final Sweep: %v", err)
+	}
+	if len(store.State().Messages) != 0 {
+		t.Fatalf("expected 0 active messages after final sweep, got %d", len(store.State().Messages))
+	}
+
+	archived, err := archive.ReadPartitionMessages(archiveDir, "2026-08")
+	if err != nil {
+		t.Fatalf("ReadPartitionMessages: %v", err)
+	}
+	byID := make(map[core.MessageId]core.MessageRecord, len(archived))
+	for _, m := range archived {
+		byID[m.ID] = m
+	}
+	if len(byID) != totalMsgs {
+		t.Fatalf("expected %d archived messages, got %d", totalMsgs, len(byID))
+	}
+	for id := range ackedIDs {
+		got, ok := byID[id]
+		if !ok {
+			t.Fatalf("acked message %s missing from archive", id)
+		}
+		if got.AckState != core.AckStateFinished || got.AckNote == nil || *got.AckNote != "acked-in-race" {
+			t.Fatalf("acked message %s lost ack update in archive: %+v", id, got)
+		}
+	}
+}
+
+func TestStaleManifestCrashRecoveryRebuildsAndFindsNewMessages(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "archive")
+	w := archive.NewWriter(dir)
+
+	makeMsg := func(id int64, day int, body string) core.MessageRecord {
+		ts := mustTimestampMs(t, time.Date(2026, 9, day, 12, 0, 0, 0, time.UTC))
+		status := core.DeliveredStatus(ts)
+		return core.MessageRecord{
+			ID:          mustMessageID(t, id),
+			FromSession: mustSessionID(t, "alice"),
+			ToSession:   mustSessionID(t, "bob"),
+			Body:        body,
+			Status:      status,
+			CreatedAt:   ts,
+			AckState:    core.AckStateUnacked,
+		}
+	}
+
+	// Seal batch 1 (IDs 10, 20) and snapshot its .meta.json bytes.
+	if _, err := w.SealMessages([]core.MessageRecord{
+		makeMsg(10, 1, "first"),
+		makeMsg(20, 2, "second"),
+	}); err != nil {
+		t.Fatalf("SealMessages batch 1: %v", err)
+	}
+	metaPath := archive.ManifestPath(dir, "2026-09")
+	staleMetaBytes, err := os.ReadFile(metaPath)
+	if err != nil {
+		t.Fatalf("ReadFile stale manifest: %v", err)
+	}
+
+	// Seal batch 2 (IDs 30, 40) so 2026-09.ndjson.zst grows on disk.
+	freshManifests, err := w.SealMessages([]core.MessageRecord{
+		makeMsg(30, 10, "third-message-with-distinct-payload"),
+		makeMsg(40, 15, "fourth-message-with-distinct-payload"),
+	})
+	if err != nil {
+		t.Fatalf("SealMessages batch 2: %v", err)
+	}
+	want := freshManifests[0]
+
+	// Simulate crash between os.Rename(partTmp, partPath) and os.Rename(metaTmp, metaPath):
+	// disk has new 2026-09.ndjson.zst alongside stale batch-1 2026-09.meta.json.
+	if err := os.WriteFile(metaPath, staleMetaBytes, 0o600); err != nil {
+		t.Fatalf("restore stale manifest: %v", err)
+	}
+
+	rebuilt, err := archive.ReadManifest(dir, "2026-09")
+	if err != nil {
+		t.Fatalf("ReadManifest(stale): %v", err)
+	}
+	if rebuilt != want {
+		t.Fatalf("rebuilt manifest mismatch:\n got: %+v\nwant: %+v", rebuilt, want)
+	}
+
+	// Also verify corrupt/truncated .meta.json triggers clean automatic rebuild.
+	if err := os.WriteFile(metaPath, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatalf("write corrupt manifest: %v", err)
+	}
+	rebuiltCorrupt, err := archive.ReadManifest(dir, "2026-09")
+	if err != nil {
+		t.Fatalf("ReadManifest(corrupt): %v", err)
+	}
+	if rebuiltCorrupt != want {
+		t.Fatalf("rebuilt manifest after corruption mismatch:\n got: %+v\nwant: %+v", rebuiltCorrupt, want)
+	}
+
+	// Verify the healed manifest was persisted back to disk.
+	listed, err := archive.ListPartitions(dir)
+	if err != nil || len(listed) != 1 || listed[0] != want {
+		t.Fatalf("ListPartitions after heal: listed=%+v err=%v want=%+v", listed, err, want)
+	}
+}
+
+func TestParallelArchiveTempFileIsolation(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "archive")
+
+	// 1. Concurrent WriteManifestAtomic and ReadManifest rebuilds on the SAME month
+	// must never collide on hardcoded .tmp paths.
+	w := archive.NewWriter(dir)
+	ts := mustTimestampMs(t, time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC))
+	manifests, err := w.SealMessages([]core.MessageRecord{{
+		ID:          mustMessageID(t, 1),
+		FromSession: mustSessionID(t, "alice"),
+		ToSession:   mustSessionID(t, "bob"),
+		Body:        "parallel-manifest-test",
+		Status:      core.DeliveredStatus(ts),
+		CreatedAt:   ts,
+		AckState:    core.AckStateUnacked,
+	}})
+	if err != nil {
+		t.Fatalf("initial SealMessages: %v", err)
+	}
+	wantManifest := manifests[0]
+	if err := os.Remove(archive.ManifestPath(dir, "2026-10")); err != nil {
+		t.Fatalf("Remove manifest: %v", err)
+	}
+
+	const workers = 16
+	errCh := make(chan error, workers*2)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			if idx%2 == 0 {
+				if writeErr := archive.WriteManifestAtomic(dir, wantManifest); writeErr != nil {
+					errCh <- writeErr
+				}
+				return
+			}
+			got, readErr := archive.ReadManifest(dir, "2026-10")
+			if readErr != nil {
+				errCh <- readErr
+				return
+			}
+			if got != wantManifest {
+				errCh <- errors.New("concurrent ReadManifest returned mismatched manifest")
+			}
+		}(i)
+	}
+
+	// 2. Concurrent separate Writers sealing distinct monthly partitions in parallel.
+	for m := 1; m <= 6; m++ {
+		wg.Add(1)
+		go func(monthNum int) {
+			defer wg.Done()
+			mts := mustTimestampMs(t, time.Date(2025, time.Month(monthNum), 10, 0, 0, 0, 0, time.UTC))
+			writer := archive.NewWriter(dir)
+			if _, sealErr := writer.SealMessages([]core.MessageRecord{{
+				ID:          mustMessageID(t, int64(100+monthNum)),
+				FromSession: mustSessionID(t, "alice"),
+				ToSession:   mustSessionID(t, "bob"),
+				Body:        "parallel-writer-month",
+				Status:      core.DeliveredStatus(mts),
+				CreatedAt:   mts,
+				AckState:    core.AckStateUnacked,
+			}}); sealErr != nil {
+				errCh <- sealErr
+			}
+		}(m)
+	}
+
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		t.Fatalf("parallel archive temp-file error: %v", e)
+	}
+
+	// Verify zero stray .tmp files remain in archive directory.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".tmp") {
+			t.Fatalf("stray temp file left in archive dir: %s", entry.Name())
+		}
+	}
+}
+
+func TestSweeperWatermarkUsesLogicalPayloadBytesNotFreelistBloat(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "broker.bbolt")
+	archiveDir := filepath.Join(tmp, "archive")
+
+	store, err := bbolt.Open(dbPath, nil)
+	if err != nil {
+		t.Fatalf("bbolt.Open: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	baseTime := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	alice := mustRegister(t, store, "alice", mustTimestampMs(t, baseTime))
+	bob := mustRegister(t, store, "bob", mustTimestampMs(t, baseTime))
+
+	// Inflate bbolt on-disk file size (>512 KiB) and then archive/delete without compacting
+	// so the file retains >512 KiB of freelist pages while logical active payload is 0.
+	largeBody := strings.Repeat("freelist-bloat-payload-", 360)
+	for i := 0; i < 64; i++ {
+		if _, err := store.SendMessage(core.SendMessageInput{
+			FromSession: alice,
+			ToSession:   bob,
+			Body:        largeBody,
+			Now:         mustTimestampMs(t, baseTime.Add(time.Duration(i)*time.Second)),
+		}); err != nil {
+			t.Fatalf("SendMessage(bloat %d): %v", i, err)
+		}
+	}
+	if _, err := store.DrainUnread(bob, mustTimestampMs(t, baseTime.Add(5*time.Minute)), core.DisabledRedeliveryPolicy()); err != nil {
+		t.Fatalf("DrainUnread(bloat): %v", err)
+	}
+
+	purgePolicy, err := retention.CompilePolicy(retention.PolicySpec{
+		MinAge:            1 * time.Hour,
+		MaxAge:            24 * time.Hour,
+		MaxActiveBytes:    64 << 20,
+		MaxActiveMessages: 50000,
+		TargetRatio:       0.8,
+		Mode:              retention.ModeAny,
+	})
+	if err != nil {
+		t.Fatalf("CompilePolicy(purge): %v", err)
+	}
+	purgeSweeper, err := archive.NewSweeper(archive.SweeperOptions{
+		Store:               store,
+		ArchiveDir:          archiveDir,
+		Policy:              purgePolicy,
+		CompactAfterArchive: false,
+		Now:                 func() time.Time { return baseTime.Add(48 * time.Hour) },
+	})
+	if err != nil {
+		t.Fatalf("NewSweeper(purge): %v", err)
+	}
+	purgeRes, err := purgeSweeper.Sweep()
+	if err != nil || purgeRes.DeletedCount != 64 {
+		t.Fatalf("initial purge sweep: res=%+v err=%v", purgeRes, err)
+	}
+	bloatedFileSize, err := store.FileSize()
+	if err != nil {
+		t.Fatalf("FileSize: %v", err)
+	}
+	if bloatedFileSize < 256<<10 {
+		t.Fatalf("expected bloated bbolt file >= 256 KiB, got %d", bloatedFileSize)
+	}
+
+	// Insert 3 small delivered messages (~1 KiB total logical payload) that are >= MinAge (1h)
+	// but < MaxAge (30d). Because MaxActiveBytes is 10 KiB (far below the >512 KiB file size,
+	// yet well above ~1 KiB logical payload), zero messages should be archived.
+	recentTime := baseTime.Add(49 * time.Hour)
+	for i := 0; i < 3; i++ {
+		if _, err := store.SendMessage(core.SendMessageInput{
+			FromSession: alice,
+			ToSession:   bob,
+			Body:        "small-active-msg",
+			Now:         mustTimestampMs(t, recentTime.Add(time.Duration(i)*time.Minute)),
+		}); err != nil {
+			t.Fatalf("SendMessage(small %d): %v", i, err)
+		}
+	}
+	if _, err := store.DrainUnread(bob, mustTimestampMs(t, recentTime.Add(10*time.Minute)), core.DisabledRedeliveryPolicy()); err != nil {
+		t.Fatalf("DrainUnread(small): %v", err)
+	}
+
+	watermarkPolicy, err := retention.CompilePolicy(retention.PolicySpec{
+		MinAge:            1 * time.Hour,
+		MaxAge:            30 * 24 * time.Hour,
+		MaxActiveBytes:    10_000,
+		MaxActiveMessages: 50000,
+		TargetRatio:       0.5, // target = 5,000 logical bytes
+		Mode:              retention.ModeAny,
+	})
+	if err != nil {
+		t.Fatalf("CompilePolicy(watermark): %v", err)
+	}
+	watermarkSweeper, err := archive.NewSweeper(archive.SweeperOptions{
+		Store:               store,
+		ArchiveDir:          archiveDir,
+		Policy:              watermarkPolicy,
+		CompactAfterArchive: false,
+		Now:                 func() time.Time { return recentTime.Add(24 * time.Hour) },
+	})
+	if err != nil {
+		t.Fatalf("NewSweeper(watermark): %v", err)
+	}
+
+	resNoPressure, err := watermarkSweeper.Sweep()
+	if err != nil {
+		t.Fatalf("Sweep(under logical watermark): %v", err)
+	}
+	if resNoPressure.ArchivedCount != 0 || resNoPressure.DeletedCount != 0 {
+		t.Fatalf("freelist bloat falsely triggered archival: archived=%d deleted=%d fileSize=%d",
+			resNoPressure.ArchivedCount, resNoPressure.DeletedCount, bloatedFileSize)
+	}
+	if got := len(store.State().Messages); got != 3 {
+		t.Fatalf("expected all 3 small messages retained, got %d", got)
+	}
+
+	// Now push logical payload genuinely above 10,000 bytes (4 x ~3,500 B => ~15 KiB)
+	// and verify the sweeper drains only until logical remaining bytes <= 5,000, keeping
+	// the newest active messages intact.
+	mediumBody := strings.Repeat("x", 3200)
+	for i := 0; i < 4; i++ {
+		if _, err := store.SendMessage(core.SendMessageInput{
+			FromSession: alice,
+			ToSession:   bob,
+			Body:        mediumBody,
+			Now:         mustTimestampMs(t, recentTime.Add(time.Duration(20+i)*time.Minute)),
+		}); err != nil {
+			t.Fatalf("SendMessage(medium %d): %v", i, err)
+		}
+	}
+	if _, err := store.DrainUnread(bob, mustTimestampMs(t, recentTime.Add(30*time.Minute)), core.DisabledRedeliveryPolicy()); err != nil {
+		t.Fatalf("DrainUnread(medium): %v", err)
+	}
+
+	resPressured, err := watermarkSweeper.Sweep()
+	if err != nil {
+		t.Fatalf("Sweep(over logical watermark): %v", err)
+	}
+	if resPressured.DeletedCount == 0 {
+		t.Fatalf("expected logical byte pressure to archive oldest messages")
+	}
+	if resPressured.Plan.RemainingBytes > 5_000 {
+		t.Fatalf("expected logical remaining bytes <= 5000, got %d", resPressured.Plan.RemainingBytes)
+	}
+	if got := len(store.State().Messages); got == 0 {
+		t.Fatalf("expected newest active messages below target_ratio to remain in bbolt, got 0")
 	}
 }

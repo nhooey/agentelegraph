@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"slices"
+	"sync"
 
 	"github.com/klauspost/compress/zstd"
 
@@ -25,6 +26,7 @@ var ErrStopIteration = errors.New("stop partition iteration")
 // Writer seals terminal broker messages into monthly zstd-compressed NDJSON partitions
 // with companion YYYY-MM.meta.json sidecar manifests.
 type Writer struct {
+	mu    sync.Mutex
 	dir   string
 	level zstd.EncoderLevel
 }
@@ -49,6 +51,8 @@ func (w *Writer) SealMessages(messages []core.MessageRecord) ([]PartitionManifes
 	if len(messages) == 0 {
 		return nil, nil
 	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if err := ensureOwnerOnlyDir(w.dir); err != nil {
 		return nil, storage.NewIoError(w.dir, err)
 	}
@@ -91,21 +95,21 @@ func (w *Writer) sealMonth(month string, incoming []core.MessageRecord) (Partiti
 	archivedIncoming = deduplicateSorted(archivedIncoming)
 
 	partPath := PartitionPath(w.dir, month)
-	partTmpPath := partPath + ".tmp"
 	metaPath := ManifestPath(w.dir, month)
-	metaTmpPath := metaPath + ".tmp"
 
-	tmpFile, err := os.OpenFile(partTmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, archiveFileMode)
+	tmpFile, err := os.CreateTemp(w.dir, "."+month+PartitionFileExt+".*.tmp")
 	if err != nil {
-		return PartitionManifest{}, storage.NewIoError(partTmpPath, err)
+		return PartitionManifest{}, storage.NewIoError(w.dir, err)
 	}
+	partTmpPath := tmpFile.Name()
+	var metaTmpPath string
 	cleanupPartTmp := true
 	cleanupMetaTmp := false
 	defer func() {
-		if cleanupPartTmp {
+		if cleanupPartTmp && partTmpPath != "" {
 			_ = os.Remove(partTmpPath)
 		}
-		if cleanupMetaTmp {
+		if cleanupMetaTmp && metaTmpPath != "" {
 			_ = os.Remove(metaTmpPath)
 		}
 	}()
@@ -160,7 +164,9 @@ func (w *Writer) sealMonth(month string, incoming []core.MessageRecord) (Partiti
 			incomingIdx++
 		}
 		if incomingIdx < len(archivedIncoming) && archivedIncoming[incomingIdx].MessageID == existing.MessageID {
+			rec := archivedIncoming[incomingIdx]
 			incomingIdx++
+			return writeRecord(rec)
 		}
 		return writeRecord(existing)
 	})
@@ -199,10 +205,11 @@ func (w *Writer) sealMonth(month string, incoming []core.MessageRecord) (Partiti
 	if err != nil {
 		return PartitionManifest{}, err
 	}
-	cleanupMetaTmp = true
-	if err := writeTempFileAndSync(metaTmpPath, metaRaw); err != nil {
-		return PartitionManifest{}, storage.NewIoError(metaTmpPath, err)
+	metaTmpPath, err = writeTempFileAndSync(w.dir, "."+month+ManifestFileExt+".*.tmp", metaRaw)
+	if err != nil {
+		return PartitionManifest{}, err
 	}
+	cleanupMetaTmp = true
 
 	if err := os.Rename(partTmpPath, partPath); err != nil {
 		return PartitionManifest{}, storage.NewIoError(partPath, err)

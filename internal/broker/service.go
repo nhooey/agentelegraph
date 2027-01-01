@@ -18,6 +18,14 @@ import (
 	"github.com/nhooey/agentelegraph/internal/storage"
 )
 
+type unlockedArchiveIOStore interface {
+	WithUnlockedArchiveIO(runUnlocked func(fn func() error) error) storage.BrokerStore
+}
+
+type stateFilteredMessageLister interface {
+	ListMessagesByState(q core.MessageHistoryQuery, states []core.DeliveryState, includeArchive *bool) ([]core.MessageRecord, error)
+}
+
 // BrokerService coordinates storage, in-process wakeups, multi-driver push channels,
 // argv-only wake_command execution, alert sweeps, and CloudEvents event dispatch.
 type BrokerService struct {
@@ -185,6 +193,9 @@ func NewBrokerService(store storage.BrokerStore, opts BrokerOptions) *BrokerServ
 		shutdownCtx:                 shutdownCtx,
 		shutdownCancel:              shutdownCancel,
 	}
+	if unlockedStore, ok := store.(unlockedArchiveIOStore); ok {
+		svc.store = unlockedStore.WithUnlockedArchiveIO(svc.runWithoutStoreLock)
+	}
 	svc.wakeRunner = NewWakeRunner(
 		shutdownCtx,
 		opts.WakeExecutor,
@@ -257,6 +268,21 @@ func (s *BrokerService) ActiveListeners() map[core.SessionId]struct{} {
 		listeners[sid] = struct{}{}
 	}
 	return listeners
+}
+
+func (s *BrokerService) runWithoutStoreLock(fn func() error) error {
+	s.storeMu.Unlock()
+	defer s.storeMu.Lock()
+	return fn()
+}
+
+func (s *BrokerService) listPendingMessages(q core.MessageHistoryQuery) ([]core.MessageRecord, error) {
+	s.storeMu.Lock()
+	defer s.storeMu.Unlock()
+	if lister, ok := s.store.(stateFilteredMessageLister); ok {
+		return lister.ListMessagesByState(q, []core.DeliveryState{core.DeliveryStatePending}, nil)
+	}
+	return s.store.ListMessages(q)
 }
 
 func (s *BrokerService) redeliveryPolicy() core.RedeliveryPolicy {

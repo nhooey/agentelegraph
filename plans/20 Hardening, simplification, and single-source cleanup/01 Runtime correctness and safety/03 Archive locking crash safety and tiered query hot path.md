@@ -1,16 +1,18 @@
 ---
-state: approved
+state: implemented
 touches:
   - internal/storage/archive/sweeper.go
   - internal/storage/archive/writer.go
   - internal/storage/archive/manifest.go
   - internal/storage/archive/archive_test.go
+  - internal/storage/bbolt/maintenance.go
   - internal/core/retention/evaluator.go
-  - internal/core/retention/retention_test.go
+  - internal/core/retention/evaluator_test.go
   - internal/storage/tiered/tiered.go
   - internal/storage/tiered/tiered_test.go
   - internal/broker/send_delivery.go
   - internal/broker/service.go
+  - internal/broker/tiered_hotpath_test.go
 observed-commit: d4dd0e8
 ---
 

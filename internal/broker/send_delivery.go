@@ -269,14 +269,12 @@ func (s *BrokerService) awaitScopedReply(
 			if s.channels.HasSubscriber(msg.FromSession) {
 				expectedThread := core.NormalizeOptionalText(msg.ThreadID)
 				peer := msg.ToSession
-				s.storeMu.Lock()
-				candidates, err := s.store.ListMessages(core.MessageHistoryQuery{
+				candidates, err := s.listPendingMessages(core.MessageHistoryQuery{
 					CallerSession: msg.FromSession,
 					Peer:          &peer,
 					ThreadID:      expectedThread,
 					Limit:         core.MaxHistoryLimit,
 				})
-				s.storeMu.Unlock()
 				if err == nil {
 					var unclaimed []core.MessageRecord
 					for _, c := range candidates {
