@@ -95,6 +95,9 @@
         "group_by": {
           "type": "string"
         },
+        "include_archive": {
+          "type": "boolean"
+        },
         "include_body": {
           "type": "boolean"
         },

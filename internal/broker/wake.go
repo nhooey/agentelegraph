@@ -46,8 +46,11 @@ const (
 )
 
 var alwaysScrubbedWakeEnvVars = []string{
+	"CLAUDECODE",
 	"CLAUDE_SESSION_ID",
+	"GROK_SESSION_ID",
 	"AGENTELEGRAPH_SESSION_SECRET",
+	"AGENTELEGRAPH_ADMIN_TOKEN",
 	EnvWakeSessionID,
 	EnvWakeMessageID,
 	EnvWakeFromSession,
@@ -56,6 +59,45 @@ var alwaysScrubbedWakeEnvVars = []string{
 	EnvWakePort,
 	EnvServerHostOverride,
 	EnvServerPortOverride,
+}
+
+var alwaysScrubbedWakeEnvPrefixes = []string{
+	"ANTIGRAVITY_",
+	"TMUX",
+}
+
+func shouldScrubWakeEnvKey(key string, scrubSet map[string]struct{}) bool {
+	if _, ok := scrubSet[key]; ok {
+		return true
+	}
+	for _, prefix := range alwaysScrubbedWakeEnvPrefixes {
+		if strings.HasPrefix(key, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func filterWakeEnv(baseEnv []string, req WakeRequest) []string {
+	scrubSet := make(map[string]struct{}, len(alwaysScrubbedWakeEnvVars)+len(req.ScrubEnvVars))
+	for _, k := range alwaysScrubbedWakeEnvVars {
+		scrubSet[k] = struct{}{}
+	}
+	for _, k := range req.ScrubEnvVars {
+		scrubSet[k] = struct{}{}
+	}
+	filteredEnv := make([]string, 0, len(baseEnv)+8)
+	for _, kv := range baseEnv {
+		key, _, _ := strings.Cut(kv, "=")
+		if shouldScrubWakeEnvKey(key, scrubSet) {
+			continue
+		}
+		filteredEnv = append(filteredEnv, kv)
+	}
+	for _, pair := range req.EnvVars() {
+		filteredEnv = append(filteredEnv, pair.Key+"="+pair.Value)
+	}
+	return filteredEnv
 }
 
 // ResolvedWakeConfig holds startup-resolved wake command settings for a static identity.
@@ -225,6 +267,10 @@ func CooldownRemaining(lastTriggeredAt *core.TimestampMs, cooldownSeconds uint64
 	if remainingMs <= 0 {
 		return 0
 	}
+	const maxDurationMs = int64(math.MaxInt64) / int64(time.Millisecond)
+	if remainingMs >= maxDurationMs {
+		return time.Duration(math.MaxInt64)
+	}
 	return time.Duration(remainingMs) * time.Millisecond
 }
 
@@ -289,7 +335,7 @@ func EvaluateWakeEligibility(
 			ThreadID:    SanitizeWakeEnvThreadID(msg.ThreadID),
 			Command:     cmdCopy,
 			WorkingDir:  cloneStrPtr(wakeConfig.WorkingDir),
-			Timeout:     time.Duration(wakeConfig.TimeoutSeconds) * time.Second,
+			Timeout:     saturatingDurationSeconds(wakeConfig.TimeoutSeconds),
 			Endpoint:    epCopy,
 		},
 	}
@@ -374,26 +420,7 @@ func (ProcessWakeExecutor) Execute(ctx context.Context, req WakeRequest) WakeExe
 		cmd.Dir = *req.WorkingDir
 	}
 
-	scrubSet := make(map[string]struct{}, len(alwaysScrubbedWakeEnvVars)+len(req.ScrubEnvVars))
-	for _, k := range alwaysScrubbedWakeEnvVars {
-		scrubSet[k] = struct{}{}
-	}
-	for _, k := range req.ScrubEnvVars {
-		scrubSet[k] = struct{}{}
-	}
-	baseEnv := os.Environ()
-	filteredEnv := make([]string, 0, len(baseEnv)+8)
-	for _, kv := range baseEnv {
-		key, _, _ := strings.Cut(kv, "=")
-		if _, scrub := scrubSet[key]; scrub {
-			continue
-		}
-		filteredEnv = append(filteredEnv, kv)
-	}
-	for _, pair := range req.EnvVars() {
-		filteredEnv = append(filteredEnv, pair.Key+"="+pair.Value)
-	}
-	cmd.Env = filteredEnv
+	cmd.Env = filterWakeEnv(os.Environ(), req)
 
 	if err := cmd.Start(); err != nil {
 		return WakeExecutionOutcome{
@@ -599,12 +626,15 @@ func (r *WakeRunner) launchWakeTask(req WakeRequest) {
 func (r *WakeRunner) launchCooldownTimer(sessionID core.SessionId, delay time.Duration) {
 	go func() {
 		defer r.allWG.Done()
+		cleared := false
 		defer func() {
-			r.mu.Lock()
-			if st, ok := r.states[sessionID]; ok {
-				st.TimerScheduled = false
+			if !cleared {
+				r.mu.Lock()
+				if st, ok := r.states[sessionID]; ok {
+					st.TimerScheduled = false
+				}
+				r.mu.Unlock()
 			}
-			r.mu.Unlock()
 		}()
 		if delay > 0 {
 			timer := time.NewTimer(delay)
@@ -615,17 +645,27 @@ func (r *WakeRunner) launchCooldownTimer(sessionID core.SessionId, delay time.Du
 			case <-timer.C:
 			}
 		}
+		r.mu.Lock()
+		if st, ok := r.states[sessionID]; ok {
+			st.TimerScheduled = false
+		}
+		cleared = true
+		r.mu.Unlock()
+
 		r.maybeDispatchFollowup(sessionID)
 	}()
 }
 
 func (r *WakeRunner) runWakeTask(req WakeRequest) {
+	cleared := false
 	defer func() {
-		r.mu.Lock()
-		if st, ok := r.states[req.SessionID]; ok {
-			st.InFlight = false
+		if !cleared {
+			r.mu.Lock()
+			if st, ok := r.states[req.SessionID]; ok {
+				st.InFlight = false
+			}
+			r.mu.Unlock()
 		}
-		r.mu.Unlock()
 	}()
 
 	outcome := r.executor.Execute(r.ctx, req)
@@ -640,6 +680,7 @@ func (r *WakeRunner) runWakeTask(req WakeRequest) {
 	if st, ok := r.states[req.SessionID]; ok {
 		st.InFlight = false
 	}
+	cleared = true
 	r.mu.Unlock()
 
 	r.maybeDispatchFollowup(req.SessionID)

@@ -43,6 +43,11 @@ func (s *BrokerService) processDueAlertsOfKind(
 	totalEnqueued := 0
 	ttlSeconds := s.sessionsConfig.TTLSeconds
 
+	type enqueuedAlert struct {
+		alert    core.MessageRecord
+		original *core.MessageRecord
+	}
+
 	for {
 		activeListeners := s.ActiveListeners()
 		s.storeMu.Lock()
@@ -52,6 +57,23 @@ func (s *BrokerService) processDueAlertsOfKind(
 			SessionTTLSeconds: ttlSeconds,
 			ActiveListeners:   activeListeners,
 		})
+		var enqueued []enqueuedAlert
+		if err == nil && len(outcome.Enqueued) > 0 {
+			enqueued = make([]enqueuedAlert, 0, len(outcome.Enqueued))
+			for _, alertMsg := range outcome.Enqueued {
+				var orig *core.MessageRecord
+				if origID, ok := alertOriginalMessageID(kind, alertMsg.Metadata); ok {
+					if rec, getErr := s.store.GetMessage(alertMsg.ToSession, origID); getErr == nil {
+						cp := rec.Clone()
+						orig = &cp
+					}
+				}
+				enqueued = append(enqueued, enqueuedAlert{
+					alert:    alertMsg,
+					original: orig,
+				})
+			}
+		}
 		s.storeMu.Unlock()
 		if err != nil {
 			return totalEnqueued, wrapError(err)
@@ -68,9 +90,9 @@ func (s *BrokerService) processDueAlertsOfKind(
 			)
 		}
 
-		for _, alertMsg := range outcome.Enqueued {
-			s.emitAlertEvent(ctx, kind, alertMsg)
-			s.notifyLocalArrival(ctx, alertMsg, LocalArrivalContext{
+		for _, item := range enqueued {
+			s.emitAlertEvent(ctx, kind, item.alert, item.original, now)
+			s.notifyLocalArrival(ctx, item.alert, LocalArrivalContext{
 				Deduplicated:           false,
 				HadMatchingWaiter:      false,
 				RecipientLastSeenAt:    now,
@@ -80,7 +102,7 @@ func (s *BrokerService) processDueAlertsOfKind(
 			})
 		}
 
-		totalEnqueued += len(outcome.Enqueued)
+		totalEnqueued += len(enqueued)
 		if outcome.ClaimedCount < batchLimit {
 			break
 		}
@@ -89,24 +111,74 @@ func (s *BrokerService) processDueAlertsOfKind(
 	return totalEnqueued, nil
 }
 
-func (s *BrokerService) emitAlertEvent(ctx context.Context, kind alerts.AlertSweepKind, alertMsg core.MessageRecord) {
+func alertOriginalMessageID(kind alerts.AlertSweepKind, metadata map[string]string) (core.MessageId, bool) {
+	switch kind {
+	case alerts.AlertSweepUnreadTimeout:
+		if meta, ok := alerts.ParseUnreadTimeoutAlertMeta(metadata); ok {
+			return meta.OriginalMessageID, true
+		}
+	case alerts.AlertSweepAckExpiry:
+		if meta, ok := alerts.ParseAckTimeoutAlertMeta(metadata); ok {
+			return meta.OriginalMessageID, true
+		}
+	}
+	return core.MessageId{}, false
+}
+
+func (s *BrokerService) emitAlertEvent(
+	ctx context.Context,
+	kind alerts.AlertSweepKind,
+	alertMsg core.MessageRecord,
+	original *core.MessageRecord,
+	now core.TimestampMs,
+) {
 	switch kind {
 	case alerts.AlertSweepUnreadTimeout:
 		if meta, ok := alerts.ParseUnreadTimeoutAlertMeta(alertMsg.Metadata); ok {
-			notifyAfter := max(meta.WaitedSeconds, 1)
+			var notifyAfter uint64
+			if original != nil && original.UnreadAlertAt != nil {
+				notifyAfter = core.ElapsedMsSince(*original.UnreadAlertAt, original.CreatedAt) / 1_000
+			}
+			if notifyAfter == 0 {
+				notifyAfter = s.messagesConfig.DefaultUnreadAlertAfterSeconds
+			}
+			if notifyAfter == 0 {
+				notifyAfter = max(meta.WaitedSeconds, 1)
+			}
+			ageMs := meta.WaitedSeconds * 1_000
+			if original != nil {
+				ageMs = core.ElapsedMsSince(now, original.CreatedAt)
+			}
 			env, err := s.eventBuilder.AlertUnreadTimeout(eventlog.AlertUnreadTimeoutData{
 				MessageID:          meta.OriginalMessageID.Int64(),
 				FromSession:        alertMsg.ToSession.String(),
 				ToSession:          meta.OriginalToSession.String(),
 				ThreadID:           cloneStrPtr(alertMsg.ThreadID),
 				NotifyAfterSeconds: notifyAfter,
-				AgeMs:              meta.WaitedSeconds * 1_000,
+				AgeMs:              ageMs,
 			})
 			s.emitEnvelope(ctx, env, err)
 		}
 	case alerts.AlertSweepAckExpiry:
 		if meta, ok := alerts.ParseAckTimeoutAlertMeta(alertMsg.Metadata); ok {
-			ackTimeout := max(meta.WaitedSeconds, 1)
+			var ackTimeout uint64
+			if original != nil && original.AckTimeoutSeconds != nil {
+				ackTimeout = *original.AckTimeoutSeconds
+			}
+			if ackTimeout == 0 {
+				ackTimeout = s.messagesConfig.DefaultAckTimeoutSeconds
+			}
+			if ackTimeout == 0 {
+				ackTimeout = max(meta.WaitedSeconds, 1)
+			}
+			var deliveryAttempt uint32 = 1
+			redeliveryEligible := false
+			if original != nil {
+				if original.DeliveryAttempts > 0 {
+					deliveryAttempt = original.DeliveryAttempts
+				}
+				redeliveryEligible = s.redeliveryPolicy().ShouldRequeue(*original, now)
+			}
 			env, err := s.eventBuilder.AlertAckExpiry(eventlog.AlertAckExpiryData{
 				MessageID:          meta.OriginalMessageID.Int64(),
 				FromSession:        alertMsg.ToSession.String(),
@@ -114,8 +186,8 @@ func (s *BrokerService) emitAlertEvent(ctx context.Context, kind alerts.AlertSwe
 				ThreadID:           cloneStrPtr(alertMsg.ThreadID),
 				AckState:           string(meta.AckState),
 				AckTimeoutSeconds:  ackTimeout,
-				DeliveryAttempt:    1,
-				RedeliveryEligible: false,
+				DeliveryAttempt:    deliveryAttempt,
+				RedeliveryEligible: redeliveryEligible,
 			})
 			s.emitEnvelope(ctx, env, err)
 		}

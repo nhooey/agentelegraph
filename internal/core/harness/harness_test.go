@@ -107,3 +107,52 @@ func TestLaunchArgAssemblyAndPromptInjection(t *testing.T) {
 		t.Fatalf("unexpected codex hint launch args: %v", codexHintArgs)
 	}
 }
+
+func TestVendorAliasParityBetweenCoreAndHarness(t *testing.T) {
+	coreAliases := core.CanonicalVendorAliases()
+	if len(coreAliases) == 0 {
+		t.Fatalf("core.CanonicalVendorAliases returned empty map")
+	}
+
+	// 1. Every alias in core.CanonicalVendorAliases must resolve identically via harness.Parse and core.ParseClientVendor.
+	for alias, canonical := range coreAliases {
+		parsedVendor, err := core.ParseClientVendor(alias)
+		if err != nil {
+			t.Fatalf("core.ParseClientVendor(%q): %v", alias, err)
+		}
+		if parsedVendor.String() != canonical {
+			t.Fatalf("core.ParseClientVendor(%q) = %q, want %q", alias, parsedVendor.String(), canonical)
+		}
+		adapter, ok := harness.LookupByAlias(alias)
+		if !ok {
+			t.Fatalf("harness.LookupByAlias(%q) failed for core canonical alias -> %q", alias, canonical)
+		}
+		if adapter.CanonicalVendorLabel != canonical {
+			t.Fatalf("harness.LookupByAlias(%q).CanonicalVendorLabel = %q, want %q", alias, adapter.CanonicalVendorLabel, canonical)
+		}
+	}
+
+	// 2. Every alias declared on every harness Adapter must appear in core.CanonicalVendorAliases with matching canonical label.
+	for _, adapter := range harness.All() {
+		if len(adapter.Aliases) == 0 {
+			t.Fatalf("harness %s has no aliases", adapter.Harness)
+		}
+		for _, alias := range adapter.Aliases {
+			wantCanonical, ok := coreAliases[alias]
+			if !ok {
+				t.Fatalf("harness %s alias %q missing from core.CanonicalVendorAliases", adapter.Harness, alias)
+			}
+			if wantCanonical != adapter.CanonicalVendorLabel {
+				t.Fatalf("core.CanonicalVendorAliases[%q] = %q, want %q", alias, wantCanonical, adapter.CanonicalVendorLabel)
+			}
+		}
+	}
+
+	// 3. Explicit regression check: "claude_code" resolves to ClaudeCode's programmatic capability (never SkillEcho).
+	if h, ok := harness.Parse("claude_code"); !ok || h != harness.HarnessClaudeCode {
+		t.Fatalf("harness.Parse(%q) = (%q, %v), want (%q, true)", "claude_code", h, ok, harness.HarnessClaudeCode)
+	}
+	if capClaude := harness.DisplayCapabilityForRawVendor("claude_code"); capClaude != display.DisplayCapabilityProgrammaticChannelAndHook {
+		t.Fatalf("DisplayCapabilityForRawVendor(%q) = %s, want %s", "claude_code", capClaude, display.DisplayCapabilityProgrammaticChannelAndHook)
+	}
+}

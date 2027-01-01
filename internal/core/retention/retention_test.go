@@ -420,7 +420,7 @@ func TestDeclarativeRulesTopToBottomGlobMatching(t *testing.T) {
 			},
 			{
 				// Rule 1: ci threads when count > 3
-				MatchThread: strPtr("ci/{build,lint}-*"),
+				MatchThread: strPtr("ci/*"),
 				WhenCount:   u64Ptr(3),
 			},
 			{

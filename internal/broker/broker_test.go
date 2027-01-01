@@ -2,8 +2,12 @@ package broker
 
 import (
 	"context"
+	"encoding/json"
+	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -918,4 +922,457 @@ func TestWakeRunnerConcurrentMaybeWakeAndShutdown(t *testing.T) {
 		}
 		producers.Wait()
 	}
+}
+
+func TestWakeRunnerFollowupPreservesSingleFlightInFlight(t *testing.T) {
+	now, err := core.NewTimestampMs(1_700_000_000_000)
+	if err != nil {
+		t.Fatalf("NewTimestampMs: %v", err)
+	}
+	sid := mustSessionID(t, "sf-bot")
+	from := mustSessionID(t, "alice")
+	mid1, _ := core.NewMessageId(1)
+	mid2, _ := core.NewMessageId(2)
+	mid3, _ := core.NewMessageId(3)
+
+	var concurrent atomic.Int32
+	var maxConcurrent atomic.Int32
+	var totalRuns atomic.Int32
+
+	wake1Started := make(chan struct{})
+	wake1Release := make(chan struct{})
+	wake2Started := make(chan struct{})
+	wake2Release := make(chan struct{})
+
+	runner := NewWakeRunner(
+		context.Background(),
+		WakeExecutorFunc(func(ctx context.Context, _ WakeRequest) WakeExecutionOutcome {
+			cur := concurrent.Add(1)
+			defer concurrent.Add(-1)
+			for {
+				prev := maxConcurrent.Load()
+				if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			run := totalRuns.Add(1)
+			switch run {
+			case 1:
+				close(wake1Started)
+				select {
+				case <-wake1Release:
+				case <-ctx.Done():
+					return WakeExecutionOutcome{Kind: WakeOutcomeCancelled}
+				}
+			case 2:
+				close(wake2Started)
+				select {
+				case <-wake2Release:
+				case <-ctx.Done():
+					return WakeExecutionOutcome{Kind: WakeOutcomeCancelled}
+				}
+			}
+			code := 0
+			return WakeExecutionOutcome{Kind: WakeOutcomeExited, ExitCode: &code}
+		}),
+		nil,
+		nil,
+		nil,
+	)
+	defer func() { _ = runner.Shutdown(context.Background()) }()
+
+	wakeCfg := &ResolvedWakeConfig{
+		Command:         []string{"/usr/bin/true"},
+		CooldownSeconds: 0,
+		TimeoutSeconds:  5,
+	}
+
+	makeMsg := func(id core.MessageId) core.MessageRecord {
+		return core.MessageRecord{
+			ID:          id,
+			FromSession: from,
+			ToSession:   sid,
+			Body:        "ping",
+			Status:      core.PendingStatus(),
+			CreatedAt:   now,
+		}
+	}
+
+	if st := runner.MaybeWake(makeMsg(mid1), wakeCfg, false, now); !st.Triggered {
+		t.Fatalf("expected wake 1 to trigger, got %+v", st)
+	}
+	<-wake1Started
+
+	// Enqueue follow-up while wake 1 is still running.
+	if st := runner.MaybeWake(makeMsg(mid2), wakeCfg, false, now); st.Triggered || st.Skip != WakeSkipInFlight {
+		t.Fatalf("expected wake 2 to coalesce as WakeSkipInFlight, got %+v", st)
+	}
+
+	// Complete wake 1 -> immediately launches wake 2 inside runWakeTask's maybeDispatchFollowup.
+	close(wake1Release)
+	select {
+	case <-wake2Started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for follow-up wake 2 to start")
+	}
+
+	// Give wake 1's goroutine a moment to unwind its defer; wake 2 must keep InFlight == true.
+	time.Sleep(15 * time.Millisecond)
+	if got := runner.InFlightCount(); got != 1 {
+		t.Fatalf("InFlightCount during wake 2 = %d, want 1 (wake 1 defer clobbered InFlight)", got)
+	}
+
+	// A third arrival during wake 2 must be skipped as WakeSkipInFlight, never spawned concurrently.
+	if st := runner.MaybeWake(makeMsg(mid3), wakeCfg, false, now); st.Triggered || st.Skip != WakeSkipInFlight {
+		t.Fatalf("expected wake 3 during wake 2 to skip as WakeSkipInFlight, got %+v", st)
+	}
+
+	close(wake2Release)
+	runner.DrainTasks()
+
+	if maxConcurrent.Load() != 1 {
+		t.Fatalf("single-flight violated: maxConcurrent = %d, want 1", maxConcurrent.Load())
+	}
+	if totalRuns.Load() != 3 {
+		t.Fatalf("totalRuns = %d, want 3 (wake 1, follow-up wake 2, follow-up wake 3)", totalRuns.Load())
+	}
+}
+
+type fakeWakeProbe struct {
+	mu      sync.Mutex
+	now     core.TimestampMs
+	pending bool
+}
+
+func (p *fakeWakeProbe) HasPendingMessages(_ context.Context, _ core.SessionId) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.pending
+}
+
+func (p *fakeWakeProbe) HasActiveListener(_ core.SessionId) bool { return false }
+
+func (p *fakeWakeProbe) NowMs() (core.TimestampMs, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.now, true
+}
+
+func (p *fakeWakeProbe) advance(ms int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.now, _ = core.NewTimestampMs(p.now.Int64() + ms)
+}
+
+func TestWakeRunnerCooldownTimerReschedulesWhenClearedBeforeFollowup(t *testing.T) {
+	start, _ := core.NewTimestampMs(1_700_000_000_000)
+	probe := &fakeWakeProbe{now: start, pending: true}
+	sid := mustSessionID(t, "timer-bot")
+	from := mustSessionID(t, "alice")
+	mid1, _ := core.NewMessageId(1)
+	mid2, _ := core.NewMessageId(2)
+
+	var runs atomic.Int32
+	wake2Done := make(chan struct{})
+
+	runner := NewWakeRunner(
+		context.Background(),
+		WakeExecutorFunc(func(_ context.Context, _ WakeRequest) WakeExecutionOutcome {
+			if runs.Add(1) == 2 {
+				close(wake2Done)
+			}
+			code := 0
+			return WakeExecutionOutcome{Kind: WakeOutcomeExited, ExitCode: &code}
+		}),
+		nil,
+		nil,
+		probe,
+	)
+	defer func() { _ = runner.Shutdown(context.Background()) }()
+
+	wakeCfg := &ResolvedWakeConfig{
+		Command:         []string{"/usr/bin/true"},
+		CooldownSeconds: 1,
+		TimeoutSeconds:  5,
+	}
+
+	// Trigger wake 1 at t=0.
+	if st := runner.MaybeWake(core.MessageRecord{
+		ID: mid1, FromSession: from, ToSession: sid, Body: "1", Status: core.PendingStatus(), CreatedAt: start,
+	}, wakeCfg, false, start); !st.Triggered {
+		t.Fatalf("expected wake 1 to trigger, got %+v", st)
+	}
+	runner.DrainTasks()
+
+	// Advance fake clock to 990ms (10ms left in 1s cooldown) so the cooldown timer fires in 10ms,
+	// while probe.now is still 990ms (10ms short of cooldown expiry!). Because TimerScheduled
+	// is cleared BEFORE maybeDispatchFollowup, the timer MUST reschedule a new 10ms timer
+	// instead of stranding the pending follow-up forever.
+	probe.advance(990)
+	now990, _ := probe.NowMs()
+	if st := runner.MaybeWake(core.MessageRecord{
+		ID: mid2, FromSession: from, ToSession: sid, Body: "2", Status: core.PendingStatus(), CreatedAt: now990,
+	}, wakeCfg, false, now990); st.Triggered || st.Skip != WakeSkipCooldown {
+		t.Fatalf("expected WakeSkipCooldown at 990ms, got %+v", st)
+	}
+
+	// Let the first 10ms timer fire while fake clock is still at 990ms, forcing a reschedule.
+	time.Sleep(35 * time.Millisecond)
+	if runs.Load() != 1 {
+		t.Fatalf("expected wake 2 not to run before cooldown elapsed, got %d", runs.Load())
+	}
+
+	// Now advance fake clock past 1000ms; the rescheduled timer must wake and run wake 2!
+	probe.advance(20)
+	select {
+	case <-wake2Done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("pending follow-up wake was stranded because TimerScheduled stayed true across maybeDispatchFollowup")
+	}
+}
+
+func TestProcessWakeExecutorScrubsSensitiveAndHarnessEnvVars(t *testing.T) {
+	mid, _ := core.NewMessageId(7)
+	req := WakeRequest{
+		SessionID:    mustSessionID(t, "wake-bot"),
+		MessageID:    mid,
+		FromSession:  mustSessionID(t, "alice"),
+		ScrubEnvVars: []string{"OTHER_BOT_SECRET"},
+	}
+
+	baseEnv := []string{
+		"PATH=/usr/bin:/bin",
+		"WAKE_BOT_SECRET=keep-me",
+		"OTHER_BOT_SECRET=scrub-sibling",
+		"CLAUDECODE=1",
+		"CLAUDE_SESSION_ID=claude-123",
+		"ANTIGRAVITY_CONVERSATION_ID=conv-1",
+		"ANTIGRAVITY_LS_ADDRESS=127.0.0.1:9999",
+		"ANTIGRAVITY_CSRF_TOKEN=csrf-secret",
+		"GROK_SESSION_ID=grok-123",
+		"TMUX=/tmp/tmux-1000/default,1,0",
+		"TMUX_PANE=%3",
+		"TMUX_TMPDIR=/tmp/tmux",
+		"AGENTELEGRAPH_ADMIN_TOKEN=admin-secret",
+		"AGENTELEGRAPH_SESSION_SECRET=session-secret",
+	}
+
+	filtered := filterWakeEnv(baseEnv, req)
+	envMap := make(map[string]string, len(filtered))
+	for _, kv := range filtered {
+		k, v, _ := strings.Cut(kv, "=")
+		envMap[k] = v
+	}
+
+	mustBeScrubbed := []string{
+		"OTHER_BOT_SECRET",
+		"CLAUDECODE",
+		"CLAUDE_SESSION_ID",
+		"ANTIGRAVITY_CONVERSATION_ID",
+		"ANTIGRAVITY_LS_ADDRESS",
+		"ANTIGRAVITY_CSRF_TOKEN",
+		"GROK_SESSION_ID",
+		"TMUX",
+		"TMUX_PANE",
+		"TMUX_TMPDIR",
+		"AGENTELEGRAPH_ADMIN_TOKEN",
+		"AGENTELEGRAPH_SESSION_SECRET",
+	}
+	for _, key := range mustBeScrubbed {
+		if val, exists := envMap[key]; exists {
+			t.Fatalf("expected %s to be scrubbed from wake env, got %q", key, val)
+		}
+	}
+	if envMap["WAKE_BOT_SECRET"] != "keep-me" {
+		t.Fatalf("expected WAKE_BOT_SECRET to be preserved, got %q", envMap["WAKE_BOT_SECRET"])
+	}
+	if envMap[EnvWakeSessionID] != "wake-bot" {
+		t.Fatalf("expected %s=wake-bot, got %q", EnvWakeSessionID, envMap[EnvWakeSessionID])
+	}
+
+	// End-to-end subprocess verification when printenv is available.
+	printenvPath, err := exec.LookPath("printenv")
+	if err != nil {
+		return
+	}
+	t.Setenv("CLAUDECODE", "1")
+	t.Setenv("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:9999")
+	t.Setenv("GROK_SESSION_ID", "grok-1")
+	t.Setenv("TMUX_PANE", "%1")
+	t.Setenv("AGENTELEGRAPH_ADMIN_TOKEN", "admin-tok")
+	t.Setenv("WAKE_BOT_SECRET", "keep-me")
+
+	execRunner := ProcessWakeExecutor{}
+	for _, scrubbedKey := range []string{"CLAUDECODE", "ANTIGRAVITY_LS_ADDRESS", "GROK_SESSION_ID", "TMUX_PANE", "AGENTELEGRAPH_ADMIN_TOKEN"} {
+		r := req
+		r.Command = []string{printenvPath, scrubbedKey}
+		r.Timeout = 5 * time.Second
+		out := execRunner.Execute(context.Background(), r)
+		if out.Kind != WakeOutcomeExited || out.ExitCode == nil || *out.ExitCode == 0 {
+			t.Fatalf("expected scrubbed env %s to be absent in child subprocess, got %+v", scrubbedKey, out)
+		}
+	}
+	keepReq := req
+	keepReq.Command = []string{printenvPath, "WAKE_BOT_SECRET"}
+	keepReq.Timeout = 5 * time.Second
+	if out := execRunner.Execute(context.Background(), keepReq); out.Kind != WakeOutcomeExited || out.ExitCode == nil || *out.ExitCode != 0 {
+		t.Fatalf("expected WAKE_BOT_SECRET to be preserved in child subprocess, got %+v", out)
+	}
+}
+
+func TestResolveWaitTimeoutClampsOverflow(t *testing.T) {
+	// MaxUint64 maxWaitSeconds with unbounded requested (-1) clamps to MaxInt64 duration (positive).
+	negOne := int64(-1)
+	got, err := resolveWaitTimeout(&negOne, math.MaxUint64)
+	if err != nil || got == nil || *got != time.Duration(math.MaxInt64) {
+		t.Fatalf("resolveWaitTimeout(-1, MaxUint64) = (%v, %v), want (%v, nil)", got, err, time.Duration(math.MaxInt64))
+	}
+
+	// MaxInt64 requested with finite maxWaitSeconds clamps to maxWaitSeconds.
+	maxI64 := int64(math.MaxInt64)
+	got, err = resolveWaitTimeout(&maxI64, 45)
+	if err != nil || got == nil || *got != 45*time.Second {
+		t.Fatalf("resolveWaitTimeout(MaxInt64, 45) = (%v, %v), want (45s, nil)", got, err)
+	}
+
+	// MaxInt64 requested with unlimited maxWaitSeconds (0) clamps to MaxInt64 duration (positive).
+	got, err = resolveWaitTimeout(&maxI64, 0)
+	if err != nil || got == nil || *got != time.Duration(math.MaxInt64) {
+		t.Fatalf("resolveWaitTimeout(MaxInt64, 0) = (%v, %v), want (%v, nil)", got, err, time.Duration(math.MaxInt64))
+	}
+
+	// Finite requested with MaxUint64 maxWaitSeconds preserves requested duration.
+	thirty := int64(30)
+	got, err = resolveWaitTimeout(&thirty, math.MaxUint64)
+	if err != nil || got == nil || *got != 30*time.Second {
+		t.Fatalf("resolveWaitTimeout(30, MaxUint64) = (%v, %v), want (30s, nil)", got, err)
+	}
+
+	// Heartbeat interval clamps large uint64 TTL safely to 300s without overflow.
+	if hb := waitHeartbeatInterval(math.MaxUint64); hb != 300*time.Second {
+		t.Fatalf("waitHeartbeatInterval(MaxUint64) = %v, want 300s", hb)
+	}
+}
+
+func TestAlertCloudEventsReportConfiguredTimeoutsAndDeliveryAttempts(t *testing.T) {
+	svc, clk, disp := newTestBroker(t, func(opts *BrokerOptions) {
+		opts.MessagesConfig.DefaultUnreadAlertAfterSeconds = 60
+		opts.MessagesConfig.DefaultAckTimeoutSeconds = 45
+		opts.MessagesConfig.RedeliverOnAckTimeout = true
+		opts.MessagesConfig.MaxDeliveryAttempts = 3
+	})
+	alice := registerSession(t, svc, "alice", "claude", nil)
+	bob := registerSession(t, svc, "bob", "claude", nil)
+	registerSession(t, svc, "charlie", "claude", nil)
+
+	// 1. Unread timeout with explicit per-message notify_if_unread_after_seconds = 12.
+	_, err := svc.Send(context.Background(), SendMessageParams{
+		FromSession:                strPtr("alice"),
+		SessionSecret:              strPtr(alice.SessionSecret),
+		ToSession:                  strPtr("charlie"),
+		Body:                       "stays unread",
+		NotifyIfUnreadAfterSeconds: u64Ptr(12),
+	}, nil)
+	if err != nil {
+		t.Fatalf("Send unread to charlie: %v", err)
+	}
+
+	// 2. Require-ack message with explicit per-message ack_timeout_seconds = 10,
+	//    delivered twice (attempt 1 expires -> redelivered as attempt 2 -> marked started -> expires).
+	sentAck, err := svc.Send(context.Background(), SendMessageParams{
+		FromSession:                strPtr("alice"),
+		SessionSecret:              strPtr(alice.SessionSecret),
+		ToSession:                  strPtr("bob"),
+		Body:                       "redelivered ack task",
+		RequireAck:                 boolPtr(true),
+		AckTimeoutSeconds:          u64Ptr(10),
+		NotifyIfUnreadAfterSeconds: u64Ptr(0),
+	}, nil)
+	if err != nil {
+		t.Fatalf("Send ack: %v", err)
+	}
+
+	// Drain bob (attempt 1), advance 11s to expire unacked lease, drain bob again (redelivery attempt 2),
+	// then ack started and advance 25s + 345ms so both unread (charlie) and ack-expiry (bob) fire well past deadline.
+	_, w1, err := svc.Wait(context.Background(), WaitForMessageParams{
+		SessionID:      strPtr("bob"),
+		SessionSecret:  strPtr(bob.SessionSecret),
+		TimeoutSeconds: i64Ptr(0),
+	}, nil, nil)
+	if err != nil || len(w1.Data.Messages) != 1 {
+		t.Fatalf("first drain bob: err=%v count=%d", err, len(w1.Data.Messages))
+	}
+	clk.AdvanceSecs(11)
+	_, w2, err := svc.Wait(context.Background(), WaitForMessageParams{
+		SessionID:      strPtr("bob"),
+		SessionSecret:  strPtr(bob.SessionSecret),
+		TimeoutSeconds: i64Ptr(0),
+	}, nil, nil)
+	if err != nil || len(w2.Data.Messages) != 1 || w2.Data.Messages[0].DeliveryAttempts != 2 {
+		t.Fatalf("redelivery drain bob: err=%v msgs=%+v", err, w2.Data.Messages)
+	}
+	if _, err := svc.Ack(context.Background(), AckMessageParams{
+		SessionID:     strPtr("bob"),
+		SessionSecret: strPtr(bob.SessionSecret),
+		MessageID:     sentAck.Data.Message.ID.Int64(),
+		Status:        core.AckStatusStarted,
+	}, nil); err != nil {
+		t.Fatalf("Ack started: %v", err)
+	}
+
+	clk.AdvanceMs(25_345)
+	now, _ := clk.NowMs()
+
+	if n, err := svc.ProcessDueUnreadAlerts(context.Background(), now); err != nil || n != 1 {
+		t.Fatalf("ProcessDueUnreadAlerts = (%d, %v), want (1, nil)", n, err)
+	}
+	if n, err := svc.ProcessDueAckExpiryAlerts(context.Background(), now); err != nil || n != 1 {
+		t.Fatalf("ProcessDueAckExpiryAlerts = (%d, %v), want (1, nil)", n, err)
+	}
+
+	var gotUnread *eventlog.AlertUnreadTimeoutData
+	var gotAck *eventlog.AlertAckExpiryData
+	unreadSpec, _ := eventlog.LookupSpec(eventlog.TypeAlertUnreadTimeout)
+	ackSpec, _ := eventlog.LookupSpec(eventlog.TypeAlertAckExpiry)
+	for _, ev := range disp.snapshot() {
+		switch ev.Type {
+		case unreadSpec.CloudEventsType:
+			var d eventlog.AlertUnreadTimeoutData
+			if err := json.Unmarshal(ev.Data, &d); err != nil {
+				t.Fatalf("unmarshal unread event: %v", err)
+			}
+			gotUnread = &d
+		case ackSpec.CloudEventsType:
+			var d eventlog.AlertAckExpiryData
+			if err := json.Unmarshal(ev.Data, &d); err != nil {
+				t.Fatalf("unmarshal ack event: %v", err)
+			}
+			gotAck = &d
+		}
+	}
+
+	if gotUnread == nil {
+		t.Fatal("missing alert.unread_timeout CloudEvent")
+	}
+	if gotUnread.NotifyAfterSeconds != 12 {
+		t.Fatalf("unread NotifyAfterSeconds = %d, want configured 12 (not elapsed waited seconds)", gotUnread.NotifyAfterSeconds)
+	}
+	if gotUnread.AgeMs != 36_345 {
+		t.Fatalf("unread AgeMs = %d, want exact 36345", gotUnread.AgeMs)
+	}
+
+	if gotAck == nil {
+		t.Fatal("missing alert.ack_expiry CloudEvent")
+	}
+	if gotAck.AckTimeoutSeconds != 10 {
+		t.Fatalf("ack AckTimeoutSeconds = %d, want configured 10 (not elapsed waited seconds)", gotAck.AckTimeoutSeconds)
+	}
+	if gotAck.DeliveryAttempt != 2 {
+		t.Fatalf("ack DeliveryAttempt = %d, want 2 after redelivery", gotAck.DeliveryAttempt)
+	}
+	if gotAck.RedeliveryEligible {
+		t.Fatalf("ack RedeliveryEligible = true for started message, want false")
+	}
+
+	assertValidEnvelopes(t, disp.snapshot())
 }

@@ -227,3 +227,41 @@ func TestBrokerStateRegisterSendDrainAckRevokeAndImmutability(t *testing.T) {
 		t.Fatalf("expected 2 active sessions")
 	}
 }
+
+func TestParseClientVendorCanonicalAliases(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"antigravity", "antigravity"},
+		{"antigravity-cli", "antigravity"},
+		{"AGY", "antigravity"},
+		{"claude", "claude-code"},
+		{"claude-code", "claude-code"},
+		{"claude_code", "claude-code"},
+		{"ClaudeCode", "claude-code"},
+		{"codex", "codex"},
+		{"codex-cli", "codex"},
+		{"grok", "grok"},
+		{"grok-cli", "grok"},
+		{"grok-build", "grok"},
+		{"xai", "grok"},
+		{"opencode", "opencode"},
+		{"  open-code  ", "opencode"},
+		{"custom-agent", "custom-agent"},
+	}
+
+	for _, tc := range cases {
+		got, err := core.ParseClientVendor(tc.raw)
+		if err != nil {
+			t.Fatalf("ParseClientVendor(%q): %v", tc.raw, err)
+		}
+		if got.String() != tc.want {
+			t.Fatalf("ParseClientVendor(%q) = %q, want %q", tc.raw, got.String(), tc.want)
+		}
+	}
+
+	if _, err := core.ParseClientVendor("   "); !core.HasErrorCode(err, core.ErrCodeInvalidVendor) {
+		t.Fatalf("expected ErrCodeInvalidVendor for blank vendor, got %v", err)
+	}
+}

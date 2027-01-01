@@ -198,6 +198,18 @@ func (a Adapter) BuildLaunchArgs(input LaunchArgInput) []string {
 	return out
 }
 
+func aliasesForVendor(canonical string) []string {
+	all := core.CanonicalVendorAliases()
+	out := make([]string, 0, 4)
+	for alias, target := range all {
+		if target == canonical {
+			out = append(out, alias)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 // registry is the canonical data-driven five-harness adapter table.
 var registry = []Adapter{
 	{
@@ -205,7 +217,7 @@ var registry = []Adapter{
 		CanonicalVendorLabel: "antigravity",
 		BinaryName:           "agy",
 		StateSubdir:          "antigravity",
-		Aliases:              []string{"antigravity", "antigravity-cli", "agy"},
+		Aliases:              aliasesForVendor("antigravity"),
 		DisplayCapability:    display.DisplayCapabilityProgrammaticInlineMarkdown,
 		PreToolUseHookSchema: PreToolUseHookSchemaAntigravity,
 		Setup: SetupLayout{
@@ -235,7 +247,7 @@ var registry = []Adapter{
 		BinaryName:                   "claude",
 		StateSubdir:                  "secrets",
 		AmbientSessionIDEnvVar:       EnvClaudeSessionID,
-		Aliases:                      []string{"claude", "claude-code", "claudecode"},
+		Aliases:                      aliasesForVendor("claude-code"),
 		DefaultSupportsClaudeChannel: true,
 		DisplayCapability:            display.DisplayCapabilityProgrammaticChannelAndHook,
 		PreToolUseHookSchema:         PreToolUseHookSchemaClaudeCode,
@@ -262,7 +274,7 @@ var registry = []Adapter{
 		StateSubdir:               "codex",
 		FreshLaunchScrubEnvVars:   []string{EnvCodexThreadID},
 		SupportsLaunchPreRegister: true,
-		Aliases:                   []string{"codex", "codex-cli"},
+		Aliases:                   aliasesForVendor("codex"),
 		DisplayCapability:         display.DisplayCapabilitySkillEcho,
 		PreToolUseHookSchema:      PreToolUseHookSchemaNone,
 		Setup: SetupLayout{
@@ -289,7 +301,7 @@ var registry = []Adapter{
 		AmbientSessionIDEnvVar:    EnvGrokSessionID,
 		FreshLaunchScrubEnvVars:   []string{EnvGrokSessionID},
 		SupportsLaunchPreRegister: false,
-		Aliases:                   []string{"grok", "grok-cli", "grok-build", "xai"},
+		Aliases:                   aliasesForVendor("grok"),
 		DisplayCapability:         display.DisplayCapabilitySkillEcho,
 		PreToolUseHookSchema:      PreToolUseHookSchemaClaudeCode,
 		Setup: SetupLayout{
@@ -313,7 +325,7 @@ var registry = []Adapter{
 		CanonicalVendorLabel: "opencode",
 		BinaryName:           "opencode",
 		StateSubdir:          "opencode",
-		Aliases:              []string{"opencode", "open-code"},
+		Aliases:              aliasesForVendor("opencode"),
 		DisplayCapability:    display.DisplayCapabilityProgrammaticTuiToast,
 		PreToolUseHookSchema: PreToolUseHookSchemaNone,
 		Setup: SetupLayout{
