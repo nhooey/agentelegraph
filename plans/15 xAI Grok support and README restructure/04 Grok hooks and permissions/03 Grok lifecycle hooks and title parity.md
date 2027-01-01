@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - live-grok-binary-smoke-gate
   - extract-shared-lifecycle-hook-helpers
@@ -13,7 +13,7 @@ touches:
   - internal/setup/setup.go
   - plugins/grok/plugin.json
   - plugins/grok/hooks.json
-observed-commit: cad3dd3
+observed-commit: c5854c7
 ---
 
 # Grok lifecycle hooks and title parity

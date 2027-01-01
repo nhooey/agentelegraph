@@ -189,3 +189,103 @@ func TestApplyPlanRefusesNixStoreSymlink(t *testing.T) {
 		t.Fatalf("expected SetupErrNixManagedPath, got %v", err)
 	}
 }
+
+func TestGrokSetupHooksManifestAndConfigTOMLMerge(t *testing.T) {
+	home := t.TempDir()
+	bin := "/opt/local/bin/agentelegraph"
+	configPath := GrokConfigPath(home)
+
+	existingTOML := "# user grok config\n[permission]\nallow = [\"Bash(git *)\"]\n"
+	files, err := PlanSetup(SetupPlanInput{
+		Clients:   []ClientKind{ClientGrok},
+		HomeDir:   home,
+		BinPath:   bin,
+		BrokerURL: "http://127.0.0.1:7337/mcp",
+		Transport: MCPTransportStdioProxy,
+	}, map[string]string{configPath: existingTOML})
+	if err != nil {
+		t.Fatalf("PlanSetup grok: %v", err)
+	}
+
+	bySuffix := map[string]string{}
+	for _, f := range files {
+		bySuffix[filepath.Base(f.Path)] = f.Contents
+	}
+
+	// 1. plugin.json declares explicit mcpServers and hooks overrides.
+	var manifest map[string]any
+	if err := json.Unmarshal([]byte(bySuffix["plugin.json"]), &manifest); err != nil {
+		t.Fatalf("unmarshal grok plugin.json: %v", err)
+	}
+	if manifest["mcpServers"] != "./mcp.json" || manifest["hooks"] != "./hooks.json" {
+		t.Fatalf("unexpected grok plugin.json overrides: %#v", manifest)
+	}
+
+	// 2. hooks.json rewrites command to concrete binary path while keeping args array.
+	var hooksDoc map[string]any
+	if err := json.Unmarshal([]byte(bySuffix["hooks.json"]), &hooksDoc); err != nil {
+		t.Fatalf("unmarshal grok hooks.json: %v", err)
+	}
+	if !strings.Contains(bySuffix["hooks.json"], `"command": "/opt/local/bin/agentelegraph"`) {
+		t.Fatalf("expected rewritten binary path in grok hooks.json:\n%s", bySuffix["hooks.json"])
+	}
+
+	// 3. config.toml preserves existing user comments & sections and adds [plugins].enabled.
+	merged := bySuffix["config.toml"]
+	if !strings.Contains(merged, "# user grok config") || !strings.Contains(merged, `allow = ["Bash(git *)"]`) {
+		t.Fatalf("expected preserved user config in config.toml:\n%s", merged)
+	}
+	if !strings.Contains(merged, "[plugins]") || !strings.Contains(merged, `enabled = ["agentelegraph"]`) {
+		t.Fatalf("expected [plugins].enabled in config.toml:\n%s", merged)
+	}
+
+	// 4. Existing [plugins] table with other plugins appends agentelegraph without clobbering.
+	existingPlugins := "[plugins]\nenabled = [\"other-plugin\"]\n"
+	updated, err := MergeGrokPluginsEnabledTOML(configPath, &existingPlugins, "agentelegraph")
+	if err != nil {
+		t.Fatalf("MergeGrokPluginsEnabledTOML append: %v", err)
+	}
+	if !strings.Contains(updated, "other-plugin") || !strings.Contains(updated, "agentelegraph") {
+		t.Fatalf("expected both plugins in merged config.toml:\n%s", updated)
+	}
+
+	// 5. Idempotency: already-enabled config returns unchanged verbatim.
+	already := "# keep me\n[plugins]\nenabled = [\"agentelegraph\"]\n"
+	unchanged, err := MergeGrokPluginsEnabledTOML(configPath, &already, "agentelegraph")
+	if err != nil {
+		t.Fatalf("MergeGrokPluginsEnabledTOML idempotent: %v", err)
+	}
+	if unchanged != already {
+		t.Fatalf("expected verbatim unchanged TOML, got:\n%s", unchanged)
+	}
+
+	// 6. binPath with spaces remains unquoted for args-array Grok hooks.
+	spacedBin := `/opt/my dir/bin/agentelegraph`
+	spacedFiles, err := PlanSetup(SetupPlanInput{
+		Clients:   []ClientKind{ClientGrok},
+		HomeDir:   home,
+		BinPath:   spacedBin,
+		BrokerURL: "http://127.0.0.1:7337/mcp",
+		Transport: MCPTransportStdioProxy,
+	}, map[string]string{})
+	if err != nil {
+		t.Fatalf("PlanSetup grok spaced bin: %v", err)
+	}
+	for _, f := range spacedFiles {
+		if filepath.Base(f.Path) == "hooks.json" {
+			if !strings.Contains(f.Contents, `"command": "/opt/my dir/bin/agentelegraph"`) {
+				t.Fatalf("expected unquoted command in args-array hooks.json:\n%s", f.Contents)
+			}
+		}
+	}
+
+	// 7. Invalid TOML and non-table [plugins] return SetupErrInvalidExistingConfig.
+	for _, bad := range []string{"[plugins\n", "plugins = 123\n", "[plugins]\nenabled = \"not-an-array\"\n"} {
+		badCopy := bad
+		_, err := MergeGrokPluginsEnabledTOML(configPath, &badCopy, "agentelegraph")
+		var se *SetupError
+		if !errors.As(err, &se) || se.Kind != SetupErrInvalidExistingConfig {
+			t.Fatalf("expected SetupErrInvalidExistingConfig for %q, got %v", bad, err)
+		}
+	}
+}

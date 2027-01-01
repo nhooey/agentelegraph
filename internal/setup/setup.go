@@ -16,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 
+	toml "github.com/pelletier/go-toml/v2"
+
 	"github.com/nhooey/agentelegraph"
 	"github.com/nhooey/agentelegraph/internal/client"
 	"github.com/nhooey/agentelegraph/internal/core/harness"
@@ -143,8 +145,11 @@ func (c ClientKind) DesktopJSONSpec() (*DesktopJSONClientSpec, bool) {
 	return nil, false
 }
 
-// MergeTargetPath returns the existing JSON config file path merged for this client, if any.
+// MergeTargetPath returns the existing JSON or TOML config file path merged for this client, if any.
 func (c ClientKind) MergeTargetPath(homeDir, xdgConfigHome string) (string, bool) {
+	if c == ClientGrok {
+		return GrokConfigPath(homeDir), true
+	}
 	if h, ok := c.Harness(); ok {
 		adapter, found := harness.Lookup(h)
 		if !found || adapter.Setup.Kind != harness.SetupLayoutOpenCodeConfig {
@@ -298,6 +303,7 @@ var harnessPluginAssetPaths = map[harness.Harness]embeddedPluginAssets{
 	harness.HarnessGrok: {
 		manifestPath: "plugins/grok/plugin.json",
 		mcpPath:      "plugins/grok/mcp.json",
+		hooksPath:    "plugins/grok/hooks.json",
 	},
 	harness.HarnessOpenCode: {
 		scriptPath: "plugins/opencode/agentelegraph.ts",
@@ -449,6 +455,21 @@ func planHarnessSetup(
 			Path:     filepath.Join(root, "skills", "agentelegraph", "SKILL.md"),
 			Contents: string(agentelegraph.SkillMD),
 		})
+		if adapter.Harness == harness.HarnessGrok {
+			configPath := GrokConfigPath(input.HomeDir)
+			var existingPtr *string
+			if raw, ok := existingFiles[configPath]; ok {
+				existingPtr = &raw
+			}
+			contents, err := MergeGrokPluginsEnabledTOML(configPath, existingPtr, "agentelegraph")
+			if err != nil {
+				return nil, err
+			}
+			files = append(files, PlannedFile{
+				Path:     configPath,
+				Contents: contents,
+			})
+		}
 
 	case harness.SetupLayoutOpenCodeConfig:
 		configDir := OpenCodeConfigDir(input.HomeDir, input.XDGConfigHome)
@@ -518,6 +539,92 @@ func OpenCodeConfigDir(homeDir, xdgConfigHome string) string {
 // AgentsWindowConfigDir returns the Agents Window (Cursor-compatible) config directory (~/.cursor).
 func AgentsWindowConfigDir(homeDir, _ string) string {
 	return filepath.Join(homeDir, ".cursor")
+}
+
+// GrokConfigPath returns the Grok Build CLI user config path (~/.grok/config.toml).
+func GrokConfigPath(homeDir string) string {
+	return filepath.Join(homeDir, ".grok", "config.toml")
+}
+
+// MergeGrokPluginsEnabledTOML non-destructively ensures pluginName is listed in [plugins].enabled
+// inside ~/.grok/config.toml using structured TOML parsing.
+func MergeGrokPluginsEnabledTOML(configPath string, existing *string, pluginName string) (string, error) {
+	if existing == nil || strings.TrimSpace(*existing) == "" {
+		return fmt.Sprintf("[plugins]\nenabled = [%q]\n", pluginName), nil
+	}
+	raw := *existing
+	var root map[string]any
+	if err := toml.Unmarshal([]byte(raw), &root); err != nil {
+		return "", &SetupError{
+			Kind:   SetupErrInvalidExistingConfig,
+			Path:   configPath,
+			Reason: fmt.Sprintf("invalid TOML: %v", err),
+		}
+	}
+	if root == nil {
+		root = map[string]any{}
+	}
+
+	pluginsRaw, hasPlugins := root["plugins"]
+	if !hasPlugins || pluginsRaw == nil {
+		sep := "\n"
+		if !strings.HasSuffix(raw, "\n") {
+			sep = "\n\n"
+		}
+		return fmt.Sprintf("%s%s[plugins]\nenabled = [%q]\n", raw, sep, pluginName), nil
+	}
+
+	pluginsTable, ok := pluginsRaw.(map[string]any)
+	if !ok {
+		return "", &SetupError{
+			Kind:   SetupErrInvalidExistingConfig,
+			Path:   configPath,
+			Reason: "expected `[plugins]` to be a TOML table",
+		}
+	}
+
+	var enabled []string
+	if enabledRaw, hasEnabled := pluginsTable["enabled"]; hasEnabled && enabledRaw != nil {
+		items, ok := enabledRaw.([]any)
+		if !ok {
+			return "", &SetupError{
+				Kind:   SetupErrInvalidExistingConfig,
+				Path:   configPath,
+				Reason: "expected `[plugins].enabled` to be an array of strings",
+			}
+		}
+		enabled = make([]string, 0, len(items)+1)
+		for _, item := range items {
+			s, ok := item.(string)
+			if !ok {
+				return "", &SetupError{
+					Kind:   SetupErrInvalidExistingConfig,
+					Path:   configPath,
+					Reason: "expected `[plugins].enabled` entries to be strings",
+				}
+			}
+			enabled = append(enabled, s)
+		}
+	}
+	if slices.Contains(enabled, pluginName) {
+		return raw, nil
+	}
+	enabled = append(enabled, pluginName)
+	pluginsTable["enabled"] = enabled
+
+	encoded, err := toml.Marshal(root)
+	if err != nil {
+		return "", &SetupError{
+			Kind:   SetupErrInvalidExistingConfig,
+			Path:   configPath,
+			Reason: fmt.Sprintf("failed to serialize TOML: %v", err),
+		}
+	}
+	out := string(encoded)
+	if !strings.HasSuffix(out, "\n") {
+		out += "\n"
+	}
+	return out, nil
 }
 
 // ClaudeDesktopConfigDir returns the Claude Desktop configuration directory for the current OS.
@@ -805,14 +912,15 @@ func RenderMCPConfig(template, binPath, brokerURL string, transport MCPTransport
 	return string(encoded) + "\n"
 }
 
-// RenderHooksConfig rewrites `agentelegraph hook ...` commands to the concrete shell-quoted binary path.
+// RenderHooksConfig rewrites `agentelegraph hook ...` commands (and args-array `command: "agentelegraph"`)
+// to the concrete binary path.
 func RenderHooksConfig(template, binPath string) string {
 	var parsed any
 	if err := json.Unmarshal([]byte(template), &parsed); err != nil {
 		return template
 	}
 	quoted := ShellQuote(binPath)
-	rewriteHookCommands(parsed, quoted)
+	rewriteHookCommands(parsed, binPath, quoted)
 	encoded, err := json.MarshalIndent(parsed, "", "  ")
 	if err != nil {
 		return template
@@ -820,20 +928,24 @@ func RenderHooksConfig(template, binPath string) string {
 	return string(encoded) + "\n"
 }
 
-func rewriteHookCommands(val any, quotedBin string) {
+func rewriteHookCommands(val any, rawBin, quotedBin string) {
 	switch v := val.(type) {
 	case map[string]any:
 		if cmd, ok := v["command"].(string); ok {
 			if rest, hasPrefix := strings.CutPrefix(cmd, "agentelegraph hook"); hasPrefix {
 				v["command"] = quotedBin + " hook" + rest
+			} else if cmd == "agentelegraph" {
+				if _, hasArgs := v["args"]; hasArgs {
+					v["command"] = rawBin
+				}
 			}
 		}
 		for _, child := range v {
-			rewriteHookCommands(child, quotedBin)
+			rewriteHookCommands(child, rawBin, quotedBin)
 		}
 	case []any:
 		for _, item := range v {
-			rewriteHookCommands(item, quotedBin)
+			rewriteHookCommands(item, rawBin, quotedBin)
 		}
 	}
 }

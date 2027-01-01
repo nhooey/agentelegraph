@@ -27,7 +27,7 @@ func TestFiveHarnessRegistryAndPolicies(t *testing.T) {
 		{"agy", harness.HarnessAntigravity, "agy", display.DisplayCapabilityProgrammaticInlineMarkdown, false, harness.PreToolUseHookSchemaAntigravity, true},
 		{"claude", harness.HarnessClaudeCode, "claude", display.DisplayCapabilityProgrammaticChannelAndHook, false, harness.PreToolUseHookSchemaClaudeCode, true},
 		{"codex-cli", harness.HarnessCodex, "codex", display.DisplayCapabilitySkillEcho, true, harness.PreToolUseHookSchemaNone, false},
-		{"xai", harness.HarnessGrok, "grok", display.DisplayCapabilitySkillEcho, true, harness.PreToolUseHookSchemaNone, true},
+		{"xai", harness.HarnessGrok, "grok", display.DisplayCapabilitySkillEcho, true, harness.PreToolUseHookSchemaClaudeCode, true},
 		{"open-code", harness.HarnessOpenCode, "opencode", display.DisplayCapabilityProgrammaticTuiToast, false, harness.PreToolUseHookSchemaNone, true},
 	}
 
