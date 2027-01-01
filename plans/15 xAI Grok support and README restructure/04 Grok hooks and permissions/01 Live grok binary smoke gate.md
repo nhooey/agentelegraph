@@ -1,7 +1,8 @@
 ---
-state: proposed
+state: implemented
 needs:
   - grok-cli-adapter-plugin-and-launch
+observed-commit: cad3dd3
 ---
 
 # Live grok binary smoke gate

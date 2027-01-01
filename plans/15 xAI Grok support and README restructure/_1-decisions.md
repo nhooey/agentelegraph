@@ -9,14 +9,14 @@
 | 6-tool `PreToolUse` argument and `session_secret` patching (`register`, `wait`, `send`, `revoke`, `ack`, `query`) | 2 (Existing local unit) | `internal/hooks/patch.go` and `internal/hooks/hooks.go` | `ParseMCPToolKind`, `ComputeToolInputPatch`, `ApplyToolInputPatch`, `MatchesMCPToolName` |
 | Loopback HTTP pre-registration and `SessionStart` / `PreToolUse` / `PostToolUse` hook shell | 3 (Factor out shared unit) | `internal/hooks/lifecycle.go` (factored from `internal/hooks/claude.go` over `client.BrokerClient`) | `client.FromBaseURL`, `BrokerClient.RegisterSession`, `hooks.PreRegisterHookSession` |
 | Percent-encoding `<cwd>` for `$GROK_HOME/sessions/<encoded-cwd>/<uuid>/summary.json` | 1 (Native / built-in) | Go stdlib `net/url` | `url.PathEscape` |
-| Format-preserving `~/.grok/config.toml` merge (only if smoke gate requires TOML edits) | 4 (Third-party, conditional on smoke gate) | Go TOML library added to `go.mod` only if smoke gate requires TOML edits | Structured TOML parse/edit/encode API (never regex or string splicing) |
+| Format-preserving `~/.grok/config.toml` merge (`[plugins].enabled`) | 4 (Third-party, confirmed required by smoke gate) | Go TOML library added to `go.mod` in `04/03` | Structured TOML parse/edit/encode API (never regex or string splicing) |
 | Headless idle bot wakeup for `grok` (`["grok", "--permission-mode", "dontAsk", "-p", "<prompt>"]`) | 1 (Native / built-in) | Existing `internal/broker/wake.go` + native `grok -p` | `sessions.identities.<id>.wake_command` in `config/defaults.yaml` (zero new Go code) |
 | Nix plugin packaging for `plugins/grok/` | 2 / 4 (Estate flake or `nixpkgs` derivation) | `github:nhooey/agent-plugins-nix` (`ac63959`, exports `claudePlugin`, `antigravityPlugin`, `codexPlugin`, `openCodePlugin`) or `nixpkgs` `pkgs.runCommand` | `pkgs.runCommand` + `substituteInPlace` (or `agent-plugins-nix.flakeModules.grokPlugin` once added upstream) |
 
 ### Explicit compromise disclosures
 
-- **Conditional Go TOML dependency:** Phase 1 avoids adding a TOML editing dependency to `go.mod` by shipping a declarative JSON plugin bundle (`plugins/grok/plugin.json` + `plugins/grok/mcp.json` using the `agent-plugins.org` v1.1.0 root layout).
-  Only if `live-grok-binary-smoke-gate` proves `grok` ignores `~/.grok/plugins/agentelegraph/` without a `~/.grok/config.toml` entry will Phase 2 add a format-preserving Go TOML library to `go.mod` (never hand-editing TOML with regex or string splicing).
+- **Required Go TOML dependency for `[plugins].enabled`:** Phase 1 avoided adding a TOML editing dependency to `go.mod` by shipping a declarative JSON plugin bundle (`plugins/grok/plugin.json` + `plugins/grok/mcp.json`).
+  `live-grok-binary-smoke-gate` proved empirically against `grok 2.0.31` that plugins dropped into `~/.grok/plugins/agentelegraph/` are auto-trusted (`"trusted": true`) but stay disabled (`"enabled": false`) until `"agentelegraph"` is listed under `[plugins].enabled` in `~/.grok/config.toml`, so Phase 2 adds a structured Go TOML library to `go.mod` for non-destructive `[plugins].enabled` merging (never hand-editing TOML with regex or string splicing).
 - **Stdlib `net/url` percent-encoding plus directory fallback scan:** `grok-build` falls back to a short hashed slug plus `.cwd` marker when the percent-encoded `<cwd>` exceeds 255 bytes.
   Using Go stdlib `net/url` (`url.PathEscape`) for O(1) direct lookup with a bounded fallback scan across `$GROK_HOME/sessions/*/<session-id>/summary.json` handles long paths and encoding edge cases cleanly without duplicating `grok-build`'s hash function.
 - **No autonomous idle `listen` wakeup for xAI clients yet:** live research confirms neither `grok` CLI nor Agents Window exposes MCP Channels, background-always MCP calls, an in-process `promptAsync` API, or a standalone TUI/desktop IPC push API.
@@ -30,7 +30,7 @@
 
 ### Alternatives Considered
 
-- **Ship `.grok-plugin/plugin.json` and `.mcp.json` mirroring Claude Code:** Rejected because `agent-plugins.org` v1.1.0 standardizes root `plugin.json` and `mcp.json` with explicit `"$schema"` and transport `"type"` fields; `live-grok-binary-smoke-gate` will still confirm whether `grok` requires any manifest path or `hooks.json` vs. `hooks/hooks.json` adjustment.
+- **Ship `.grok-plugin/plugin.json` and `.mcp.json` mirroring Claude Code:** Rejected because `agent-plugins.org` v1.1.0 standardizes root `plugin.json` and `mcp.json` with explicit `"$schema"` and transport `"type"` fields, and `live-grok-binary-smoke-gate` confirmed `grok 2.0.31` loads root `mcp.json` and `hooks.json` when declared in `plugin.json`.
 - **Infer MCP JSON dialect implicitly from server key names during MCP config rendering:** Rejected because Claude, Codex, and Grok all use the `"agentelegraph"` server key while expecting different `"type"` and `"$schema"` contracts.
 
 ## Prefactoring before adding a fifth harness
@@ -57,12 +57,33 @@
 
 ## Live grok binary schema verification
 
-- **Status:** Open (blocks `live-grok-binary-smoke-gate` and downstream Phase 2 leaves `03` and `04`).
-- **Recommended default:** Install the official `grok` binary (`curl -fsSL https://x.ai/cli/install.sh | bash` or `npm install -g @xai-official/grok`) and run the 6-point smoke checklist recorded in `01 Live grok binary smoke gate.md` before implementing `internal/hooks/grok.go` or `nix/harness-permissions.nix` rules.
+- **Status:** Settled (verified against `grok 2.0.31 (6601fc1d2a9d, public 1.0.122) [unified]` via isolated `GROK_HOME` offline `grok plugin validate`, `grok plugin install`, `grok inspect --json`, and bundled `2.0.31` user guides).
+- **Verified empirical findings across all six smoke-gate contracts:**
+  - **1. Hook stdin/stdout schema and `hooks.json` format:**
+    - Stdin sends camelCase keys alongside Claude's snake_case top-level aliases (`sessionId` / `session_id`, `toolName` / `tool_name`, `toolInput` / `tool_input`, `toolResult` / `tool_response`, `toolUseId` / `tool_use_id`, `permissionMode` / `permission_mode`, `transcript_path`, `cwd`, `workspaceRoot`).
+    - `hookEventName` carries Grok's snake_case name (`"pre_tool_use"`) while `hook_event_name` carries Claude's PascalCase name (`"PreToolUse"`).
+    - MCP tool names use `<server>__<tool>` (`agentelegraph__register`) with no `mcp__` prefix; matchers accept both native `agentelegraph__.*` and Claude-style `mcp__agentelegraph__.*`.
+    - `PreToolUse` stdout accepts Claude Code's exact envelope (`{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow", "updatedInput": {...}}}` and `{"decision": "deny", "reason": "..."}`), so `harness.HarnessGrok` reuses `harness.PreToolUseHookSchemaClaudeCode` directly with zero new schema enums.
+    - Plugin hook files use Claude-style `{"hooks": { "<Event>": [{ "matcher": "...", "hooks": [{ "type": "command", "command": "agentelegraph", "args": ["hook", "grok-..."] }] }] }}` (`args` array runs without a shell), loaded from root `./hooks.json` when `"hooks": "./hooks.json"` is declared in `plugin.json`.
+  - **2. `PostToolUse` TUI rendering:**
+    - `PostToolUse` stdout supports `decision: "block"` + `reason`, `hookSpecificOutput.additionalContext`, `updatedToolOutput` / `updatedMCPToolOutput`, and `continue: false` + `stopReason`; `systemMessage` is read on observe-only events (`SessionStart`, `Notification`) and warnings rather than rendering inline Markdown cards on `PostToolUse`.
+    - `harness.HarnessGrok` therefore keeps `display.DisplayCapabilitySkillEcho`, while `PostToolUse` still caches `0o600` credentials via `EvaluateStandardPostRegister`.
+  - **3. Plugin bundle auto-discovery and trust:**
+    - Live `grok inspect --json` against an isolated `$GROK_HOME/plugins/agentelegraph/` directory without `config.toml` returned `"enabled": false, "trusted": true, "provides": { "skills": 1, "agents": 0, "hooks": false, "mcpServers": 0 }`.
+    - Without explicit manifest overrides, `grok 2.0.31` scans `.mcp.json` and `hooks/hooks.json` by default; declaring `"mcpServers": "./mcp.json"` and `"hooks": "./hooks.json"` in `plugins/grok/plugin.json` keeps the portable root layout and passes both `grok plugin validate` (`components: ..., hooks, MCP servers`) and `grok inspect --json` (`"enabled": true, "trusted": true, "provides": { "skills": 1, "agents": 0, "hooks": true, "mcpServers": 1 }`) once `[plugins]\nenabled = ["agentelegraph"]` is present in `$GROK_HOME/config.toml`.
+  - **4. Session `summary.json` layout:**
+    - Sessions are stored at `$GROK_HOME/sessions/<encoded-cwd>/<session-id>/` with `summary.json` and `updates.jsonl`, where `<encoded-cwd>` is URL-encoded working directory (`net/url`) and falls back to a slug + hash plus a `.cwd` marker file when the encoded name exceeds 255 bytes.
+    - `summary.json` fields include `info` (session ID and working directory), `session_summary`, `generated_title`, `title_is_manual` (boolean set by `/rename` / `/title`), `created_at`, `updated_at`, `num_messages`, `num_chat_messages`, `current_model_id`, `parent_session_id`, `agent_name`, `last_turn_summary`, and `last_recap`.
+  - **5. Permission rule schema:**
+    - Native `[permission]` in `~/.grok/config.toml` (and `.grok/config.toml`) accepts `allow = [...]` string arrays using `MCPTool(agentelegraph__*)` for MCP tools and `Bash(agentelegraph <subcmd> *)` for broker CLI subcommands.
+    - Live `grok inspect --json` with `allow = ["MCPTool(agentelegraph__*)", "Bash(agentelegraph query *)", "Bash(agentelegraph send *)", "Bash(agentelegraph wait *)"]` returned `"loaded": 4, "skipped": []`.
+  - **6. Bash subprocess env propagation:**
+    - The hook runner always injects `GROK_SESSION_ID` (alongside `GROK_HOOK_EVENT`, `GROK_HOOK_NAME`, `GROK_WORKSPACE_ROOT`, `CLAUDE_PROJECT_DIR`, `GROK_PLUGIN_ROOT`, `GROK_PLUGIN_DATA`) into every hook process.
+    - `grok 2.0.31` does not document exporting `GROK_SESSION_ID` into interactive `run_terminal_command` (Bash tool) subprocesses, so hooks key on `GROK_SESSION_ID` / stdin `sessionId`, while interactive Bash CLI commands resolve credentials via explicit `--from` / `FindCredentialAcrossDirsBySessionID` (and still honor `GROK_SESSION_ID` if present).
 
 ### Alternatives Considered
 
-- **Implement Phase 2 hooks and permissions blindly from web docs:** Rejected because secondary sources disagree on camelCase (`toolName`) vs. snake_case (`tool_name`) hook payloads, exact MCP matcher syntax (`agentelegraph__*` vs. `MCPTool`), `PostToolUse` `systemMessage` TUI rendering, `[plugins]` auto-load trust requirements, and `[permission]` TOML array shapes.
+- **Implement Phase 2 hooks and permissions blindly from web docs:** Rejected because secondary sources disagreed on camelCase vs. snake_case hook payloads, root `mcp.json`/`hooks.json` auto-discovery, `[plugins].enabled` opt-in, and `[permission]` TOML shapes; running the smoke gate caught the `[plugins].enabled` and `plugin.json` manifest override requirements before writing code.
 
 ## Nix plugin packaging for Grok
 
