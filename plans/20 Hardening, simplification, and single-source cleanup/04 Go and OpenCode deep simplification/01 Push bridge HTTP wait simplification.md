@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 touches:
   - internal/pushbridge/
   - internal/cli/push_bridge_cmd.go

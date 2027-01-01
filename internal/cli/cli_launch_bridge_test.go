@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -18,6 +17,7 @@ import (
 	"github.com/nhooey/agentelegraph/internal/core/display"
 	"github.com/nhooey/agentelegraph/internal/hooks"
 	"github.com/nhooey/agentelegraph/internal/protocol"
+	"github.com/nhooey/agentelegraph/internal/pushbridge"
 )
 
 func TestLaunchDryRunAndCheckBroker(t *testing.T) {
@@ -244,82 +244,91 @@ func TestPushBridgeOnceDeliveryAndOutboxRetry(t *testing.T) {
 					},
 				},
 			})
-		case "/mcp":
-			if r.Method == http.MethodDelete {
-				w.WriteHeader(http.StatusOK)
-				return
-			}
-			var req map[string]any
-			_ = json.NewDecoder(r.Body).Decode(&req)
-			switch req["method"] {
-			case "initialize":
-				w.Header().Set(protocol.HeaderMCPSessionID, "pb-mcp-1")
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"jsonrpc": "2.0",
-					"id":      req["id"],
-					"result":  map[string]any{},
-				})
-			case "notifications/initialized":
-				w.WriteHeader(http.StatusAccepted)
-			case "tools/call":
-				drained.store(true)
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"jsonrpc": "2.0",
-					"id":      req["id"],
-					"result": map[string]any{
-						"structuredContent": map[string]any{
-							"messages": []any{
-								map[string]any{
-									"id":           9,
-									"from_session": "peer-sender",
-									"body":         "hello desktop app",
-								},
-							},
-						},
+		case "/messages/wait":
+			drained.store(true)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"messages": []any{
+					map[string]any{
+						"id":           9,
+						"from_session": "peer-sender",
+						"to_session":   "agy-app-peer",
+						"body":         "hello desktop app",
+						"state":        "delivered",
+						"created_at":   1000,
 					},
-				})
+				},
+				"timed_out":         false,
+				"cancelled":         false,
+				"broker_restarting": false,
+				"echo_rendered":     false,
+			})
+		default:
+			if strings.HasPrefix(r.URL.Path, "/mcp") {
+				t.Errorf("unexpected legacy MCP request to %s", r.URL.Path)
 			}
+			http.NotFound(w, r)
 		}
 	}))
 	defer srv.Close()
 
-	cfg := pushBridgeConfig{
-		harness:         "antigravity-app",
-		baseURL:         srv.URL,
-		mcpURL:          srv.URL + "/mcp",
-		stateDir:        stateDir,
-		display:         display.DefaultDisplayFormat(),
-		pollInterval:    50 * time.Millisecond,
-		agentAPITimeout: time.Second,
-		once:            true,
+	cfg := pushbridge.Config{
+		Harness:         pushbridge.HarnessAntigravityApp,
+		BaseURL:         srv.URL,
+		StateDir:        stateDir,
+		Display:         display.DefaultDisplayFormat(),
+		PollInterval:    50 * time.Millisecond,
+		AgentAPITimeout: time.Second,
+		Once:            true,
 	}
 
 	// 1. Missing agentapi executable -> clean exit 0.
 	var stderr bytes.Buffer
-	if err := runPushBridgeWithRunner(context.Background(), cfg, &fakeAgentAPIRunner{exe: ""}, &stderr); err != nil {
+	if err := pushbridge.Run(context.Background(), cfg, &fakeAgentAPIRunner{exe: ""}, &stderr); err != nil {
 		t.Fatalf("missing agentapi should exit 0, got %v", err)
 	}
 
 	// 2. Failing send persists to outbox and returns non-zero on --once.
 	failingRunner := &fakeAgentAPIRunner{exe: "/bin/agentapi", owned: true, failSend: true}
-	if err := runPushBridgeWithRunner(context.Background(), cfg, failingRunner, &stderr); ExitCode(err) == 0 {
+	if err := pushbridge.Run(context.Background(), cfg, failingRunner, &stderr); ExitCode(err) == 0 {
 		t.Fatalf("expected non-zero exit when agentapi fails, got nil")
 	}
-	pending := loadPendingOutboxEntries(stateDir)
+	pending, err := pushbridge.LoadPendingOutboxEntries(stateDir)
+	if err != nil {
+		t.Fatalf("LoadPendingOutboxEntries failed: %v", err)
+	}
 	if len(pending["conv-app-1"]) != 1 {
 		t.Fatalf("expected 1 pending outbox entry, got %+v", pending)
 	}
 
 	// 3. Subsequent cycle replays outbox and delivers cleanly.
 	okRunner := &fakeAgentAPIRunner{exe: "/bin/agentapi", owned: true, failSend: false}
-	if err := runPushBridgeWithRunner(context.Background(), cfg, okRunner, &stderr); err != nil {
+	if err := pushbridge.Run(context.Background(), cfg, okRunner, &stderr); err != nil {
 		t.Fatalf("replay cycle failed: %v", err)
 	}
 	if len(okRunner.sent) != 1 || !strings.Contains(okRunner.sent[0], "hello desktop app") {
 		t.Fatalf("unexpected delivered messages: %v", okRunner.sent)
 	}
-	if rem := loadPendingOutboxEntries(stateDir); len(rem) != 0 {
+	rem, err := pushbridge.LoadPendingOutboxEntries(stateDir)
+	if err != nil {
+		t.Fatalf("LoadPendingOutboxEntries after replay failed: %v", err)
+	}
+	if len(rem) != 0 {
 		t.Fatalf("outbox should be empty after replay, got %+v", rem)
+	}
+}
+
+func TestPushBridgeCLIValidationAndNonAppExit(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	// 1. Unsupported harness fails cleanly.
+	if _, err := execCmd(t, []string{"push-bridge", "--harness", "unknown-app", "--once"}, ""); err == nil || !strings.Contains(err.Error(), "unsupported push-bridge harness") {
+		t.Fatalf("expected unsupported harness error, got %v", err)
+	}
+
+	// 2. Non-App Antigravity CLI runtime exits cleanly with code 0.
+	t.Setenv(hooks.EnvAntigravityAppDataDir, "/tmp/antigravity-cli")
+	if _, err := execCmd(t, []string{"push-bridge", "--once"}, ""); err != nil {
+		t.Fatalf("expected clean exit 0 inside antigravity-cli runtime, got %v", err)
 	}
 }
 
@@ -339,5 +348,3 @@ func (a *atomicBool) store(v bool) {
 	defer a.mu.Unlock()
 	a.v = v
 }
-
-var _ = strconv.Itoa
