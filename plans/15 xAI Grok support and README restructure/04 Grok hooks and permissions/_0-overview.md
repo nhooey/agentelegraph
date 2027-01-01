@@ -13,9 +13,9 @@ Promote Grok Build CLI from Day-1 MVP to full hook-driven session parity, title 
 
 ## Desired state
 
-- Shared lifecycle hook helpers (`src/hooks/lifecycle.rs`) eliminate duplication between Claude Code and Grok hook modules.
-- `src/hooks/grok/` and `plugins/grok/hooks/hooks.json` enforce `/rename` title parity via `$GROK_HOME/sessions/<encoded-cwd>/<uuid>/summary.json`, pre-register sessions over loopback HTTP on `SessionStart`, patch all six compact MCP tools on `PreToolUse`, and cache `session_secret` + `updates.jsonl` metadata on `PostToolUse`.
-- `nix/harness-permissions.nix` exports `grok.allow`, `flake.nix` exports `packages.<system>.grok-plugin`, and `mux_e2e` / `live_agents_test` cover `grok` cleanly.
+- Shared lifecycle hook helpers (`internal/hooks/lifecycle.go`) eliminate duplication between Claude Code and Grok hook modules.
+- `internal/hooks/grok.go` and `plugins/grok/hooks/hooks.json` enforce `/rename` title parity via `$GROK_HOME/sessions/<encoded-cwd>/<uuid>/summary.json`, pre-register sessions over loopback HTTP on `SessionStart`, patch all six compact MCP tools on `PreToolUse`, and cache `session_secret` + `updates.jsonl` metadata on `PostToolUse`.
+- `nix/harness-permissions.nix` exports `grok.allow`, `flake.nix` exports `packages.<system>.grok-plugin`, and `internal/muxe2e/` / `cmd/agentelegraph-live-test/` cover `grok` cleanly.
 
 ### Check
 
@@ -32,6 +32,6 @@ Promote Grok Build CLI from Day-1 MVP to full hook-driven session parity, title 
 ## Leaf split
 
 - `01 Live grok binary smoke gate.md`: human/live-binary verification gate capturing exact hook, plugin, `summary.json`, and permission schemas from an installed `grok` binary.
-- `02 Extract shared lifecycle hook helpers.md`: behavior-preserving refactoring extracting reusable loopback pre-registration, 6-tool `PreToolUse`, and `PostToolUse` secret caching out of `src/hooks/claude/` into `src/hooks/lifecycle.rs`.
-- `03 Grok lifecycle hooks and title parity.md`: implement `src/hooks/grok/`, `plugins/grok/hooks/hooks.json`, `HookCommand::Grok*`, and (only if required by the gate) `toml_edit` `~/.grok/config.toml` registration.
-- `04 Grok Nix permissions packaging and E2E.md`: add `grok.allow` in `nix/harness-permissions.nix`, `packages.<system>.grok-plugin` in `flake.nix`, `mux_e2e`/`live_agents_test` validation, and Phase 2 doc updates.
+- `02 Extract shared lifecycle hook helpers.md`: behavior-preserving refactoring extracting reusable loopback pre-registration, 6-tool `PreToolUse`, and `PostToolUse` secret caching out of `internal/hooks/claude.go` into `internal/hooks/lifecycle.go`.
+- `03 Grok lifecycle hooks and title parity.md`: implement `internal/hooks/grok.go`, `plugins/grok/hooks.json` (or `plugins/grok/hooks/hooks.json` per smoke gate), `agentelegraph hook grok-*` subcommands in `internal/cli/hook_cmds.go`, and (only if required by the gate) format-preserving `~/.grok/config.toml` registration.
+- `04 Grok Nix permissions packaging and E2E.md`: add `grok.allow` in `nix/harness-permissions.nix`, `packages.<system>.grok-plugin` in `flake.nix`, `internal/muxe2e/` / `cmd/agentelegraph-live-test/` validation, and Phase 2 doc updates.

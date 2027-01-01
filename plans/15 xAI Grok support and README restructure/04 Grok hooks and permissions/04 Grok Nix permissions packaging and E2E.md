@@ -10,7 +10,7 @@ touches:
   - dev/checks/default.nix
   - docs/harnesses.md
   - README.md
-observed-commit: d50c901
+observed-commit: cd83898
 ---
 
 # Grok Nix permissions packaging and E2E
