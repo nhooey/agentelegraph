@@ -462,16 +462,19 @@ export function createEventHook(
 ): (payload: { event: PluginEvent }) => Promise<void> {
   return async ({ event }: { event: PluginEvent }): Promise<void> => {
     if (event?.type === "session.created") {
-      const createdId = event.properties?.info?.id ?? event.properties?.sessionID;
+      const createdId =
+        event.sessionID ?? event.properties?.info?.id ?? event.properties?.sessionID;
       if (typeof createdId === "string" && createdId.length > 0) {
-        await preRegisterSession(createdId, event.properties?.info?.title);
+        const createdTitle = event.title ?? event.properties?.info?.title;
+        await preRegisterSession(createdId, createdTitle);
       }
       return;
     }
     if (event?.type !== "session.deleted") {
       return;
     }
-    const deletedId = event.properties?.info?.id ?? event.properties?.sessionID;
+    const deletedId =
+      event.sessionID ?? event.properties?.info?.id ?? event.properties?.sessionID;
     if (typeof deletedId === "string" && deletedId.length > 0) {
       runtime.stopListener(deletedId);
       runtime.registrations.delete(deletedId);

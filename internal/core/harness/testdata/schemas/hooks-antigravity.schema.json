@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Antigravity root hooks.json (named top-level hook groups, flat + grouped events)",
+  "type": "object",
+  "minProperties": 1,
+  "propertyNames": {
+    "not": {
+      "const": "hooks"
+    }
+  },
+  "additionalProperties": {
+    "type": "object",
+    "minProperties": 1,
+    "additionalProperties": false,
+    "properties": {
+      "SessionStart": {
+        "$ref": "#/$defs/flatHandlers"
+      },
+      "PreInvocation": {
+        "$ref": "#/$defs/flatHandlers"
+      },
+      "PostInvocation": {
+        "$ref": "#/$defs/flatHandlers"
+      },
+      "Stop": {
+        "$ref": "#/$defs/flatHandlers"
+      },
+      "PreToolUse": {
+        "$ref": "#/$defs/groupedHandlers"
+      },
+      "PostToolUse": {
+        "$ref": "#/$defs/groupedHandlers"
+      }
+    }
+  },
+  "$defs": {
+    "commandHandler": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "command"],
+      "properties": {
+        "type": {
+          "const": "command"
+        },
+        "command": {
+          "type": "string",
+          "minLength": 1
+        },
+        "timeout": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "flatHandlers": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/commandHandler"
+      }
+    },
+    "groupedHandlers": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["hooks"],
+        "properties": {
+          "matcher": {
+            "type": "string",
+            "minLength": 1
+          },
+          "hooks": {
+            "$ref": "#/$defs/flatHandlers"
+          }
+        }
+      }
+    }
+  }
+}

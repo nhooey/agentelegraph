@@ -183,8 +183,15 @@
             codexPlugin = {
               enable = true;
               src = ./plugins/codex;
+              include = [
+                "plugin.json"
+                "mcp.json"
+                "hooks"
+                "skills"
+              ];
               postPatch = ''
-                substituteInPlace .mcp.json --replace-fail '"command": "agentelegraph"' '"command": "${agentelegraphBin}"'
+                substituteInPlace mcp.json --replace-fail '"command": "agentelegraph"' '"command": "${agentelegraphBin}"'
+                substituteInPlace hooks/hooks.json --replace-fail '"agentelegraph hook' '"${agentelegraphBin} hook'
                 install -D --mode=u=rw,go=r ${./skills/agentelegraph/SKILL.md} skills/agentelegraph/SKILL.md
               '';
             };

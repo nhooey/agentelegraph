@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Codex PreToolUse codex_hook_specific response envelope",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["continue"],
+      "properties": {
+        "continue": {
+          "const": true
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["hookSpecificOutput"],
+      "properties": {
+        "hookSpecificOutput": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["hookEventName", "permissionDecision", "updatedInput"],
+              "properties": {
+                "hookEventName": {
+                  "const": "PreToolUse"
+                },
+                "permissionDecision": {
+                  "const": "allow"
+                },
+                "updatedInput": {
+                  "type": "object",
+                  "minProperties": 1
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["hookEventName", "permissionDecision", "permissionDecisionReason"],
+              "properties": {
+                "hookEventName": {
+                  "const": "PreToolUse"
+                },
+                "permissionDecision": {
+                  "const": "deny"
+                },
+                "permissionDecisionReason": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

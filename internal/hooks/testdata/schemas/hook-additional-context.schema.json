@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Claude Code / Codex SessionStart and UserPromptSubmit additionalContext envelope",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["hookSpecificOutput"],
+  "properties": {
+    "hookSpecificOutput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["hookEventName", "additionalContext"],
+      "properties": {
+        "hookEventName": {
+          "enum": ["SessionStart", "UserPromptSubmit"]
+        },
+        "additionalContext": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  }
+}

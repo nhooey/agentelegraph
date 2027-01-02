@@ -55,12 +55,55 @@ const (
 	McpConfigSchemaAgentPluginsV1 McpConfigSchema = "agent_plugins_v1"
 )
 
+// CanonicalHookModes lists canonical agent-harness-specs hook enforcement modes in strictness order.
+var CanonicalHookModes = []string{"off", "remind", "block"}
+
+// WireEnvelopeStyle identifies the canonical agent-harness-specs hook wire envelope dialect.
+type WireEnvelopeStyle string
+
+const (
+	WireEnvelopeAntigravityProtoJSON WireEnvelopeStyle = "antigravity_protojson"
+	WireEnvelopeClaudeHookSpecific   WireEnvelopeStyle = "claude_hook_specific"
+	WireEnvelopeCodexHookSpecific    WireEnvelopeStyle = "codex_hook_specific"
+	WireEnvelopeGrokStdinJSON        WireEnvelopeStyle = "grok_stdin_json"
+	WireEnvelopeOpenCodeInProcess    WireEnvelopeStyle = "opencode_in_process"
+)
+
+// HookConfigShape matches agent-harness-specs execution_model.config_shapes values.
+type HookConfigShape string
+
+const (
+	HookConfigShapeFlat       HookConfigShape = "flat"
+	HookConfigShapeGrouped    HookConfigShape = "grouped"
+	HookConfigShapeCodeExport HookConfigShape = "code_export"
+)
+
+// SpecContract captures the canonical agent-harness-specs metadata for a harness.
+type SpecContract struct {
+	SpecID               string
+	EnvelopeStyle        WireEnvelopeStyle
+	ExitCodeBlock        *int
+	ConfigShapes         []HookConfigShape
+	ManifestPath         string
+	HookFilePath         string
+	MCPConfigPaths       []string
+	MCPNamingPattern     string
+	AgentPluginsStandard string
+	VendorNamespaceDir   string
+	LifecycleEvents      map[string]string
+}
+
+func intPtr(v int) *int {
+	return &v
+}
+
 // PreToolUseHookSchema identifies the JSON envelope schema expected by a harness's PreToolUse hook stdout.
 type PreToolUseHookSchema string
 
 const (
 	PreToolUseHookSchemaClaudeCode  PreToolUseHookSchema = "claude_code"
 	PreToolUseHookSchemaAntigravity PreToolUseHookSchema = "antigravity"
+	PreToolUseHookSchemaCodex       PreToolUseHookSchema = "codex"
 	PreToolUseHookSchemaNone        PreToolUseHookSchema = "none"
 )
 
@@ -134,6 +177,7 @@ type Adapter struct {
 	DefaultSupportsClaudeChannel   bool
 	DisplayCapability              display.DisplayCapability
 	PreToolUseHookSchema           PreToolUseHookSchema
+	Spec                           SpecContract
 	Setup                          SetupLayout
 	RenameHint                     string
 	SessionTitleFlags              []string
@@ -166,6 +210,15 @@ func (a Adapter) ShouldInjectRegisterPrompt(mode core.RegisterMode, preRegistrat
 	default:
 		return !preRegistrationEnabled
 	}
+}
+
+// FormatMCPToolName renders an MCP tool name according to this harness's canonical mcp_naming pattern.
+func (a Adapter) FormatMCPToolName(server, tool string) string {
+	if a.Spec.MCPNamingPattern == "" {
+		return tool
+	}
+	r := strings.NewReplacer("<server>", server, "<tool>", tool)
+	return r.Replace(a.Spec.MCPNamingPattern)
 }
 
 // BuildLaunchArgs purely assembles the harness CLI argument vector for `agentelegraph launch`.
@@ -220,6 +273,27 @@ var registry = []Adapter{
 		Aliases:              aliasesForVendor("antigravity"),
 		DisplayCapability:    display.DisplayCapabilityProgrammaticInlineMarkdown,
 		PreToolUseHookSchema: PreToolUseHookSchemaAntigravity,
+		Spec: SpecContract{
+			SpecID:               "antigravity-cli",
+			EnvelopeStyle:        WireEnvelopeAntigravityProtoJSON,
+			ExitCodeBlock:        intPtr(0),
+			ConfigShapes:         []HookConfigShape{HookConfigShapeFlat, HookConfigShapeGrouped},
+			ManifestPath:         "plugin.json",
+			HookFilePath:         "hooks.json",
+			MCPConfigPaths:       []string{"mcp_config.json"},
+			MCPNamingPattern:     "mcp_<server>_<tool>",
+			AgentPluginsStandard: "1.1.0",
+			VendorNamespaceDir:   "com.google.antigravity",
+			LifecycleEvents: map[string]string{
+				"session.start":        "SessionStart",
+				"prompt.before_submit": "PreInvocation",
+				"model.before_call":    "PreInvocation",
+				"model.after_call":     "PostInvocation",
+				"tool.before_execute":  "PreToolUse",
+				"tool.after_execute":   "PostToolUse",
+				"turn.before_stop":     "Stop",
+			},
+		},
 		Setup: SetupLayout{
 			Kind:        SetupLayoutPluginBundle,
 			RootRel:     []string{".gemini", "config", "plugins", "agentelegraph"},
@@ -251,6 +325,23 @@ var registry = []Adapter{
 		DefaultSupportsClaudeChannel: true,
 		DisplayCapability:            display.DisplayCapabilityProgrammaticChannelAndHook,
 		PreToolUseHookSchema:         PreToolUseHookSchemaClaudeCode,
+		Spec: SpecContract{
+			SpecID:           "claude-code",
+			EnvelopeStyle:    WireEnvelopeClaudeHookSpecific,
+			ExitCodeBlock:    intPtr(2),
+			ConfigShapes:     []HookConfigShape{HookConfigShapeGrouped, HookConfigShapeCodeExport},
+			ManifestPath:     ".claude-plugin/plugin.json",
+			HookFilePath:     "hooks/hooks.json",
+			MCPConfigPaths:   []string{".mcp.json", ".claude-plugin/plugin.json"},
+			MCPNamingPattern: "mcp__<server>__<tool>",
+			LifecycleEvents: map[string]string{
+				"session.start":        "SessionStart",
+				"prompt.before_submit": "UserPromptSubmit",
+				"tool.before_execute":  "PreToolUse",
+				"tool.after_execute":   "PostToolUse",
+				"turn.before_stop":     "Stop",
+			},
+		},
 		Setup: SetupLayout{
 			Kind:        SetupLayoutPluginBundle,
 			RootRel:     []string{".claude", "plugins", "agentelegraph"},
@@ -276,13 +367,33 @@ var registry = []Adapter{
 		SupportsLaunchPreRegister: true,
 		Aliases:                   aliasesForVendor("codex"),
 		DisplayCapability:         display.DisplayCapabilitySkillEcho,
-		PreToolUseHookSchema:      PreToolUseHookSchemaNone,
+		PreToolUseHookSchema:      PreToolUseHookSchemaCodex,
+		Spec: SpecContract{
+			SpecID:               "codex",
+			EnvelopeStyle:        WireEnvelopeCodexHookSpecific,
+			ExitCodeBlock:        intPtr(2),
+			ConfigShapes:         []HookConfigShape{HookConfigShapeGrouped},
+			ManifestPath:         "plugin.json",
+			HookFilePath:         "hooks/hooks.json",
+			MCPConfigPaths:       []string{"mcp.json", ".mcp.json"},
+			MCPNamingPattern:     "mcp__<server>__<tool>",
+			AgentPluginsStandard: "1.0.0",
+			VendorNamespaceDir:   "extensions.com.openai",
+			LifecycleEvents: map[string]string{
+				"session.start":        "SessionStart",
+				"prompt.before_submit": "UserPromptSubmit",
+				"tool.before_execute":  "PreToolUse",
+				"tool.after_execute":   "PostToolUse",
+				"turn.before_stop":     "Stop",
+			},
+		},
 		Setup: SetupLayout{
 			Kind:        SetupLayoutPluginBundle,
 			RootRel:     []string{".codex", "plugins", "agentelegraph"},
-			ManifestRel: []string{".codex-plugin", "plugin.json"},
-			MCPRel:      []string{".mcp.json"},
-			MCPSchema:   McpConfigSchemaLegacyClaude,
+			ManifestRel: []string{"plugin.json"},
+			MCPRel:      []string{"mcp.json"},
+			MCPSchema:   McpConfigSchemaAgentPluginsV1,
+			HooksRel:    []string{"hooks", "hooks.json"},
 		},
 		RenameHint:                "name the Codex session first",
 		SessionTitleFlags:         []string{"--session-title"},
@@ -304,6 +415,24 @@ var registry = []Adapter{
 		Aliases:                   aliasesForVendor("grok"),
 		DisplayCapability:         display.DisplayCapabilitySkillEcho,
 		PreToolUseHookSchema:      PreToolUseHookSchemaClaudeCode,
+		Spec: SpecContract{
+			SpecID:             "grok-build",
+			EnvelopeStyle:      WireEnvelopeGrokStdinJSON,
+			ExitCodeBlock:      intPtr(2),
+			ConfigShapes:       []HookConfigShape{HookConfigShapeGrouped},
+			ManifestPath:       "plugin.json",
+			HookFilePath:       "hooks/hooks.json",
+			MCPConfigPaths:     []string{".mcp.json", "plugin.json"},
+			MCPNamingPattern:   "<server>__<tool>",
+			VendorNamespaceDir: ".grok-plugin",
+			LifecycleEvents: map[string]string{
+				"session.start":        "SessionStart",
+				"prompt.before_submit": "UserPromptSubmit",
+				"tool.before_execute":  "PreToolUse",
+				"tool.after_execute":   "PostToolUse",
+				"turn.before_stop":     "Stop",
+			},
+		},
 		Setup: SetupLayout{
 			Kind:        SetupLayoutPluginBundle,
 			RootRel:     []string{".grok", "plugins", "agentelegraph"},
@@ -328,6 +457,21 @@ var registry = []Adapter{
 		Aliases:              aliasesForVendor("opencode"),
 		DisplayCapability:    display.DisplayCapabilityProgrammaticTuiToast,
 		PreToolUseHookSchema: PreToolUseHookSchemaNone,
+		Spec: SpecContract{
+			SpecID:           "opencode",
+			EnvelopeStyle:    WireEnvelopeOpenCodeInProcess,
+			ExitCodeBlock:    nil,
+			ConfigShapes:     []HookConfigShape{HookConfigShapeCodeExport},
+			ManifestPath:     "package.json",
+			HookFilePath:     "server.ts",
+			MCPNamingPattern: "<server>_<tool>",
+			LifecycleEvents: map[string]string{
+				"session.start":       "session.created",
+				"session.end":         "session.deleted",
+				"tool.before_execute": `ctx.tool.hook("execute.before")`,
+				"tool.after_execute":  `ctx.tool.hook("execute.after")`,
+			},
+		},
 		Setup: SetupLayout{
 			Kind:             SetupLayoutOpenCodeConfig,
 			RootRel:          []string{".config", "opencode"},
@@ -358,6 +502,20 @@ func All() []Adapter {
 func Lookup(h Harness) (Adapter, bool) {
 	for _, a := range registry {
 		if a.Harness == h {
+			return a, true
+		}
+	}
+	return Adapter{}, false
+}
+
+// LookupBySpecID returns the Adapter matching a canonical agent-harness-specs harness ID.
+func LookupBySpecID(specID string) (Adapter, bool) {
+	normalized := strings.ToLower(strings.TrimSpace(specID))
+	if normalized == "" {
+		return Adapter{}, false
+	}
+	for _, a := range registry {
+		if a.Spec.SpecID == normalized {
 			return a, true
 		}
 	}

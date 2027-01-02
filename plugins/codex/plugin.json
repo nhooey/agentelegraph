@@ -1,0 +1,11 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "agentelegraph",
+  "version": "0.7.0",
+  "description": "Local Streamable HTTP MCP broker plugin for Codex peer-to-peer messaging.",
+  "author": {
+    "name": "nhooey"
+  },
+  "repository": "https://github.com/nhooey/agentelegraph",
+  "license": "MIT"
+}

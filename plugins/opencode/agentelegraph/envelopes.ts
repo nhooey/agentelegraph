@@ -82,20 +82,36 @@ export function extractCallerAwareness(raw: unknown): CallerAwareness | undefine
   };
 }
 
+const MAX_ENVELOPE_UNWRAP_DEPTH = 6;
+
+const ENVELOPE_WRAPPER_KEYS = [
+  "structuredContent",
+  "structured_content",
+  "content",
+  "result",
+  "output",
+] as const;
+
 export function unwrapEnvelopeMatching(
   raw: unknown,
   predicate: (obj: Record<string, unknown>) => boolean,
+  depth = 0,
 ): Record<string, unknown> | undefined {
+  if (depth > MAX_ENVELOPE_UNWRAP_DEPTH || raw === null || raw === undefined) {
+    return undefined;
+  }
   if (typeof raw === "string") {
     const parsed = parseJsonSafe(raw);
-    return parsed !== undefined ? unwrapEnvelopeMatching(parsed, predicate) : undefined;
+    return parsed !== undefined
+      ? unwrapEnvelopeMatching(parsed, predicate, depth + 1)
+      : undefined;
   }
   if (Array.isArray(raw)) {
     for (const block of raw) {
       if (typeof block === "object" && block !== null) {
         const text = (block as Record<string, unknown>).text;
         if (typeof text === "string") {
-          const inner = unwrapEnvelopeMatching(text, predicate);
+          const inner = unwrapEnvelopeMatching(text, predicate, depth + 1);
           if (inner) {
             return inner;
           }
@@ -104,16 +120,19 @@ export function unwrapEnvelopeMatching(
     }
     return undefined;
   }
-  if (typeof raw === "object" && raw !== null) {
+  if (typeof raw === "object") {
     const obj = raw as Record<string, unknown>;
     if (predicate(obj)) {
       return obj;
     }
-    if (Array.isArray(obj.content)) {
-      return unwrapEnvelopeMatching(obj.content, predicate);
-    }
-    if (typeof obj.result === "object" && obj.result !== null) {
-      return unwrapEnvelopeMatching(obj.result, predicate);
+    for (const key of ENVELOPE_WRAPPER_KEYS) {
+      const inner = obj[key];
+      if (inner !== undefined && inner !== null) {
+        const found = unwrapEnvelopeMatching(inner, predicate, depth + 1);
+        if (found) {
+          return found;
+        }
+      }
     }
   }
   return undefined;

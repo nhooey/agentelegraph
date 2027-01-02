@@ -1,0 +1,3142 @@
+{
+  "canonical": {
+    "lifecycle": {
+      "events": {
+        "compaction.after": {
+          "boundary_kind": "lifecycle_transition",
+          "domain": "compaction",
+          "supported_capabilities": [
+            "observe",
+            "inject_context"
+          ],
+          "synchronous_capable": true
+        },
+        "compaction.before": {
+          "boundary_kind": "intercept_before",
+          "domain": "compaction",
+          "supported_capabilities": [
+            "observe",
+            "block",
+            "inject_context"
+          ],
+          "synchronous_capable": true
+        },
+        "model.after_call": {
+          "boundary_kind": "intercept_after",
+          "domain": "model",
+          "supported_capabilities": [
+            "observe",
+            "block",
+            "inject_context",
+            "veto_stop"
+          ],
+          "synchronous_capable": true
+        },
+        "model.after_switch": {
+          "boundary_kind": "lifecycle_transition",
+          "domain": "model",
+          "supported_capabilities": [
+            "observe"
+          ],
+          "synchronous_capable": false
+        },
+        "model.before_call": {
+          "boundary_kind": "intercept_before",
+          "domain": "model",
+          "supported_capabilities": [
+            "observe",
+            "block",
+            "mutate_input",
+            "inject_context"
+          ],
+          "synchronous_capable": true
+        },
+        "model.before_switch": {
+          "boundary_kind": "intercept_before",
+          "domain": "model",
+          "supported_capabilities": [
+            "observe",
+            "block"
+          ],
+          "synchronous_capable": true
+        },
+        "model.messages_transform": {
+          "boundary_kind": "transform",
+          "domain": "model",
+          "supported_capabilities": [
+            "mutate_input"
+          ],
+          "synchronous_capable": true
+        },
+        "model.system_transform": {
+          "boundary_kind": "transform",
+          "domain": "model",
+          "supported_capabilities": [
+            "mutate_input"
+          ],
+          "synchronous_capable": true
+        },
+        "model.tool_definition_transform": {
+          "boundary_kind": "transform",
+          "domain": "model",
+          "supported_capabilities": [
+            "mutate_input"
+          ],
+          "synchronous_capable": true
+        },
+        "permission.before_ask": {
+          "boundary_kind": "intercept_before",
+          "domain": "permission",
+          "supported_capabilities": [
+            "observe",
+            "block",
+            "ask_user",
+            "mutate_input"
+          ],
+          "synchronous_capable": true
+        },
+        "permission.denied": {
+          "boundary_kind": "lifecycle_transition",
+          "domain": "permission",
+          "supported_capabilities": [
+            "observe",
+            "inject_context"
+          ],
+          "synchronous_capable": true
+        },
+        "permission.elicitation_after": {
+          "boundary_kind": "intercept_after",
+          "domain": "permission",
+          "supported_capabilities": [
+            "observe",
+            "block",
+            "mutate_output_rmw"
+          ],
+          "synchronous_capable": true
+        },
+        "permission.elicitation_before": {
+          "boundary_kind": "intercept_before",
+          "domain": "permission",
+          "supported_capabilities": [
+            "observe",
+            "block",
+            "mutate_input"
+          ],
+          "synchronous_capable": true
+        },
+        "prompt.after_command_execute": {
+          "boundary_kind": "intercept_after",
+          "domain": "prompt",
+          "supported_capabilities": [
+            "observe"
+          ],
+          "synchronous_capable": false
+        },
+        "prompt.before_command_expand": {
+          "boundary_kind": "intercept_before",
+          "domain": "prompt",
+          "supported_capabilities": [
+            "observe",
+            "block",
+            "mutate_input",
+            "inject_context"
+          ],
+          "synchronous_capable": true
+        },
+        "prompt.before_submit": {
+          "boundary_kind": "intercept_before",
+          "domain": "prompt",
+          "supported_capabilities": [
+            "observe",
+            "block",
+            "mutate_input",
+            "inject_context"
+          ],
+          "synchronous_capable": true
+        },
+        "session.config_changed": {
+          "boundary_kind": "lifecycle_transition",
+          "domain": "session",
+          "supported_capabilities": [
+            "observe",
+            "block"
+          ],
+          "synchronous_capable": true
+        },
+        "session.cwd_changed": {
+          "boundary_kind": "lifecycle_transition",
+          "domain": "session",
+          "supported_capabilities": [
+            "observe"
+          ],
+          "synchronous_capable": false
+        },
+        "session.directory_added": {
+          "boundary_kind": "lifecycle_transition",
+          "domain": "session",
+          "supported_capabilities": [
+            "observe"
+          ],
+          "synchronous_capable": false
+        },
+        "session.end": {
+          "boundary_kind": "lifecycle_transition",
+          "domain": "session",
+          "supported_capabilities": [
+            "observe"
+          ],
+          "synchronous_capable": false
+        },
+        "session.file_changed": {
+          "boundary_kind": "lifecycle_transition",
+          "domain": "session",
+          "supported_capabilities": [
+            "observe"
+          ],
+          "synchronous_capable": false
+        },
+        "session.instructions_loaded": {
+          "boundary_kind": "lifecycle_transition",
+          "domain": "session",
+          "supported_capabilities": [
+            "observe"
+          ],
+          "synchronous_capable": false
+        },
+        "session.setup": {
+          "boundary_kind": "lifecycle_transition",
+          "domain": "session",
+          "supported_capabilities": [
+            "observe",
+            "inject_context"
+          ],
+          "synchronous_capable": true
+        },
+        "session.shell_env": {
+          "boundary_kind": "transform",
+          "domain": "session",
+          "supported_capabilities": [
+            "mutate_input"
+          ],
+          "synchronous_capable": true
+        },
+        "session.start": {
+          "boundary_kind": "lifecycle_transition",
+          "domain": "session",
+          "supported_capabilities": [
+            "observe",
+            "inject_context"
+          ],
+          "synchronous_capable": true
+        },
+        "session.worktree_created": {
+          "boundary_kind": "lifecycle_transition",
+          "domain": "session",
+          "supported_capabilities": [
+            "observe",
+            "block"
+          ],
+          "synchronous_capable": true
+        },
+        "session.worktree_removed": {
+          "boundary_kind": "lifecycle_transition",
+          "domain": "session",
+          "supported_capabilities": [
+            "observe"
+          ],
+          "synchronous_capable": false
+        },
+        "subagent.start": {
+          "boundary_kind": "lifecycle_transition",
+          "domain": "subagent",
+          "supported_capabilities": [
+            "observe",
+            "inject_context"
+          ],
+          "synchronous_capable": true
+        },
+        "subagent.stop": {
+          "boundary_kind": "lifecycle_transition",
+          "domain": "subagent",
+          "supported_capabilities": [
+            "observe",
+            "veto_stop"
+          ],
+          "synchronous_capable": true
+        },
+        "subagent.teammate_idle": {
+          "boundary_kind": "lifecycle_transition",
+          "domain": "subagent",
+          "supported_capabilities": [
+            "observe",
+            "veto_stop"
+          ],
+          "synchronous_capable": true
+        },
+        "task.completed": {
+          "boundary_kind": "lifecycle_transition",
+          "domain": "task",
+          "supported_capabilities": [
+            "observe",
+            "block"
+          ],
+          "synchronous_capable": true
+        },
+        "task.created": {
+          "boundary_kind": "lifecycle_transition",
+          "domain": "task",
+          "supported_capabilities": [
+            "observe",
+            "block"
+          ],
+          "synchronous_capable": true
+        },
+        "tool.after_batch": {
+          "boundary_kind": "intercept_after",
+          "domain": "tool",
+          "supported_capabilities": [
+            "observe",
+            "inject_context"
+          ],
+          "synchronous_capable": true
+        },
+        "tool.after_execute": {
+          "boundary_kind": "intercept_after",
+          "domain": "tool",
+          "supported_capabilities": [
+            "observe",
+            "mutate_output_blind",
+            "mutate_output_rmw",
+            "inject_context"
+          ],
+          "synchronous_capable": true
+        },
+        "tool.after_failure": {
+          "boundary_kind": "intercept_after",
+          "domain": "tool",
+          "supported_capabilities": [
+            "observe",
+            "inject_context"
+          ],
+          "synchronous_capable": true
+        },
+        "tool.before_execute": {
+          "boundary_kind": "intercept_before",
+          "domain": "tool",
+          "supported_capabilities": [
+            "observe",
+            "block",
+            "ask_user",
+            "force_ask",
+            "defer",
+            "mutate_input",
+            "inject_context"
+          ],
+          "synchronous_capable": true
+        },
+        "tool.before_skill_shell": {
+          "boundary_kind": "intercept_before",
+          "domain": "tool",
+          "supported_capabilities": [
+            "observe",
+            "block"
+          ],
+          "synchronous_capable": true
+        },
+        "turn.before_stop": {
+          "boundary_kind": "intercept_before",
+          "domain": "turn",
+          "supported_capabilities": [
+            "observe",
+            "veto_stop",
+            "inject_context"
+          ],
+          "synchronous_capable": true
+        },
+        "turn.error": {
+          "boundary_kind": "lifecycle_transition",
+          "domain": "turn",
+          "supported_capabilities": [
+            "observe"
+          ],
+          "synchronous_capable": false
+        },
+        "turn.idle": {
+          "boundary_kind": "lifecycle_transition",
+          "domain": "turn",
+          "supported_capabilities": [
+            "observe"
+          ],
+          "synchronous_capable": false
+        },
+        "turn.interrupt": {
+          "boundary_kind": "lifecycle_transition",
+          "domain": "turn",
+          "supported_capabilities": [
+            "observe"
+          ],
+          "synchronous_capable": false
+        },
+        "turn.notification": {
+          "boundary_kind": "lifecycle_transition",
+          "domain": "turn",
+          "supported_capabilities": [
+            "observe"
+          ],
+          "synchronous_capable": false
+        }
+      },
+      "hook_modes": [
+        "off",
+        "remind",
+        "block"
+      ],
+      "schema_version": 1
+    },
+    "plugins": {
+      "packaging_invariants": [
+        "packaging.activation_scopes",
+        "packaging.agent_plugins_standard",
+        "packaging.component_isolation",
+        "packaging.hook_file_path",
+        "packaging.manifest",
+        "packaging.marketplace",
+        "packaging.readonly_store",
+        "packaging.symlink_tolerance",
+        "packaging.vendor_namespace_dir"
+      ],
+      "schema_version": 1,
+      "surfaces": [
+        "plugin.commands",
+        "plugin.custom_tools",
+        "plugin.hooks",
+        "plugin.mcp_servers",
+        "plugin.push_channels",
+        "plugin.rules",
+        "plugin.runtime_transforms",
+        "plugin.skills",
+        "plugin.subagents",
+        "plugin.tui"
+      ]
+    }
+  },
+  "harnesses": {
+    "antigravity-cli": {
+      "lifecycle": {
+        "events": {
+          "compaction.after": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "compaction.before": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "model.after_call": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "block",
+              "inject_context",
+              "veto_stop"
+            ],
+            "config_shape": "flat",
+            "native_name": "PostInvocation",
+            "verification_status": "verified"
+          },
+          "model.after_switch": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "model.before_call": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "block",
+              "inject_context"
+            ],
+            "config_shape": "flat",
+            "native_name": "PreInvocation",
+            "verification_status": "verified"
+          },
+          "model.before_switch": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "model.messages_transform": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "model.system_transform": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "model.tool_definition_transform": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "permission.before_ask": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "permission.denied": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "permission.elicitation_after": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "permission.elicitation_before": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "prompt.after_command_execute": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "prompt.before_command_expand": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "prompt.before_submit": {
+            "aliases": [
+              "UserPromptSubmit"
+            ],
+            "capabilities": [
+              "observe",
+              "block",
+              "inject_context"
+            ],
+            "config_shape": "flat",
+            "native_name": "PreInvocation",
+            "verification_status": "partial"
+          },
+          "session.config_changed": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "session.cwd_changed": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "session.directory_added": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "session.end": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "session.file_changed": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "session.instructions_loaded": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "session.setup": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "session.shell_env": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "session.start": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "inject_context"
+            ],
+            "config_shape": "flat",
+            "native_name": "SessionStart",
+            "verification_status": "partial"
+          },
+          "session.worktree_created": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "session.worktree_removed": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "subagent.start": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": "grouped",
+            "native_name": "PreToolUse",
+            "verification_status": "partial"
+          },
+          "subagent.stop": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "subagent.teammate_idle": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "task.completed": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "task.created": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "tool.after_batch": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "tool.after_execute": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "mutate_output_blind",
+              "mutate_output_rmw"
+            ],
+            "config_shape": "grouped",
+            "native_name": "PostToolUse",
+            "verification_status": "verified"
+          },
+          "tool.after_failure": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": "grouped",
+            "native_name": "PostToolUse",
+            "verification_status": "partial"
+          },
+          "tool.before_execute": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "block",
+              "ask_user",
+              "force_ask",
+              "mutate_input"
+            ],
+            "config_shape": "grouped",
+            "native_name": "PreToolUse",
+            "verification_status": "verified"
+          },
+          "tool.before_skill_shell": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "turn.before_stop": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "veto_stop",
+              "inject_context"
+            ],
+            "config_shape": "flat",
+            "native_name": "Stop",
+            "verification_status": "verified"
+          },
+          "turn.error": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": "flat",
+            "native_name": "Stop",
+            "verification_status": "partial"
+          },
+          "turn.idle": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": "flat",
+            "native_name": "Stop",
+            "verification_status": "partial"
+          },
+          "turn.interrupt": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": "flat",
+            "native_name": "Stop",
+            "verification_status": "partial"
+          },
+          "turn.notification": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          }
+        },
+        "execution_model": {
+          "config_shapes": [
+            "flat",
+            "grouped"
+          ],
+          "fail_policy_default": "fail_open",
+          "handler_types": [
+            "command"
+          ],
+          "matcher_model": "regex",
+          "transport": "stdin_stdout",
+          "wire_schema": {
+            "envelope_style": "antigravity_protojson",
+            "exit_code_block": 0,
+            "verdict_map": {
+              "allow": "{\"decision\": \"allow\"}",
+              "ask": "{\"decision\": \"ask\"}",
+              "block": "{\"decision\": \"deny\", \"reason\": \"...\"}",
+              "deny": "{\"decision\": \"deny\", \"reason\": \"...\"}",
+              "force_ask": "{\"decision\": \"force_ask\"}"
+            }
+          }
+        }
+      },
+      "meta": {
+        "binary": "agy",
+        "display_name": "Antigravity CLI",
+        "harness": "antigravity-cli",
+        "vendor": "Google"
+      },
+      "plugins": {
+        "install_mode": "symlink",
+        "packaging": {
+          "packaging.activation_scopes": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": null,
+            "verification_status": "verified"
+          },
+          "packaging.agent_plugins_standard": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": "1.1.0",
+            "verification_status": "partial"
+          },
+          "packaging.component_isolation": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": null,
+            "verification_status": "unverified"
+          },
+          "packaging.hook_file_path": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": "hooks.json",
+            "verification_status": "verified"
+          },
+          "packaging.manifest": {
+            "format": "json",
+            "package_exports": [],
+            "paths": [],
+            "value": "plugin.json",
+            "verification_status": "verified"
+          },
+          "packaging.marketplace": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": false,
+            "verification_status": "verified"
+          },
+          "packaging.readonly_store": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": true,
+            "verification_status": "verified"
+          },
+          "packaging.symlink_tolerance": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": "inside_root_only",
+            "verification_status": "verified"
+          },
+          "packaging.vendor_namespace_dir": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": "com.google.antigravity",
+            "verification_status": "verified"
+          }
+        },
+        "surfaces": {
+          "plugin.commands": {
+            "native_name": "/<skill-name>",
+            "paths": [
+              "skills/<name>/SKILL.md"
+            ],
+            "verification_status": "partial"
+          },
+          "plugin.custom_tools": {
+            "native_name": null,
+            "paths": [],
+            "verification_status": "unsupported"
+          },
+          "plugin.hooks": {
+            "native_name": "hooks.json",
+            "paths": [
+              "hooks.json"
+            ],
+            "verification_status": "verified"
+          },
+          "plugin.mcp_servers": {
+            "native_name": null,
+            "paths": [
+              "mcp_config.json"
+            ],
+            "verification_status": "verified"
+          },
+          "plugin.push_channels": {
+            "native_name": null,
+            "paths": [],
+            "verification_status": "unsupported"
+          },
+          "plugin.rules": {
+            "native_name": null,
+            "paths": [
+              "rules/AGENTS.md",
+              "rules/GEMINI.md",
+              "rules/<name>.md"
+            ],
+            "verification_status": "verified"
+          },
+          "plugin.runtime_transforms": {
+            "native_name": null,
+            "paths": [],
+            "verification_status": "unsupported"
+          },
+          "plugin.skills": {
+            "native_name": null,
+            "paths": [
+              "skills/<name>/SKILL.md"
+            ],
+            "verification_status": "verified"
+          },
+          "plugin.subagents": {
+            "native_name": null,
+            "paths": [
+              "agents/<name>.md",
+              "agents/<name>/agent.md"
+            ],
+            "verification_status": "verified"
+          },
+          "plugin.tui": {
+            "native_name": null,
+            "paths": [],
+            "verification_status": "unsupported"
+          }
+        }
+      },
+      "tools": {
+        "mcp_naming_pattern": "mcp_<server>_<tool>"
+      }
+    },
+    "claude-code": {
+      "lifecycle": {
+        "events": {
+          "compaction.after": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "PostCompact",
+            "verification_status": "verified"
+          },
+          "compaction.before": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "block",
+              "inject_context"
+            ],
+            "config_shape": null,
+            "native_name": "PreCompact",
+            "verification_status": "verified"
+          },
+          "model.after_call": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "turn.step",
+            "verification_status": "partial"
+          },
+          "model.after_switch": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "PostModelSwitch",
+            "verification_status": "verified"
+          },
+          "model.before_call": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "block",
+              "mutate_input"
+            ],
+            "config_shape": null,
+            "native_name": "turn.step",
+            "verification_status": "partial"
+          },
+          "model.before_switch": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "block"
+            ],
+            "config_shape": null,
+            "native_name": "PreModelSwitch",
+            "verification_status": "verified"
+          },
+          "model.messages_transform": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unverified"
+          },
+          "model.system_transform": {
+            "aliases": [],
+            "capabilities": [
+              "mutate_input"
+            ],
+            "config_shape": null,
+            "native_name": "prompt.section",
+            "verification_status": "partial"
+          },
+          "model.tool_definition_transform": {
+            "aliases": [
+              "tool.offer"
+            ],
+            "capabilities": [
+              "mutate_input"
+            ],
+            "config_shape": null,
+            "native_name": "tool.describe",
+            "verification_status": "partial"
+          },
+          "permission.before_ask": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "block",
+              "ask_user",
+              "mutate_input"
+            ],
+            "config_shape": null,
+            "native_name": "PermissionRequest",
+            "verification_status": "verified"
+          },
+          "permission.denied": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "inject_context"
+            ],
+            "config_shape": null,
+            "native_name": "PermissionDenied",
+            "verification_status": "partial"
+          },
+          "permission.elicitation_after": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "block",
+              "mutate_output_rmw"
+            ],
+            "config_shape": null,
+            "native_name": "ElicitationResult",
+            "verification_status": "verified"
+          },
+          "permission.elicitation_before": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "block",
+              "mutate_input"
+            ],
+            "config_shape": null,
+            "native_name": "Elicitation",
+            "verification_status": "verified"
+          },
+          "prompt.after_command_execute": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "prompt.before_command_expand": {
+            "aliases": [
+              "command.run"
+            ],
+            "capabilities": [
+              "observe",
+              "block",
+              "mutate_input",
+              "inject_context"
+            ],
+            "config_shape": null,
+            "native_name": "UserPromptExpansion",
+            "verification_status": "verified"
+          },
+          "prompt.before_submit": {
+            "aliases": [
+              "prompt.submit"
+            ],
+            "capabilities": [
+              "observe",
+              "block",
+              "mutate_input",
+              "inject_context"
+            ],
+            "config_shape": null,
+            "native_name": "UserPromptSubmit",
+            "verification_status": "verified"
+          },
+          "session.config_changed": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "block"
+            ],
+            "config_shape": null,
+            "native_name": "ConfigChange",
+            "verification_status": "verified"
+          },
+          "session.cwd_changed": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "CwdChanged",
+            "verification_status": "verified"
+          },
+          "session.directory_added": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "DirectoryAdded",
+            "verification_status": "verified"
+          },
+          "session.end": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "SessionEnd",
+            "verification_status": "verified"
+          },
+          "session.file_changed": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "FileChanged",
+            "verification_status": "verified"
+          },
+          "session.instructions_loaded": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "InstructionsLoaded",
+            "verification_status": "verified"
+          },
+          "session.setup": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "Setup",
+            "verification_status": "verified"
+          },
+          "session.shell_env": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "session.start": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "inject_context"
+            ],
+            "config_shape": null,
+            "native_name": "SessionStart",
+            "verification_status": "verified"
+          },
+          "session.worktree_created": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "block"
+            ],
+            "config_shape": null,
+            "native_name": "WorktreeCreate",
+            "verification_status": "verified"
+          },
+          "session.worktree_removed": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "WorktreeRemove",
+            "verification_status": "verified"
+          },
+          "subagent.start": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "inject_context"
+            ],
+            "config_shape": null,
+            "native_name": "SubagentStart",
+            "verification_status": "verified"
+          },
+          "subagent.stop": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "veto_stop"
+            ],
+            "config_shape": null,
+            "native_name": "SubagentStop",
+            "verification_status": "verified"
+          },
+          "subagent.teammate_idle": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "veto_stop"
+            ],
+            "config_shape": null,
+            "native_name": "TeammateIdle",
+            "verification_status": "verified"
+          },
+          "task.completed": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "block"
+            ],
+            "config_shape": null,
+            "native_name": "TaskCompleted",
+            "verification_status": "verified"
+          },
+          "task.created": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "block"
+            ],
+            "config_shape": null,
+            "native_name": "TaskCreated",
+            "verification_status": "verified"
+          },
+          "tool.after_batch": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "inject_context"
+            ],
+            "config_shape": null,
+            "native_name": "PostToolBatch",
+            "verification_status": "verified"
+          },
+          "tool.after_execute": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "mutate_output_blind",
+              "mutate_output_rmw",
+              "inject_context"
+            ],
+            "config_shape": null,
+            "native_name": "PostToolUse",
+            "verification_status": "verified"
+          },
+          "tool.after_failure": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "inject_context"
+            ],
+            "config_shape": null,
+            "native_name": "PostToolUseFailure",
+            "verification_status": "verified"
+          },
+          "tool.before_execute": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "block",
+              "ask_user",
+              "defer",
+              "mutate_input",
+              "inject_context"
+            ],
+            "config_shape": null,
+            "native_name": "PreToolUse",
+            "verification_status": "verified"
+          },
+          "tool.before_skill_shell": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "block"
+            ],
+            "config_shape": null,
+            "native_name": "PreSkillShellCommand",
+            "verification_status": "verified"
+          },
+          "turn.before_stop": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "veto_stop",
+              "inject_context"
+            ],
+            "config_shape": null,
+            "native_name": "Stop",
+            "verification_status": "verified"
+          },
+          "turn.error": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "StopFailure",
+            "verification_status": "verified"
+          },
+          "turn.idle": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "Notification",
+            "verification_status": "partial"
+          },
+          "turn.interrupt": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "Interrupt",
+            "verification_status": "verified"
+          },
+          "turn.notification": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "Notification",
+            "verification_status": "verified"
+          }
+        },
+        "execution_model": {
+          "config_shapes": [
+            "grouped",
+            "code_export"
+          ],
+          "fail_policy_default": "fail_open",
+          "handler_types": [
+            "command",
+            "http",
+            "mcp_tool",
+            "prompt",
+            "agent"
+          ],
+          "matcher_model": "regex",
+          "transport": "stdin_stdout",
+          "wire_schema": {
+            "envelope_style": "claude_hook_specific",
+            "exit_code_block": 2,
+            "verdict_map": {
+              "allow": "{\"hookSpecificOutput\": {\"hookEventName\": \"PreToolUse\", \"permissionDecision\": \"allow\"}}",
+              "ask": "{\"hookSpecificOutput\": {\"hookEventName\": \"PreToolUse\", \"permissionDecision\": \"ask\", \"permissionDecisionReason\": \"...\"}}",
+              "block": "exit 2 with reason on stderr",
+              "deny": "{\"hookSpecificOutput\": {\"hookEventName\": \"PreToolUse\", \"permissionDecision\": \"deny\", \"permissionDecisionReason\": \"...\"}}"
+            }
+          }
+        }
+      },
+      "meta": {
+        "binary": "claude",
+        "display_name": "Claude Code",
+        "harness": "claude-code",
+        "vendor": "Anthropic"
+      },
+      "plugins": {
+        "install_mode": "copy",
+        "packaging": {
+          "packaging.activation_scopes": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": null,
+            "verification_status": "verified"
+          },
+          "packaging.agent_plugins_standard": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": false,
+            "verification_status": "unsupported"
+          },
+          "packaging.component_isolation": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": null,
+            "verification_status": "unverified"
+          },
+          "packaging.hook_file_path": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": "hooks/hooks.json",
+            "verification_status": "verified"
+          },
+          "packaging.manifest": {
+            "format": "json",
+            "package_exports": [],
+            "paths": [],
+            "value": ".claude-plugin/plugin.json",
+            "verification_status": "verified"
+          },
+          "packaging.marketplace": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": false,
+            "verification_status": "verified"
+          },
+          "packaging.readonly_store": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": true,
+            "verification_status": "partial"
+          },
+          "packaging.symlink_tolerance": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": true,
+            "verification_status": "partial"
+          },
+          "packaging.vendor_namespace_dir": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": null,
+            "verification_status": "unsupported"
+          }
+        },
+        "surfaces": {
+          "plugin.commands": {
+            "native_name": null,
+            "paths": [
+              "commands/"
+            ],
+            "verification_status": "verified"
+          },
+          "plugin.custom_tools": {
+            "native_name": "$.tool.register",
+            "paths": [
+              "hooks/hooks.json"
+            ],
+            "verification_status": "verified"
+          },
+          "plugin.hooks": {
+            "native_name": null,
+            "paths": [
+              "hooks/hooks.json"
+            ],
+            "verification_status": "verified"
+          },
+          "plugin.mcp_servers": {
+            "native_name": "mcpServers",
+            "paths": [
+              ".mcp.json",
+              ".claude-plugin/plugin.json"
+            ],
+            "verification_status": "verified"
+          },
+          "plugin.push_channels": {
+            "native_name": "channels",
+            "paths": [
+              ".claude-plugin/plugin.json"
+            ],
+            "verification_status": "verified"
+          },
+          "plugin.rules": {
+            "native_name": null,
+            "paths": [
+              "output-styles/"
+            ],
+            "verification_status": "partial"
+          },
+          "plugin.runtime_transforms": {
+            "native_name": "mods",
+            "paths": [
+              "hooks/hooks.json"
+            ],
+            "verification_status": "partial"
+          },
+          "plugin.skills": {
+            "native_name": null,
+            "paths": [
+              "skills/<name>/SKILL.md"
+            ],
+            "verification_status": "verified"
+          },
+          "plugin.subagents": {
+            "native_name": null,
+            "paths": [
+              "agents/"
+            ],
+            "verification_status": "verified"
+          },
+          "plugin.tui": {
+            "native_name": "mods",
+            "paths": [
+              "hooks/hooks.json",
+              "themes/"
+            ],
+            "verification_status": "verified"
+          }
+        }
+      },
+      "tools": {
+        "mcp_naming_pattern": "mcp__<server>__<tool>"
+      }
+    },
+    "codex": {
+      "lifecycle": {
+        "events": {
+          "compaction.after": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "PostCompact",
+            "verification_status": "verified"
+          },
+          "compaction.before": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "block"
+            ],
+            "config_shape": null,
+            "native_name": "PreCompact",
+            "verification_status": "verified"
+          },
+          "model.after_call": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "PostModelRequest",
+            "verification_status": "verified"
+          },
+          "model.after_switch": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "model.before_call": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "PreModelRequest",
+            "verification_status": "verified"
+          },
+          "model.before_switch": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "model.messages_transform": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "model.system_transform": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "model.tool_definition_transform": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "permission.before_ask": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "block",
+              "ask_user"
+            ],
+            "config_shape": null,
+            "native_name": "PermissionRequest",
+            "verification_status": "verified"
+          },
+          "permission.denied": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "permission.elicitation_after": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "permission.elicitation_before": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "prompt.after_command_execute": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "prompt.before_command_expand": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "prompt.before_submit": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "block",
+              "inject_context"
+            ],
+            "config_shape": null,
+            "native_name": "UserPromptSubmit",
+            "verification_status": "verified"
+          },
+          "session.config_changed": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "session.cwd_changed": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "session.directory_added": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "session.end": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "SessionEnd",
+            "verification_status": "verified"
+          },
+          "session.file_changed": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "session.instructions_loaded": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "session.setup": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "session.shell_env": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "session.start": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "inject_context"
+            ],
+            "config_shape": null,
+            "native_name": "SessionStart",
+            "verification_status": "verified"
+          },
+          "session.worktree_created": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "session.worktree_removed": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "subagent.start": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "inject_context"
+            ],
+            "config_shape": null,
+            "native_name": "SubagentStart",
+            "verification_status": "verified"
+          },
+          "subagent.stop": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "veto_stop"
+            ],
+            "config_shape": null,
+            "native_name": "SubagentStop",
+            "verification_status": "verified"
+          },
+          "subagent.teammate_idle": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "task.completed": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "task.created": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "tool.after_batch": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "tool.after_execute": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "mutate_output_blind",
+              "inject_context"
+            ],
+            "config_shape": null,
+            "native_name": "PostToolUse",
+            "verification_status": "verified"
+          },
+          "tool.after_failure": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "inject_context"
+            ],
+            "config_shape": null,
+            "native_name": "PostToolUse",
+            "verification_status": "partial"
+          },
+          "tool.before_execute": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "block",
+              "mutate_input",
+              "inject_context"
+            ],
+            "config_shape": null,
+            "native_name": "PreToolUse",
+            "verification_status": "verified"
+          },
+          "tool.before_skill_shell": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "turn.before_stop": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "veto_stop"
+            ],
+            "config_shape": null,
+            "native_name": "Stop",
+            "verification_status": "verified"
+          },
+          "turn.error": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "turn.idle": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "turn.interrupt": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "Interrupt",
+            "verification_status": "verified"
+          },
+          "turn.notification": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          }
+        },
+        "execution_model": {
+          "config_shapes": [
+            "grouped"
+          ],
+          "fail_policy_default": "fail_open",
+          "handler_types": [
+            "command",
+            "mcp_tool"
+          ],
+          "matcher_model": "regex",
+          "transport": "stdin_stdout",
+          "wire_schema": {
+            "ask_fallback": "deny",
+            "envelope_style": "codex_hook_specific",
+            "exit_code_block": 2,
+            "verdict_map": {
+              "allow": "{\"continue\": true}",
+              "block": "exit 2 with reason on stderr",
+              "deny": "{\"hookSpecificOutput\": {\"hookEventName\": \"PreToolUse\", \"permissionDecision\": \"deny\", \"permissionDecisionReason\": \"...\"}}"
+            }
+          }
+        }
+      },
+      "meta": {
+        "binary": "codex",
+        "display_name": "OpenAI Codex CLI",
+        "harness": "codex",
+        "vendor": "OpenAI"
+      },
+      "plugins": {
+        "install_mode": "copy",
+        "packaging": {
+          "packaging.activation_scopes": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": null,
+            "verification_status": "verified"
+          },
+          "packaging.agent_plugins_standard": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": "1.0.0",
+            "verification_status": "verified"
+          },
+          "packaging.component_isolation": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": null,
+            "verification_status": "unverified"
+          },
+          "packaging.hook_file_path": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": "hooks/hooks.json",
+            "verification_status": "verified"
+          },
+          "packaging.manifest": {
+            "format": "json",
+            "package_exports": [],
+            "paths": [],
+            "value": "plugin.json",
+            "verification_status": "verified"
+          },
+          "packaging.marketplace": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": true,
+            "verification_status": "verified"
+          },
+          "packaging.readonly_store": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": true,
+            "verification_status": "verified"
+          },
+          "packaging.symlink_tolerance": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": false,
+            "verification_status": "partial"
+          },
+          "packaging.vendor_namespace_dir": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": "extensions.com.openai",
+            "verification_status": "verified"
+          }
+        },
+        "surfaces": {
+          "plugin.commands": {
+            "native_name": null,
+            "paths": [],
+            "verification_status": "unverified"
+          },
+          "plugin.custom_tools": {
+            "native_name": null,
+            "paths": [],
+            "verification_status": "unverified"
+          },
+          "plugin.hooks": {
+            "native_name": null,
+            "paths": [
+              "hooks/hooks.json"
+            ],
+            "verification_status": "verified"
+          },
+          "plugin.mcp_servers": {
+            "native_name": null,
+            "paths": [
+              "mcp.json",
+              ".mcp.json"
+            ],
+            "verification_status": "verified"
+          },
+          "plugin.push_channels": {
+            "native_name": null,
+            "paths": [],
+            "verification_status": "unverified"
+          },
+          "plugin.rules": {
+            "native_name": null,
+            "paths": [],
+            "verification_status": "unverified"
+          },
+          "plugin.runtime_transforms": {
+            "native_name": null,
+            "paths": [],
+            "verification_status": "unsupported"
+          },
+          "plugin.skills": {
+            "native_name": null,
+            "paths": [
+              "skills/"
+            ],
+            "verification_status": "verified"
+          },
+          "plugin.subagents": {
+            "native_name": null,
+            "paths": [],
+            "verification_status": "unverified"
+          },
+          "plugin.tui": {
+            "native_name": null,
+            "paths": [],
+            "verification_status": "unverified"
+          }
+        }
+      },
+      "tools": {
+        "mcp_naming_pattern": "mcp__<server>__<tool>"
+      }
+    },
+    "grok-build": {
+      "lifecycle": {
+        "events": {
+          "compaction.after": {
+            "aliases": [
+              "post_compact",
+              "postCompact"
+            ],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": "grouped",
+            "native_name": "PostCompact",
+            "verification_status": "verified"
+          },
+          "compaction.before": {
+            "aliases": [
+              "pre_compact",
+              "preCompact"
+            ],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": "grouped",
+            "native_name": "PreCompact",
+            "verification_status": "verified"
+          },
+          "model.after_call": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "model.after_switch": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "model.before_call": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "model.before_switch": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "model.messages_transform": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "model.system_transform": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "model.tool_definition_transform": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "permission.before_ask": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "permission.denied": {
+            "aliases": [
+              "permission_denied",
+              "permissionDenied"
+            ],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": "grouped",
+            "native_name": "PermissionDenied",
+            "verification_status": "verified"
+          },
+          "permission.elicitation_after": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "permission.elicitation_before": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "prompt.after_command_execute": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "prompt.before_command_expand": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "prompt.before_submit": {
+            "aliases": [
+              "user_prompt_submit",
+              "beforeSubmitPrompt"
+            ],
+            "capabilities": [
+              "observe",
+              "block"
+            ],
+            "config_shape": "grouped",
+            "native_name": "UserPromptSubmit",
+            "verification_status": "verified"
+          },
+          "session.config_changed": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "session.cwd_changed": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "session.directory_added": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "session.end": {
+            "aliases": [
+              "session_end",
+              "sessionEnd"
+            ],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": "grouped",
+            "native_name": "SessionEnd",
+            "verification_status": "verified"
+          },
+          "session.file_changed": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "session.instructions_loaded": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "session.setup": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "session.shell_env": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "session.start": {
+            "aliases": [
+              "session_start",
+              "sessionStart"
+            ],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": "grouped",
+            "native_name": "SessionStart",
+            "verification_status": "verified"
+          },
+          "session.worktree_created": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "session.worktree_removed": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "subagent.start": {
+            "aliases": [
+              "subagent_start",
+              "subagentStart"
+            ],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": "grouped",
+            "native_name": "SubagentStart",
+            "verification_status": "verified"
+          },
+          "subagent.stop": {
+            "aliases": [
+              "subagent_stop",
+              "subagentStop",
+              "SubagentEnd",
+              "subagent_end",
+              "subagentEnd"
+            ],
+            "capabilities": [
+              "observe",
+              "veto_stop"
+            ],
+            "config_shape": "grouped",
+            "native_name": "SubagentStop",
+            "verification_status": "verified"
+          },
+          "subagent.teammate_idle": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "task.completed": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "task.created": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "tool.after_batch": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "tool.after_execute": {
+            "aliases": [
+              "post_tool_use",
+              "postToolUse",
+              "afterShellExecution",
+              "afterMCPExecution",
+              "afterFileEdit",
+              "afterAgentResponse",
+              "afterAgentThought"
+            ],
+            "capabilities": [
+              "observe",
+              "mutate_output_blind",
+              "mutate_output_rmw",
+              "inject_context"
+            ],
+            "config_shape": "grouped",
+            "native_name": "PostToolUse",
+            "verification_status": "verified"
+          },
+          "tool.after_failure": {
+            "aliases": [
+              "post_tool_use_failure",
+              "postToolUseFailure"
+            ],
+            "capabilities": [
+              "observe",
+              "inject_context"
+            ],
+            "config_shape": "grouped",
+            "native_name": "PostToolUseFailure",
+            "verification_status": "verified"
+          },
+          "tool.before_execute": {
+            "aliases": [
+              "pre_tool_use",
+              "preToolUse",
+              "beforeShellExecution",
+              "beforeMCPExecution",
+              "beforeReadFile"
+            ],
+            "capabilities": [
+              "observe",
+              "block",
+              "ask_user",
+              "force_ask",
+              "defer",
+              "mutate_input",
+              "inject_context"
+            ],
+            "config_shape": "grouped",
+            "native_name": "PreToolUse",
+            "verification_status": "verified"
+          },
+          "tool.before_skill_shell": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "turn.before_stop": {
+            "aliases": [
+              "stop"
+            ],
+            "capabilities": [
+              "observe",
+              "veto_stop",
+              "inject_context"
+            ],
+            "config_shape": "grouped",
+            "native_name": "Stop",
+            "verification_status": "verified"
+          },
+          "turn.error": {
+            "aliases": [
+              "stop_failure",
+              "stopFailure"
+            ],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": "grouped",
+            "native_name": "StopFailure",
+            "verification_status": "verified"
+          },
+          "turn.idle": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "turn.interrupt": {
+            "aliases": [
+              "stop_cancelled",
+              "stopCancelled"
+            ],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": "grouped",
+            "native_name": "StopCancelled",
+            "verification_status": "verified"
+          },
+          "turn.notification": {
+            "aliases": [
+              "notification"
+            ],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": "grouped",
+            "native_name": "Notification",
+            "verification_status": "verified"
+          }
+        },
+        "execution_model": {
+          "config_shapes": [
+            "grouped"
+          ],
+          "fail_policy_default": "fail_open",
+          "handler_types": [
+            "command",
+            "http"
+          ],
+          "matcher_model": "regex",
+          "transport": "stdin_stdout",
+          "wire_schema": null
+        }
+      },
+      "meta": {
+        "binary": "grok",
+        "display_name": "Grok Build",
+        "harness": "grok-build",
+        "vendor": "xAI"
+      },
+      "plugins": {
+        "install_mode": null,
+        "packaging": {
+          "packaging.activation_scopes": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": null,
+            "verification_status": "verified"
+          },
+          "packaging.agent_plugins_standard": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": false,
+            "verification_status": "partial"
+          },
+          "packaging.component_isolation": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": null,
+            "verification_status": "unverified"
+          },
+          "packaging.hook_file_path": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": "hooks/hooks.json",
+            "verification_status": "verified"
+          },
+          "packaging.manifest": {
+            "format": "json",
+            "package_exports": [],
+            "paths": [],
+            "value": "plugin.json",
+            "verification_status": "verified"
+          },
+          "packaging.marketplace": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": false,
+            "verification_status": "verified"
+          },
+          "packaging.readonly_store": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": null,
+            "verification_status": "unverified"
+          },
+          "packaging.symlink_tolerance": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": true,
+            "verification_status": "partial"
+          },
+          "packaging.vendor_namespace_dir": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": ".grok-plugin",
+            "verification_status": "verified"
+          }
+        },
+        "surfaces": {
+          "plugin.commands": {
+            "native_name": "commands",
+            "paths": [
+              "commands/"
+            ],
+            "verification_status": "verified"
+          },
+          "plugin.custom_tools": {
+            "native_name": null,
+            "paths": [],
+            "verification_status": "unsupported"
+          },
+          "plugin.hooks": {
+            "native_name": "hooks",
+            "paths": [
+              "hooks/hooks.json",
+              "plugin.json"
+            ],
+            "verification_status": "verified"
+          },
+          "plugin.mcp_servers": {
+            "native_name": "mcpServers",
+            "paths": [
+              ".mcp.json",
+              "plugin.json"
+            ],
+            "verification_status": "verified"
+          },
+          "plugin.push_channels": {
+            "native_name": null,
+            "paths": [],
+            "verification_status": "unsupported"
+          },
+          "plugin.rules": {
+            "native_name": null,
+            "paths": [],
+            "verification_status": "unsupported"
+          },
+          "plugin.runtime_transforms": {
+            "native_name": null,
+            "paths": [],
+            "verification_status": "unsupported"
+          },
+          "plugin.skills": {
+            "native_name": "skills",
+            "paths": [
+              "skills/"
+            ],
+            "verification_status": "verified"
+          },
+          "plugin.subagents": {
+            "native_name": "agents",
+            "paths": [
+              "agents/"
+            ],
+            "verification_status": "verified"
+          },
+          "plugin.tui": {
+            "native_name": null,
+            "paths": [],
+            "verification_status": "unsupported"
+          }
+        }
+      },
+      "tools": {
+        "mcp_naming_pattern": "<server>__<tool>"
+      }
+    },
+    "opencode": {
+      "lifecycle": {
+        "events": {
+          "compaction.after": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "session.compaction.ended",
+            "verification_status": "verified"
+          },
+          "compaction.before": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "inject_context"
+            ],
+            "config_shape": null,
+            "native_name": "ctx.session.hook(\"compaction\")",
+            "verification_status": "verified"
+          },
+          "model.after_call": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "ctx.session.hook(\"http.response\")",
+            "verification_status": "partial"
+          },
+          "model.after_switch": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "session.model.selected",
+            "verification_status": "verified"
+          },
+          "model.before_call": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "mutate_input",
+              "inject_context"
+            ],
+            "config_shape": null,
+            "native_name": "ctx.session.hook(\"context\")",
+            "verification_status": "verified"
+          },
+          "model.before_switch": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "model.messages_transform": {
+            "aliases": [],
+            "capabilities": [
+              "mutate_input"
+            ],
+            "config_shape": null,
+            "native_name": "ctx.session.hook(\"context\")",
+            "verification_status": "verified"
+          },
+          "model.system_transform": {
+            "aliases": [],
+            "capabilities": [
+              "mutate_input"
+            ],
+            "config_shape": null,
+            "native_name": "ctx.session.hook(\"context\")",
+            "verification_status": "verified"
+          },
+          "model.tool_definition_transform": {
+            "aliases": [
+              "ctx.session.hook(\"context\")"
+            ],
+            "capabilities": [
+              "mutate_input"
+            ],
+            "config_shape": null,
+            "native_name": "ctx.tool.transform",
+            "verification_status": "verified"
+          },
+          "permission.before_ask": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "block",
+              "ask_user"
+            ],
+            "config_shape": null,
+            "native_name": "ctx.permission.hook(\"evaluate\")",
+            "verification_status": "verified"
+          },
+          "permission.denied": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "permission.replied",
+            "verification_status": "partial"
+          },
+          "permission.elicitation_after": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unverified"
+          },
+          "permission.elicitation_before": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unverified"
+          },
+          "prompt.after_command_execute": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unverified"
+          },
+          "prompt.before_command_expand": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "mutate_input"
+            ],
+            "config_shape": null,
+            "native_name": "ctx.session.hook(\"prompt\")",
+            "verification_status": "partial"
+          },
+          "prompt.before_submit": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "mutate_input",
+              "inject_context"
+            ],
+            "config_shape": null,
+            "native_name": "ctx.session.hook(\"prompt\")",
+            "verification_status": "verified"
+          },
+          "session.config_changed": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "config.updated",
+            "verification_status": "partial"
+          },
+          "session.cwd_changed": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "session.moved",
+            "verification_status": "partial"
+          },
+          "session.directory_added": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unverified"
+          },
+          "session.end": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "session.deleted",
+            "verification_status": "verified"
+          },
+          "session.file_changed": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "filesystem.changed",
+            "verification_status": "verified"
+          },
+          "session.instructions_loaded": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "session.instructions.updated",
+            "verification_status": "verified"
+          },
+          "session.setup": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "session.shell_env": {
+            "aliases": [],
+            "capabilities": [
+              "mutate_input"
+            ],
+            "config_shape": null,
+            "native_name": "ctx.shell.hook(\"create.before\")",
+            "verification_status": "verified"
+          },
+          "session.start": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "session.created",
+            "verification_status": "verified"
+          },
+          "session.worktree_created": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "worktree.updated",
+            "verification_status": "partial"
+          },
+          "session.worktree_removed": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "worktree.updated",
+            "verification_status": "partial"
+          },
+          "subagent.start": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "ctx.tool.hook(\"execute.before\")",
+            "verification_status": "partial"
+          },
+          "subagent.stop": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "veto_stop"
+            ],
+            "config_shape": null,
+            "native_name": "ctx.session.hook(\"experimental.idle\")",
+            "verification_status": "partial"
+          },
+          "subagent.teammate_idle": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "task.completed": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "block"
+            ],
+            "config_shape": null,
+            "native_name": "ctx.tool.hook(\"execute.before\")",
+            "verification_status": "partial"
+          },
+          "task.created": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "block"
+            ],
+            "config_shape": null,
+            "native_name": "ctx.tool.hook(\"execute.before\")",
+            "verification_status": "partial"
+          },
+          "tool.after_batch": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "tool.after_execute": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "mutate_output_blind",
+              "mutate_output_rmw"
+            ],
+            "config_shape": null,
+            "native_name": "ctx.tool.hook(\"execute.after\")",
+            "verification_status": "verified"
+          },
+          "tool.after_failure": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "ctx.tool.hook(\"execute.after\")",
+            "verification_status": "verified"
+          },
+          "tool.before_execute": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "block",
+              "mutate_input"
+            ],
+            "config_shape": null,
+            "native_name": "ctx.tool.hook(\"execute.before\")",
+            "verification_status": "verified"
+          },
+          "tool.before_skill_shell": {
+            "aliases": [],
+            "capabilities": [],
+            "config_shape": null,
+            "native_name": null,
+            "verification_status": "unsupported"
+          },
+          "turn.before_stop": {
+            "aliases": [],
+            "capabilities": [
+              "observe",
+              "veto_stop",
+              "inject_context"
+            ],
+            "config_shape": null,
+            "native_name": "ctx.session.hook(\"experimental.idle\")",
+            "verification_status": "partial"
+          },
+          "turn.error": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "session.execution.failed",
+            "verification_status": "verified"
+          },
+          "turn.idle": {
+            "aliases": [
+              "session.idle"
+            ],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "session.status",
+            "verification_status": "verified"
+          },
+          "turn.interrupt": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "session.execution.interrupted",
+            "verification_status": "verified"
+          },
+          "turn.notification": {
+            "aliases": [],
+            "capabilities": [
+              "observe"
+            ],
+            "config_shape": null,
+            "native_name": "ctx.experimental.push.hook(\"send\")",
+            "verification_status": "partial"
+          }
+        },
+        "execution_model": {
+          "config_shapes": [
+            "code_export"
+          ],
+          "fail_policy_default": "fail_closed",
+          "handler_types": [
+            "promise_plugin",
+            "effect_plugin"
+          ],
+          "matcher_model": "code",
+          "transport": "in_process",
+          "wire_schema": {
+            "envelope_style": "opencode_in_process",
+            "exit_code_block": null,
+            "verdict_map": {
+              "allow": "return without throwing",
+              "block": "throw new Tool.Error(\"...\")",
+              "deny": "throw new Tool.Error(\"...\")"
+            }
+          }
+        }
+      },
+      "meta": {
+        "binary": "opencode",
+        "display_name": "OpenCode",
+        "harness": "opencode",
+        "vendor": "Anomaly"
+      },
+      "plugins": {
+        "install_mode": "symlink",
+        "packaging": {
+          "packaging.activation_scopes": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": null,
+            "verification_status": "verified"
+          },
+          "packaging.agent_plugins_standard": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": false,
+            "verification_status": "unsupported"
+          },
+          "packaging.component_isolation": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": null,
+            "verification_status": "unverified"
+          },
+          "packaging.hook_file_path": {
+            "format": null,
+            "package_exports": [
+              ".",
+              "./server"
+            ],
+            "paths": [
+              "server.ts",
+              "index.ts",
+              "server.js",
+              "index.js"
+            ],
+            "value": "server.ts",
+            "verification_status": "verified"
+          },
+          "packaging.manifest": {
+            "format": "json",
+            "package_exports": [],
+            "paths": [],
+            "value": "package.json",
+            "verification_status": "verified"
+          },
+          "packaging.marketplace": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": false,
+            "verification_status": "verified"
+          },
+          "packaging.readonly_store": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": true,
+            "verification_status": "verified"
+          },
+          "packaging.symlink_tolerance": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": true,
+            "verification_status": "verified"
+          },
+          "packaging.vendor_namespace_dir": {
+            "format": null,
+            "package_exports": [],
+            "paths": [],
+            "value": null,
+            "verification_status": "unsupported"
+          }
+        },
+        "surfaces": {
+          "plugin.commands": {
+            "native_name": "ctx.command.transform",
+            "paths": [],
+            "verification_status": "verified"
+          },
+          "plugin.custom_tools": {
+            "native_name": "ctx.tool.transform",
+            "paths": [],
+            "verification_status": "verified"
+          },
+          "plugin.hooks": {
+            "native_name": "ctx.<domain>.hook",
+            "paths": [
+              "server.ts",
+              "index.ts"
+            ],
+            "verification_status": "verified"
+          },
+          "plugin.mcp_servers": {
+            "native_name": "ctx.mcp.transform",
+            "paths": [],
+            "verification_status": "verified"
+          },
+          "plugin.push_channels": {
+            "native_name": "ctx.session.synthetic",
+            "paths": [],
+            "verification_status": "verified"
+          },
+          "plugin.rules": {
+            "native_name": "ctx.session.instructions.entry.put",
+            "paths": [],
+            "verification_status": "partial"
+          },
+          "plugin.runtime_transforms": {
+            "native_name": "ctx.session.hook(\"context\")",
+            "paths": [],
+            "verification_status": "verified"
+          },
+          "plugin.skills": {
+            "native_name": "ctx.skill.transform",
+            "paths": [],
+            "verification_status": "partial"
+          },
+          "plugin.subagents": {
+            "native_name": "ctx.agent.transform",
+            "paths": [],
+            "verification_status": "verified"
+          },
+          "plugin.tui": {
+            "native_name": "@opencode/plugin/tui",
+            "paths": [
+              "tui.ts",
+              "tui.tsx"
+            ],
+            "verification_status": "verified"
+          }
+        }
+      },
+      "tools": {
+        "mcp_naming_pattern": "<server>_<tool>"
+      }
+    }
+  },
+  "schema_version": 1
+}

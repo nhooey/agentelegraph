@@ -90,8 +90,9 @@ var harnessPluginAssetPaths = map[harness.Harness]embeddedPluginAssets{
 		hooksPath:    "plugins/claude/hooks/hooks.json",
 	},
 	harness.HarnessCodex: {
-		manifestPath: "plugins/codex/.codex-plugin/plugin.json",
-		mcpPath:      "plugins/codex/.mcp.json",
+		manifestPath: "plugins/codex/plugin.json",
+		mcpPath:      "plugins/codex/mcp.json",
+		hooksPath:    "plugins/codex/hooks/hooks.json",
 	},
 	harness.HarnessGrok: {
 		manifestPath: "plugins/grok/plugin.json",

@@ -26,7 +26,7 @@ func TestFiveHarnessRegistryAndPolicies(t *testing.T) {
 	}{
 		{"agy", harness.HarnessAntigravity, "agy", display.DisplayCapabilityProgrammaticInlineMarkdown, false, harness.PreToolUseHookSchemaAntigravity, true},
 		{"claude", harness.HarnessClaudeCode, "claude", display.DisplayCapabilityProgrammaticChannelAndHook, false, harness.PreToolUseHookSchemaClaudeCode, true},
-		{"codex-cli", harness.HarnessCodex, "codex", display.DisplayCapabilitySkillEcho, true, harness.PreToolUseHookSchemaNone, false},
+		{"codex-cli", harness.HarnessCodex, "codex", display.DisplayCapabilitySkillEcho, true, harness.PreToolUseHookSchemaCodex, false},
 		{"xai", harness.HarnessGrok, "grok", display.DisplayCapabilitySkillEcho, true, harness.PreToolUseHookSchemaClaudeCode, true},
 		{"open-code", harness.HarnessOpenCode, "opencode", display.DisplayCapabilityProgrammaticTuiToast, false, harness.PreToolUseHookSchemaNone, true},
 	}
@@ -154,5 +154,38 @@ func TestVendorAliasParityBetweenCoreAndHarness(t *testing.T) {
 	}
 	if capClaude := harness.DisplayCapabilityForRawVendor("claude_code"); capClaude != display.DisplayCapabilityProgrammaticChannelAndHook {
 		t.Fatalf("DisplayCapabilityForRawVendor(%q) = %s, want %s", "claude_code", capClaude, display.DisplayCapabilityProgrammaticChannelAndHook)
+	}
+}
+
+func TestLookupBySpecIDAndMCPNaming(t *testing.T) {
+	cases := []struct {
+		specID      string
+		wantHarness harness.Harness
+		server      string
+		tool        string
+		wantName    string
+	}{
+		{"antigravity-cli", harness.HarnessAntigravity, "agentelegraph_broker", "register", "mcp_agentelegraph_broker_register"},
+		{"claude-code", harness.HarnessClaudeCode, "agentelegraph", "register", "mcp__agentelegraph__register"},
+		{"codex", harness.HarnessCodex, "agentelegraph", "wait", "mcp__agentelegraph__wait"},
+		{"grok-build", harness.HarnessGrok, "agentelegraph", "send", "agentelegraph__send"},
+		{"opencode", harness.HarnessOpenCode, "agentelegraph", "query", "agentelegraph_query"},
+	}
+
+	for _, tc := range cases {
+		adapter, ok := harness.LookupBySpecID(tc.specID)
+		if !ok {
+			t.Fatalf("LookupBySpecID(%q) failed", tc.specID)
+		}
+		if adapter.Harness != tc.wantHarness {
+			t.Fatalf("SpecID %q: got %s, want %s", tc.specID, adapter.Harness, tc.wantHarness)
+		}
+		if got := adapter.FormatMCPToolName(tc.server, tc.tool); got != tc.wantName {
+			t.Fatalf("FormatMCPToolName(%q, %q) = %q, want %q", tc.server, tc.tool, got, tc.wantName)
+		}
+	}
+
+	if _, ok := harness.LookupBySpecID("unknown-harness"); ok {
+		t.Fatal("expected unknown spec ID lookup to fail")
 	}
 }

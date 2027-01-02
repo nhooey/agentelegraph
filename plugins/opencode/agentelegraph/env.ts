@@ -201,6 +201,16 @@ export function pathBasename(dirPath: string | undefined): string {
   return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
 }
 
+export function hasControlCharacter(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function normalizeSafeMetadataValue(raw: string | undefined): string | undefined {
   if (!raw) {
     return undefined;
@@ -209,7 +219,7 @@ export function normalizeSafeMetadataValue(raw: string | undefined): string | un
   if (!trimmed) {
     return undefined;
   }
-  if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+  if (hasControlCharacter(trimmed)) {
     return undefined;
   }
   if (Buffer.byteLength(trimmed, "utf8") > MAX_SESSION_METADATA_VALUE_BYTES) {

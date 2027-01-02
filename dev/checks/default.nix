@@ -44,7 +44,7 @@ let
         for manifest in \
           "${pluginPackages.antigravity-plugin}/plugin.json" \
           "${pluginPackages.plugin}/.claude-plugin/plugin.json" \
-          "${pluginPackages.codex-plugin}/.codex-plugin/plugin.json" \
+          "${pluginPackages.codex-plugin}/plugin.json" \
           "${pluginPackages.grok-plugin}/plugin.json"; do
           jq --exit-status --arg version "${goBuild.version}" '
             .version == $version
@@ -57,11 +57,24 @@ let
           and (.mcpServers.agentelegraph | has("url") | not)
         ' "${pluginPackages.plugin}/.mcp.json" > /dev/null
 
+        jq --exit-status '
+          .name == "agentelegraph"
+          and ."$schema" == "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
+        ' "${pluginPackages.codex-plugin}/plugin.json" > /dev/null
+
         jq --exit-status --arg bin "${agentelegraphBin}" '
-          .mcpServers.agentelegraph.command == $bin
+          .mcpServers.agentelegraph.type == "stdio"
+          and .mcpServers.agentelegraph.command == $bin
           and .mcpServers.agentelegraph.args == ["mcp-proxy"]
           and (.mcpServers.agentelegraph | has("url") | not)
-        ' "${pluginPackages.codex-plugin}/.mcp.json" > /dev/null
+        ' "${pluginPackages.codex-plugin}/mcp.json" > /dev/null
+
+        jq --exit-status --arg prefix "${agentelegraphBin} hook " '
+          (.hooks.SessionStart[0].hooks[0].command | startswith($prefix))
+          and (.hooks.UserPromptSubmit[0].hooks[0].command | startswith($prefix))
+          and (.hooks.PreToolUse[0].hooks[0].command | startswith($prefix))
+          and (.hooks.PostToolUse[0].hooks[0].command | startswith($prefix))
+        ' "${pluginPackages.codex-plugin}/hooks/hooks.json" > /dev/null
 
         jq --exit-status --arg bin "${agentelegraphBin}" '
           .mcpServers.broker.command == $bin

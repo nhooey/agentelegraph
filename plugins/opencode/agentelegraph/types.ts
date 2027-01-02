@@ -22,10 +22,68 @@ export interface ToolExecuteAfterOutput {
 
 export interface PluginEvent {
   type?: string;
+  sessionID?: string;
+  title?: string;
   properties?: {
     sessionID?: string;
     info?: { id?: string; title?: string };
   };
+}
+
+export interface OpenCodeV2ToolBeforeEvent {
+  tool: string;
+  input: Record<string, unknown>;
+  sessionID: string;
+  id: string;
+}
+
+export interface OpenCodeV2ToolAfterEvent {
+  tool: string;
+  input: Record<string, unknown>;
+  status?: string;
+  result?: unknown;
+  error?: unknown;
+  sessionID: string;
+  id: string;
+}
+
+export interface OpenCodeV2SessionDomain {
+  get(params: { sessionID: string }): Promise<OpenCodeSession | { data?: OpenCodeSession } | undefined>;
+  update(params: { sessionID: string; title?: string }): Promise<unknown>;
+  prompt?(params: { sessionID: string; text: string }): Promise<unknown>;
+  synthetic?(params: { sessionID: string; text: string }): Promise<unknown>;
+}
+
+export interface OpenCodeV2ToolDomain {
+  hook(
+    name: "execute.before",
+    callback: (event: OpenCodeV2ToolBeforeEvent) => Promise<void> | void,
+  ): Promise<unknown> | unknown;
+  hook(
+    name: "execute.after",
+    callback: (event: OpenCodeV2ToolAfterEvent) => Promise<void> | void,
+  ): Promise<unknown> | unknown;
+}
+
+export interface OpenCodeV2EventDomain {
+  subscribe(options?: {
+    types?: readonly string[];
+  }): AsyncIterable<PluginEvent> | Promise<AsyncIterable<PluginEvent>>;
+}
+
+export interface OpenCodeV2PluginContext {
+  readonly location?: {
+    readonly directory?: string;
+  };
+  readonly session: OpenCodeV2SessionDomain;
+  readonly tool: OpenCodeV2ToolDomain;
+  readonly event?: OpenCodeV2EventDomain;
+  readonly tui?: OpenCodeTuiClient;
+}
+
+export interface OpenCodeV2PluginDefinition {
+  readonly id: string;
+  setup(ctx: OpenCodeV2PluginContext): Promise<(() => void) | void>;
 }
 
 export interface OpenCodeSession {
