@@ -71,81 +71,38 @@ type ExportResult struct {
 // while body_bytes and body_sha256 are always populated. It structurally excludes
 // session_secret fields.
 type ExportedJSONLRecord struct {
-	ArchiveSchemaVersion     int               `json:"archive_schema_version"`
-	ID                       string            `json:"id"`
-	Time                     string            `json:"time"`
-	MessageID                int64             `json:"message_id"`
-	FromSession              string            `json:"from_session"`
-	ToSession                string            `json:"to_session"`
-	ThreadID                 *string           `json:"thread_id,omitempty"`
-	IdempotencyKey           *string           `json:"idempotency_key,omitempty"`
-	BodyBytes                int               `json:"body_bytes"`
-	BodySHA256               string            `json:"body_sha256"`
-	Body                     *string           `json:"body,omitempty"`
-	Metadata                 map[string]string `json:"metadata,omitempty"`
-	DeliveryState            string            `json:"delivery_state"`
-	DeliveredAtMs            *int64            `json:"delivered_at_ms,omitempty"`
-	RevokedAtMs              *int64            `json:"revoked_at_ms,omitempty"`
-	CreatedAtMs              int64             `json:"created_at_ms"`
-	AckState                 string            `json:"ack_state"`
-	AckUpdatedAtMs           *int64            `json:"ack_updated_at_ms,omitempty"`
-	AckNoteBytes             int               `json:"ack_note_bytes,omitempty"`
-	AckNoteSHA256            *string           `json:"ack_note_sha256,omitempty"`
-	AckNote                  *string           `json:"ack_note,omitempty"`
-	RequireAck               bool              `json:"require_ack"`
-	AckTimeoutSeconds        *uint64           `json:"ack_timeout_seconds,omitempty"`
-	AckDeadlineAtMs          *int64            `json:"ack_deadline_at_ms,omitempty"`
-	DeliveryAttempts         uint32            `json:"delivery_attempts"`
-	AckExpired               bool              `json:"ack_expired"`
-	UnreadAlertAtMs          *int64            `json:"unread_alert_at_ms,omitempty"`
-	UnreadAlertSentAtMs      *int64            `json:"unread_alert_sent_at_ms,omitempty"`
-	AckExpiryAlertSentAtMs   *int64            `json:"ack_expiry_alert_sent_at_ms,omitempty"`
-	UnreadSurfacedAtMs       *int64            `json:"unread_surfaced_at_ms,omitempty"`
-	UnreadResolvedNotifiedMs *int64            `json:"unread_resolved_notified_at_ms,omitempty"`
-	OriginNode               *string           `json:"origin_node,omitempty"`
-	OriginMessageID          *int64            `json:"origin_message_id,omitempty"`
-	EnvelopeID               *string           `json:"envelope_id,omitempty"`
+	ArchiveSchemaVersion int    `json:"archive_schema_version"`
+	ID                   string `json:"id"`
+	Time                 string `json:"time"`
+	MessageID            int64  `json:"message_id"`
+	core.MessageRecordPayloadV1
+	BodyBytes     int     `json:"body_bytes"`
+	BodySHA256    string  `json:"body_sha256"`
+	Body          *string `json:"body,omitempty"`
+	AckNoteBytes  int     `json:"ack_note_bytes,omitempty"`
+	AckNoteSHA256 *string `json:"ack_note_sha256,omitempty"`
+	AckNote       *string `json:"ack_note,omitempty"`
 }
 
 // NewExportedJSONLRecord projects an ArchivedMessage into a redaction-aware JSONL snapshot.
 func NewExportedJSONLRecord(rec ArchivedMessage, includeBody bool) ExportedJSONLRecord {
 	bodyProj := eventlog.ProjectBody(rec.Body, includeBody)
 	noteBytes, noteSHA, projectedNote := eventlog.ProjectOptionalNote(rec.AckNote, includeBody)
+	payload := rec.Clone()
+	payload.Body = ""
+	payload.AckNote = nil
 	return ExportedJSONLRecord{
-		ArchiveSchemaVersion:     rec.ArchiveSchemaVersion,
-		ID:                       rec.ID,
-		Time:                     rec.Time,
-		MessageID:                rec.MessageID,
-		FromSession:              rec.FromSession,
-		ToSession:                rec.ToSession,
-		ThreadID:                 cloneStringPtr(rec.ThreadID),
-		IdempotencyKey:           cloneStringPtr(rec.IdempotencyKey),
-		BodyBytes:                bodyProj.BodyBytes,
-		BodySHA256:               bodyProj.BodySHA256,
-		Body:                     bodyProj.Body,
-		Metadata:                 cloneStringMapOrNil(rec.Metadata),
-		DeliveryState:            rec.DeliveryState,
-		DeliveredAtMs:            cloneInt64Ptr(rec.DeliveredAtMs),
-		RevokedAtMs:              cloneInt64Ptr(rec.RevokedAtMs),
-		CreatedAtMs:              rec.CreatedAtMs,
-		AckState:                 rec.AckState,
-		AckUpdatedAtMs:           cloneInt64Ptr(rec.AckUpdatedAtMs),
-		AckNoteBytes:             noteBytes,
-		AckNoteSHA256:            noteSHA,
-		AckNote:                  projectedNote,
-		RequireAck:               rec.RequireAck,
-		AckTimeoutSeconds:        cloneUint64Ptr(rec.AckTimeoutSeconds),
-		AckDeadlineAtMs:          cloneInt64Ptr(rec.AckDeadlineAtMs),
-		DeliveryAttempts:         rec.DeliveryAttempts,
-		AckExpired:               rec.AckExpired,
-		UnreadAlertAtMs:          cloneInt64Ptr(rec.UnreadAlertAtMs),
-		UnreadAlertSentAtMs:      cloneInt64Ptr(rec.UnreadAlertSentAtMs),
-		AckExpiryAlertSentAtMs:   cloneInt64Ptr(rec.AckExpiryAlertSentAtMs),
-		UnreadSurfacedAtMs:       cloneInt64Ptr(rec.UnreadSurfacedAtMs),
-		UnreadResolvedNotifiedMs: cloneInt64Ptr(rec.UnreadResolvedNotifiedMs),
-		OriginNode:               cloneStringPtr(rec.OriginNode),
-		OriginMessageID:          cloneInt64Ptr(rec.OriginMessageID),
-		EnvelopeID:               cloneStringPtr(rec.EnvelopeID),
+		ArchiveSchemaVersion:   rec.ArchiveSchemaVersion,
+		ID:                     rec.ID,
+		Time:                   rec.Time,
+		MessageID:              rec.MessageID,
+		MessageRecordPayloadV1: payload,
+		BodyBytes:              bodyProj.BodyBytes,
+		BodySHA256:             bodyProj.BodySHA256,
+		Body:                   bodyProj.Body,
+		AckNoteBytes:           noteBytes,
+		AckNoteSHA256:          noteSHA,
+		AckNote:                projectedNote,
 	}
 }
 
@@ -540,12 +497,4 @@ func InspectStatus(store *bbolt.BboltStore, archiveDir string) (ArchiveStatus, e
 		})
 	}
 	return status, nil
-}
-
-func cloneInt64Ptr(p *int64) *int64 {
-	if p == nil {
-		return nil
-	}
-	v := *p
-	return &v
 }

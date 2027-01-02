@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"slices"
@@ -12,57 +13,318 @@ import (
 	"github.com/nhooey/agentelegraph/internal/core/query"
 )
 
-// InMemoryStore is a BrokerStore backed directly by pure core.BrokerState for unit and
-// differential tests.
-type InMemoryStore struct {
+type federationIndexKey struct {
+	originNode core.NodeId
+	envelopeID core.EnvelopeId
+}
+
+type idempotencyIndexKey struct {
+	fromSession core.SessionId
+	key         core.IdempotencyKey
+}
+
+// StateEngine implements BrokerStore over a synchronized core.BrokerState, MCP session
+// table, and O(1) secondary lookup indexes. Both InMemoryStore and BboltStore embed
+// *StateEngine so every domain mutation is planned once into a minimal StateDelta without
+// O(N) full-state cloning and applied in O(|delta|) time only after durable commit succeeds.
+type StateEngine struct {
 	mu          sync.RWMutex
 	state       core.BrokerState
 	mcpSessions map[string]StoredMcpSession
+	fedIndex    map[federationIndexKey]core.MessageId
+	idemIndex   map[idempotencyIndexKey]core.MessageId
+	commitDelta func(StateDelta) error
+	fedLookup   FederationLookupFunc
 }
 
-var _ BrokerStore = (*InMemoryStore)(nil)
+var _ BrokerStore = (*StateEngine)(nil)
 
-// NewInMemoryStore returns an initialized empty InMemoryStore.
-func NewInMemoryStore() *InMemoryStore {
-	return &InMemoryStore{
+// NewStateEngine returns an initialized empty StateEngine with optional persistence hooks.
+func NewStateEngine(hooks StateEngineHooks) *StateEngine {
+	return &StateEngine{
 		state:       core.NewBrokerState(),
 		mcpSessions: map[string]StoredMcpSession{},
+		fedIndex:    map[federationIndexKey]core.MessageId{},
+		idemIndex:   map[idempotencyIndexKey]core.MessageId{},
+		commitDelta: hooks.CommitDelta,
+		fedLookup:   hooks.LookupFederation,
 	}
 }
 
-// WithProtectedSessions marks session IDs that PruneExpired must never remove.
-func (s *InMemoryStore) WithProtectedSessions(sessions map[core.SessionId]struct{}) *InMemoryStore {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	next := s.state.Clone()
+// WithRLock runs fn while holding the engine's read lock, passing a read-only view of
+// BrokerState without cloning. Callers must not mutate maps or records in state.
+func (e *StateEngine) WithRLock(fn func(state core.BrokerState) error) error {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return fn(e.state)
+}
+
+// WithLock runs fn while holding the engine's exclusive write lock, passing a read-only
+// view of BrokerState. Mutations must be applied via CommitDeltaLocked.
+func (e *StateEngine) WithLock(fn func(state core.BrokerState) error) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return fn(e.state)
+}
+
+// ResetFromHydrated replaces in-memory state from hydrated persistence data and rebuilds
+// secondary lookup indexes deterministically in ascending MessageId order.
+func (e *StateEngine) ResetFromHydrated(state core.BrokerState, mcpSessions map[string]StoredMcpSession) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if state.Sessions == nil {
+		state.Sessions = map[core.SessionId]core.SessionRecord{}
+	}
+	if state.SessionSecrets == nil {
+		state.SessionSecrets = map[core.SessionId]core.SessionSecret{}
+	}
+	if state.Messages == nil {
+		state.Messages = map[core.MessageId]core.MessageRecord{}
+	}
+	if state.ProtectedSessions == nil {
+		state.ProtectedSessions = map[core.SessionId]struct{}{}
+	}
+	if state.NextMessageID < 1 {
+		state.NextMessageID = 1
+	}
+	if mcpSessions == nil {
+		mcpSessions = map[string]StoredMcpSession{}
+	}
+
+	e.state = state
+	e.mcpSessions = mcpSessions
+	e.fedIndex = make(map[federationIndexKey]core.MessageId)
+	e.idemIndex = make(map[idempotencyIndexKey]core.MessageId)
+
+	ids := make([]core.MessageId, 0, len(state.Messages))
+	for id := range state.Messages {
+		ids = append(ids, id)
+	}
+	slices.SortFunc(ids, func(a, b core.MessageId) int {
+		return cmp.Compare(a.Int64(), b.Int64())
+	})
+	for _, id := range ids {
+		msg := state.Messages[id]
+		if msg.OriginNode != nil && msg.EnvelopeID != nil {
+			fk := federationIndexKey{originNode: *msg.OriginNode, envelopeID: *msg.EnvelopeID}
+			if _, exists := e.fedIndex[fk]; !exists {
+				e.fedIndex[fk] = id
+			}
+		}
+		if msg.IdempotencyKey != nil {
+			ik := idempotencyIndexKey{fromSession: msg.FromSession, key: *msg.IdempotencyKey}
+			if _, exists := e.idemIndex[ik]; !exists {
+				e.idemIndex[ik] = id
+			}
+		}
+	}
+}
+
+// AddProtectedSessions marks session IDs that PruneExpired must never remove.
+func (e *StateEngine) AddProtectedSessions(sessions map[core.SessionId]struct{}) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	for id := range sessions {
-		next.ProtectedSessions[id] = struct{}{}
+		e.state.ProtectedSessions[id] = struct{}{}
 	}
-	s.state = next
-	return s
 }
 
-// State returns a deep clone of the underlying BrokerState.
-func (s *InMemoryStore) State() core.BrokerState {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.state.Clone()
+// State returns a deep clone of the synchronized core.BrokerState snapshot.
+func (e *StateEngine) State() core.BrokerState {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.state.Clone()
 }
 
-func (s *InMemoryStore) HealthCheck() error {
+// HealthCheck reports healthy for in-memory operation; durable stores override this method.
+func (e *StateEngine) HealthCheck() error {
 	return nil
 }
 
-func (s *InMemoryStore) ListSessions(now core.TimestampMs, ttlSeconds uint64) ([]core.PeerSummary, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.state.ListSessions(now, ttlSeconds), nil
+// CommitDeltaLocked persists delta via the configured CommitDelta hook (if any) and applies
+// it to in-memory state in O(|delta|) time. Caller must already hold e.mu.Lock().
+func (e *StateEngine) CommitDeltaLocked(delta StateDelta) error {
+	if e.commitDelta != nil {
+		if err := e.commitDelta(delta); err != nil {
+			return err
+		}
+	}
+	e.applyLocked(delta)
+	return nil
 }
 
-func (s *InMemoryStore) GetSession(sessionID core.SessionId) (*core.SessionRecord, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	rec, ok := s.state.Sessions[sessionID]
+// LookupMessageByIDLocked looks up a message by ID without cloning. Caller must hold e.mu.
+func (e *StateEngine) LookupMessageByIDLocked(id core.MessageId) (core.MessageRecord, bool) {
+	msg, ok := e.state.Messages[id]
+	return msg, ok
+}
+
+// LookupByOriginEnvelopeLocked resolves a persisted message by (originNode, envelopeID)
+// in O(1) from the in-memory federation index. Caller must hold e.mu.
+func (e *StateEngine) LookupByOriginEnvelopeLocked(originNode core.NodeId, envelopeID core.EnvelopeId) (core.MessageRecord, bool) {
+	fk := federationIndexKey{originNode: originNode, envelopeID: envelopeID}
+	id, ok := e.fedIndex[fk]
+	if !ok {
+		return core.MessageRecord{}, false
+	}
+	msg, ok := e.state.Messages[id]
+	if !ok {
+		return core.MessageRecord{}, false
+	}
+	return msg, true
+}
+
+// PlanDeleteMessagesLocked computes a targeted delete delta for ids without mutating state.
+// Caller must hold e.mu.Lock().
+func (e *StateEngine) PlanDeleteMessagesLocked(ids []core.MessageId) (int, StateDelta) {
+	if len(ids) == 0 {
+		return 0, StateDelta{}
+	}
+	seen := make(map[core.MessageId]struct{}, len(ids))
+	deleted := make([]core.MessageRecord, 0, len(ids))
+	for _, id := range ids {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		if msg, ok := e.state.Messages[id]; ok {
+			deleted = append(deleted, msg)
+		}
+	}
+	if len(deleted) == 0 {
+		return 0, StateDelta{}
+	}
+	return len(deleted), StateDelta{DeleteMessages: deleted}
+}
+
+func (e *StateEngine) applyLocked(delta StateDelta) {
+	if delta.IsEmpty() {
+		return
+	}
+	for _, sw := range delta.PutSessions {
+		e.state.Sessions[sw.Record.SessionID] = sw.Record.Clone()
+		if sw.Protected {
+			e.state.ProtectedSessions[sw.Record.SessionID] = struct{}{}
+		}
+	}
+	for _, id := range delta.DeleteSessions {
+		delete(e.state.Sessions, id)
+	}
+	for id, secret := range delta.PutSecrets {
+		e.state.SessionSecrets[id] = secret
+	}
+	for _, id := range delta.DeleteSecrets {
+		delete(e.state.SessionSecrets, id)
+	}
+	for _, msg := range delta.PutMessages {
+		if prev, existed := e.state.Messages[msg.ID]; existed {
+			e.unindexMessageLocked(prev)
+		}
+		cloned := msg.Clone()
+		e.state.Messages[cloned.ID] = cloned
+		e.indexMessageLocked(cloned)
+	}
+	for _, msg := range delta.DeleteMessages {
+		cur, existed := e.state.Messages[msg.ID]
+		if !existed {
+			cur = msg
+		}
+		delete(e.state.Messages, msg.ID)
+		e.unindexMessageLocked(cur)
+	}
+	for _, rec := range delta.PutMcpSessions {
+		e.mcpSessions[rec.McpSessionID] = cloneStoredMcpSession(rec)
+	}
+	for _, id := range delta.DeleteMcpSessions {
+		delete(e.mcpSessions, id)
+	}
+	if delta.NextMessageID != nil {
+		e.state.NextMessageID = *delta.NextMessageID
+	}
+}
+
+func (e *StateEngine) indexMessageLocked(msg core.MessageRecord) {
+	if msg.OriginNode != nil && msg.EnvelopeID != nil {
+		fk := federationIndexKey{originNode: *msg.OriginNode, envelopeID: *msg.EnvelopeID}
+		e.fedIndex[fk] = msg.ID
+	}
+	if msg.IdempotencyKey != nil {
+		ik := idempotencyIndexKey{fromSession: msg.FromSession, key: *msg.IdempotencyKey}
+		e.idemIndex[ik] = msg.ID
+	}
+}
+
+func (e *StateEngine) unindexMessageLocked(msg core.MessageRecord) {
+	if msg.OriginNode != nil && msg.EnvelopeID != nil {
+		fk := federationIndexKey{originNode: *msg.OriginNode, envelopeID: *msg.EnvelopeID}
+		if curID, ok := e.fedIndex[fk]; ok && curID == msg.ID {
+			delete(e.fedIndex, fk)
+		}
+	}
+	if msg.IdempotencyKey != nil {
+		ik := idempotencyIndexKey{fromSession: msg.FromSession, key: *msg.IdempotencyKey}
+		if curID, ok := e.idemIndex[ik]; ok && curID == msg.ID {
+			delete(e.idemIndex, ik)
+		}
+	}
+}
+
+func (e *StateEngine) lookupFederationLocked(originNode core.NodeId, envelopeID core.EnvelopeId) (core.MessageRecord, bool, error) {
+	if e.fedLookup != nil {
+		return e.fedLookup(originNode, envelopeID)
+	}
+	msg, ok := e.LookupByOriginEnvelopeLocked(originNode, envelopeID)
+	return msg, ok, nil
+}
+
+func (e *StateEngine) lookupByIdempotencyKeyLocked(from core.SessionId, key core.IdempotencyKey) (core.MessageRecord, bool) {
+	ik := idempotencyIndexKey{fromSession: from, key: key}
+	id, ok := e.idemIndex[ik]
+	if !ok {
+		return core.MessageRecord{}, false
+	}
+	msg, ok := e.state.Messages[id]
+	if !ok {
+		return core.MessageRecord{}, false
+	}
+	return msg, true
+}
+
+func (e *StateEngine) planTouchSessionLocked(sessionID core.SessionId, now core.TimestampMs) (SessionWrite, bool) {
+	rec, ok := e.state.Sessions[sessionID]
+	if !ok {
+		return SessionWrite{}, false
+	}
+	changed := false
+	updated := rec
+	if now.Int64() > updated.LastSeenAt.Int64() {
+		updated.LastSeenAt = now
+		changed = true
+	}
+	if updated.ExitedAt != nil {
+		updated.ExitedAt = nil
+		changed = true
+	}
+	if !changed {
+		return SessionWrite{}, false
+	}
+	_, protected := e.state.ProtectedSessions[sessionID]
+	return SessionWrite{Record: updated.Clone(), Protected: protected}, true
+}
+
+// --- Session operations ---
+
+func (e *StateEngine) ListSessions(now core.TimestampMs, ttlSeconds uint64) ([]core.PeerSummary, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.state.ListSessions(now, ttlSeconds), nil
+}
+
+func (e *StateEngine) GetSession(sessionID core.SessionId) (*core.SessionRecord, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	rec, ok := e.state.Sessions[sessionID]
 	if !ok {
 		return nil, nil
 	}
@@ -70,53 +332,109 @@ func (s *InMemoryStore) GetSession(sessionID core.SessionId) (*core.SessionRecor
 	return &cp, nil
 }
 
-func (s *InMemoryStore) VerifySessionSecret(sessionID core.SessionId, secret core.SessionSecret) (bool, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.state.VerifySessionSecret(sessionID, secret), nil
+func (e *StateEngine) VerifySessionSecret(sessionID core.SessionId, secret core.SessionSecret) (bool, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.state.VerifySessionSecret(sessionID, secret), nil
 }
 
-func (s *InMemoryStore) Register(input core.RegisterInput) (StoredRegistration, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	next, outcome, err := s.state.Register(input)
+func (e *StateEngine) Register(input core.RegisterInput) (StoredRegistration, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	outcome, err := e.state.PlanRegister(input)
 	if err != nil {
 		return StoredRegistration{}, NewDomainError(err)
 	}
-	s.state = next
+	_, wasProtected := e.state.ProtectedSessions[outcome.Session.SessionID]
+	protected := input.StaticIdentity != nil || wasProtected
+
+	delta := StateDelta{
+		PutSessions: []SessionWrite{{Record: outcome.Session.Clone(), Protected: protected}},
+		PutSecrets:  map[core.SessionId]core.SessionSecret{outcome.Session.SessionID: outcome.SessionSecret},
+	}
 	if outcome.Created || outcome.SupersededExisting {
-		for k, stored := range s.mcpSessions {
+		for k, stored := range e.mcpSessions {
 			if stored.BoundSessionID != nil && *stored.BoundSessionID == outcome.Session.SessionID {
-				delete(s.mcpSessions, k)
+				delta.DeleteMcpSessions = append(delta.DeleteMcpSessions, k)
 			}
 		}
 	}
+	if err := e.CommitDeltaLocked(delta); err != nil {
+		return StoredRegistration{}, err
+	}
 	return StoredRegistration{
-		Session:            outcome.Session,
+		Session:            outcome.Session.Clone(),
 		SessionSecret:      outcome.SessionSecret,
 		Created:            outcome.Created,
 		SupersededExisting: outcome.SupersededExisting,
 	}, nil
 }
 
-func (s *InMemoryStore) MarkSessionExited(sessionID core.SessionId, exitedAt core.TimestampMs) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	next, updated := s.state.MarkSessionExited(sessionID, exitedAt)
-	s.state = next
-	return updated, nil
+func (e *StateEngine) MarkSessionExited(sessionID core.SessionId, exitedAt core.TimestampMs) (bool, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	rec, ok := e.state.Sessions[sessionID]
+	if !ok {
+		return false, nil
+	}
+	updated := rec.Clone()
+	ts := exitedAt
+	updated.ExitedAt = &ts
+	_, protected := e.state.ProtectedSessions[sessionID]
+	if err := e.CommitDeltaLocked(StateDelta{
+		PutSessions: []SessionWrite{{Record: updated, Protected: protected}},
+	}); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
-func (s *InMemoryStore) ListMessages(q core.MessageHistoryQuery) ([]core.MessageRecord, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.state.MessageHistory(q), nil
+func (e *StateEngine) PruneExpired(now core.TimestampMs, ttlSeconds uint64) (int, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	cutoff := now.SaturatingSubSecs(ttlSeconds)
+	expired := make(map[core.SessionId]struct{})
+	for id, session := range e.state.Sessions {
+		if session.LastSeenAt.Int64() < cutoff.Int64() && session.Vendor.String() != "static" {
+			if _, protected := e.state.ProtectedSessions[id]; !protected {
+				expired[id] = struct{}{}
+			}
+		}
+	}
+	if len(expired) == 0 {
+		return 0, nil
+	}
+
+	var delta StateDelta
+	delta.DeleteSessions = make([]core.SessionId, 0, len(expired))
+	delta.DeleteSecrets = make([]core.SessionId, 0, len(expired))
+	for id := range expired {
+		delta.DeleteSessions = append(delta.DeleteSessions, id)
+		delta.DeleteSecrets = append(delta.DeleteSecrets, id)
+	}
+	for _, msg := range e.state.Messages {
+		if _, gone := expired[msg.ToSession]; gone {
+			delta.DeleteMessages = append(delta.DeleteMessages, msg)
+		}
+	}
+	if err := e.CommitDeltaLocked(delta); err != nil {
+		return 0, err
+	}
+	return len(expired), nil
 }
 
-func (s *InMemoryStore) GetMessage(callerSession core.SessionId, messageID core.MessageId) (core.MessageRecord, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	msg, ok := s.state.Messages[messageID]
+// --- Message and query operations ---
+
+func (e *StateEngine) ListMessages(q core.MessageHistoryQuery) ([]core.MessageRecord, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.state.MessageHistory(q), nil
+}
+
+func (e *StateEngine) GetMessage(callerSession core.SessionId, messageID core.MessageId) (core.MessageRecord, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	msg, ok := e.state.Messages[messageID]
 	if !ok {
 		return core.MessageRecord{}, NewDomainError(&core.DomainError{
 			Code:      core.ErrCodeUnknownMessage,
@@ -134,135 +452,373 @@ func (s *InMemoryStore) GetMessage(callerSession core.SessionId, messageID core.
 	return msg.Clone(), nil
 }
 
-func (s *InMemoryStore) SendMessage(input core.SendMessageInput) (StoredMessage, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	next, outcome, err := s.state.SendMessage(input)
+func (e *StateEngine) SendMessage(input core.SendMessageInput) (StoredMessage, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	outcome, err := e.state.PlanSendMessageWithIdempotency(input, e.state.NextMessageID, e.lookupByIdempotencyKeyLocked)
 	if err != nil {
 		return StoredMessage{}, NewDomainError(err)
 	}
-	clearSessionExited(&next, input.FromSession, input.Now)
-	s.state = next
+
+	var delta StateDelta
+	if !outcome.Deduplicated {
+		delta.PutMessages = []core.MessageRecord{outcome.Message.Clone()}
+		nextID := outcome.Message.ID.Int64() + 1
+		delta.NextMessageID = &nextID
+	}
+	if sw, changed := e.planTouchSessionLocked(input.FromSession, input.Now); changed {
+		delta.PutSessions = []SessionWrite{sw}
+	}
+	if err := e.CommitDeltaLocked(delta); err != nil {
+		return StoredMessage{}, err
+	}
 	return StoredMessage{
-		Message:      outcome.Message,
+		Message:      outcome.Message.Clone(),
 		Deduplicated: outcome.Deduplicated,
 	}, nil
 }
 
-func (s *InMemoryStore) SendMessagesBatch(inputs []core.SendMessageInput) ([]StoredMessage, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	next, outcome, err := s.state.SendMessagesBatch(inputs)
-	if err != nil {
-		return nil, NewDomainError(err)
+func (e *StateEngine) SendMessagesBatch(inputs []core.SendMessageInput) ([]StoredMessage, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(inputs) == 0 {
+		return []StoredMessage{}, nil
 	}
+
+	stagedNextID := max(e.state.NextMessageID, 1)
+	stagedIdem := make(map[idempotencyIndexKey]core.MessageRecord)
+	stagedSessions := make(map[core.SessionId]core.SessionRecord)
+	putMessages := make([]core.MessageRecord, 0, len(inputs))
+	results := make([]StoredMessage, 0, len(inputs))
+
+	lookupIdem := func(from core.SessionId, key core.IdempotencyKey) (core.MessageRecord, bool) {
+		ik := idempotencyIndexKey{fromSession: from, key: key}
+		if staged, ok := stagedIdem[ik]; ok {
+			return staged, true
+		}
+		return e.lookupByIdempotencyKeyLocked(from, key)
+	}
+
 	for _, in := range inputs {
-		clearSessionExited(&next, in.FromSession, in.Now)
+		outcome, err := e.state.PlanSendMessageWithIdempotency(in, stagedNextID, lookupIdem)
+		if err != nil {
+			return nil, NewDomainError(err)
+		}
+		if !outcome.Deduplicated {
+			putMessages = append(putMessages, outcome.Message.Clone())
+			stagedNextID = outcome.Message.ID.Int64() + 1
+			if outcome.Message.IdempotencyKey != nil {
+				ik := idempotencyIndexKey{
+					fromSession: outcome.Message.FromSession,
+					key:         *outcome.Message.IdempotencyKey,
+				}
+				stagedIdem[ik] = outcome.Message
+			}
+		}
+		if rec, ok := stagedSessions[in.FromSession]; ok {
+			if in.Now.Int64() > rec.LastSeenAt.Int64() {
+				rec.LastSeenAt = in.Now
+			}
+			rec.ExitedAt = nil
+			stagedSessions[in.FromSession] = rec
+		} else if existing, ok := e.state.Sessions[in.FromSession]; ok {
+			rec := existing
+			if in.Now.Int64() > rec.LastSeenAt.Int64() {
+				rec.LastSeenAt = in.Now
+			}
+			rec.ExitedAt = nil
+			stagedSessions[in.FromSession] = rec
+		}
+		results = append(results, StoredMessage{
+			Message:      outcome.Message.Clone(),
+			Deduplicated: outcome.Deduplicated,
+		})
 	}
-	s.state = next
-	out := make([]StoredMessage, len(outcome.Messages))
-	for i, item := range outcome.Messages {
-		out[i] = StoredMessage{
-			Message:      item.Message,
-			Deduplicated: item.Deduplicated,
+
+	var delta StateDelta
+	delta.PutMessages = putMessages
+	if len(putMessages) > 0 && stagedNextID != e.state.NextMessageID {
+		delta.NextMessageID = &stagedNextID
+	}
+	for id, rec := range stagedSessions {
+		prev := e.state.Sessions[id]
+		if prev.LastSeenAt != rec.LastSeenAt || (prev.ExitedAt != nil) != (rec.ExitedAt != nil) {
+			_, protected := e.state.ProtectedSessions[id]
+			delta.PutSessions = append(delta.PutSessions, SessionWrite{
+				Record:    rec.Clone(),
+				Protected: protected,
+			})
 		}
 	}
-	return out, nil
+	if err := e.CommitDeltaLocked(delta); err != nil {
+		return nil, err
+	}
+	return results, nil
 }
 
-func (s *InMemoryStore) DrainUnread(sessionID core.SessionId, now core.TimestampMs, redelivery core.RedeliveryPolicy) ([]core.MessageRecord, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	next, outcome := s.state.DrainUnread(sessionID, now, redelivery)
-	clearSessionExited(&next, sessionID, now)
-	s.state = next
+func (e *StateEngine) DrainUnread(sessionID core.SessionId, now core.TimestampMs, redelivery core.RedeliveryPolicy) ([]core.MessageRecord, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	outcome := e.state.PlanDrainUnread(sessionID, now, redelivery)
+	var delta StateDelta
+	if len(outcome.Delivered) > 0 {
+		delta.PutMessages = make([]core.MessageRecord, len(outcome.Delivered))
+		for i, msg := range outcome.Delivered {
+			delta.PutMessages[i] = msg.Clone()
+		}
+	}
+	if sw, changed := e.planTouchSessionLocked(sessionID, now); changed {
+		delta.PutSessions = []SessionWrite{sw}
+	}
+	if err := e.CommitDeltaLocked(delta); err != nil {
+		return nil, err
+	}
 	return outcome.Delivered, nil
 }
 
-func (s *InMemoryStore) DrainMatchingReply(
+func (e *StateEngine) DrainMatchingReply(
 	toSession, fromSession core.SessionId,
 	threadID *string,
 	since, now core.TimestampMs,
 	redelivery core.RedeliveryPolicy,
 ) (*core.MessageRecord, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	next, outcome := s.state.DrainMatchingReply(toSession, fromSession, threadID, since, now, redelivery)
-	clearSessionExited(&next, toSession, now)
-	s.state = next
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	outcome := e.state.PlanDrainMatchingReply(toSession, fromSession, threadID, since, now, redelivery)
+	var delta StateDelta
+	if outcome.Reply != nil {
+		delta.PutMessages = []core.MessageRecord{outcome.Reply.Clone()}
+	}
+	if sw, changed := e.planTouchSessionLocked(toSession, now); changed {
+		delta.PutSessions = []SessionWrite{sw}
+	}
+	if err := e.CommitDeltaLocked(delta); err != nil {
+		return nil, err
+	}
 	return outcome.Reply, nil
 }
 
-func (s *InMemoryStore) AckMessage(input core.AckMessageInput) (core.MessageRecord, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	next, outcome, err := s.state.AckMessage(input)
+func (e *StateEngine) AckMessage(input core.AckMessageInput) (core.MessageRecord, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	outcome, err := e.state.PlanAckMessage(input)
 	if err != nil {
 		return core.MessageRecord{}, NewDomainError(err)
 	}
-	clearSessionExited(&next, input.CallerSession, input.Now)
-	s.state = next
-	return outcome.Message, nil
+	delta := StateDelta{
+		PutMessages: []core.MessageRecord{outcome.Message.Clone()},
+	}
+	if sw, changed := e.planTouchSessionLocked(input.CallerSession, input.Now); changed {
+		delta.PutSessions = []SessionWrite{sw}
+	}
+	if err := e.CommitDeltaLocked(delta); err != nil {
+		return core.MessageRecord{}, err
+	}
+	return outcome.Message.Clone(), nil
 }
 
-func (s *InMemoryStore) RevokeMessage(fromSession core.SessionId, messageID core.MessageId, now core.TimestampMs) (core.MessageRecord, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	next, outcome, err := s.state.RevokeMessage(fromSession, messageID, now)
+func (e *StateEngine) RevokeMessage(fromSession core.SessionId, messageID core.MessageId, now core.TimestampMs) (core.MessageRecord, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	outcome, err := e.state.PlanRevokeMessage(fromSession, messageID, now)
 	if err != nil {
 		return core.MessageRecord{}, NewDomainError(err)
 	}
-	clearSessionExited(&next, fromSession, now)
-	s.state = next
-	return outcome.Message, nil
+	delta := StateDelta{
+		PutMessages: []core.MessageRecord{outcome.Message.Clone()},
+	}
+	if sw, changed := e.planTouchSessionLocked(fromSession, now); changed {
+		delta.PutSessions = []SessionWrite{sw}
+	}
+	if err := e.CommitDeltaLocked(delta); err != nil {
+		return core.MessageRecord{}, err
+	}
+	return outcome.Message.Clone(), nil
 }
 
-func (s *InMemoryStore) Query(q query.Query, ctx query.StorageQueryContext) (query.QueryResponse, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	resp, err := query.Evaluate(s.state, q, ctx)
+func (e *StateEngine) Query(q query.Query, ctx query.StorageQueryContext) (query.QueryResponse, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	resp, err := query.Evaluate(e.state, q, ctx)
 	if err != nil {
 		return query.QueryResponse{}, NewDomainError(err)
 	}
 	return resp, nil
 }
 
-func (s *InMemoryStore) CallerAwareness(req query.CallerAwarenessRequest) (query.RawCallerAwareness, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return query.EvaluateCallerAwareness(s.state, req), nil
+func (e *StateEngine) CallerAwareness(req query.CallerAwarenessRequest) (query.RawCallerAwareness, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return query.EvaluateCallerAwareness(e.state, req), nil
 }
 
-func (s *InMemoryStore) MarkOutboundUnreadSurfaced(fromSession core.SessionId, messageIDs []core.MessageId, now core.TimestampMs) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	next, marked := query.MarkUnreadSurfaced(s.state, fromSession, messageIDs, now)
-	s.state = next
-	return marked, nil
+func (e *StateEngine) MarkOutboundUnreadSurfaced(fromSession core.SessionId, messageIDs []core.MessageId, now core.TimestampMs) (int, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(messageIDs) == 0 {
+		return 0, nil
+	}
+	seen := make(map[core.MessageId]struct{}, len(messageIDs))
+	putMessages := make([]core.MessageRecord, 0, len(messageIDs))
+	for _, id := range messageIDs {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		msg, ok := e.state.Messages[id]
+		if !ok || msg.FromSession != fromSession || msg.UnreadSurfacedAt != nil {
+			continue
+		}
+		if !msg.Status.IsPending() && !msg.Status.IsQueuedForPeer() {
+			continue
+		}
+		updated := msg.Clone()
+		ts := now
+		updated.UnreadSurfacedAt = &ts
+		putMessages = append(putMessages, updated)
+	}
+	if len(putMessages) == 0 {
+		return 0, nil
+	}
+	if err := e.CommitDeltaLocked(StateDelta{PutMessages: putMessages}); err != nil {
+		return 0, err
+	}
+	return len(putMessages), nil
 }
 
-func (s *InMemoryStore) ClaimResolvedOutboundUnreads(fromSession core.SessionId, now core.TimestampMs) ([]query.ResolvedOutboundSummary, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	next, resolved := query.ClaimResolvedOutboundUnreads(s.state, fromSession, now)
-	s.state = next
+func (e *StateEngine) ClaimResolvedOutboundUnreads(fromSession core.SessionId, now core.TimestampMs) ([]query.ResolvedOutboundSummary, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	candidates := make([]core.MessageRecord, 0)
+	for _, msg := range e.state.Messages {
+		if msg.FromSession != fromSession || msg.UnreadSurfacedAt == nil || msg.UnreadResolvedNotifiedAt != nil {
+			continue
+		}
+		if msg.Status.IsDelivered() || msg.Status.IsRevoked() {
+			candidates = append(candidates, msg)
+		}
+	}
+	if len(candidates) == 0 {
+		return []query.ResolvedOutboundSummary{}, nil
+	}
+	slices.SortFunc(candidates, func(a, b core.MessageRecord) int {
+		return cmp.Compare(a.ID.Int64(), b.ID.Int64())
+	})
+
+	resolved := make([]query.ResolvedOutboundSummary, 0, len(candidates))
+	putMessages := make([]core.MessageRecord, 0, len(candidates))
+	for _, msg := range candidates {
+		var summary query.ResolvedOutboundSummary
+		if msg.Status.IsDelivered() {
+			waited := core.ElapsedMsSince(*msg.Status.DeliveredAt(), msg.CreatedAt) / 1_000
+			summary = query.ResolvedOutboundSummary{
+				MessageID:     msg.ID,
+				ToSession:     msg.ToSession,
+				ThreadID:      cloneStringPtr(msg.ThreadID),
+				State:         query.ResolvedOutboundDelivered,
+				WaitedSeconds: &waited,
+			}
+		} else {
+			summary = query.ResolvedOutboundSummary{
+				MessageID:     msg.ID,
+				ToSession:     msg.ToSession,
+				ThreadID:      cloneStringPtr(msg.ThreadID),
+				State:         query.ResolvedOutboundRevoked,
+				WaitedSeconds: nil,
+			}
+		}
+		resolved = append(resolved, summary)
+		updated := msg.Clone()
+		ts := now
+		updated.UnreadResolvedNotifiedAt = &ts
+		putMessages = append(putMessages, updated)
+	}
+	if err := e.CommitDeltaLocked(StateDelta{PutMessages: putMessages}); err != nil {
+		return nil, err
+	}
 	return resolved, nil
 }
 
-func (s *InMemoryStore) ClaimAndEnqueueDueAlerts(kind alerts.AlertSweepKind, ctx AlertSweepContext) (alerts.AlertSweepOutcome, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (e *StateEngine) ClaimAndEnqueueDueAlerts(kind alerts.AlertSweepKind, ctx AlertSweepContext) (alerts.AlertSweepOutcome, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	if ctx.Limit <= 0 {
 		return alerts.AlertSweepOutcome{}, nil
 	}
-	cur, claimed := claimDueAlertsInState(s.state, kind, ctx.Now, ctx.Limit)
+
+	candidates := make([]core.MessageRecord, 0)
+	for _, msg := range e.state.Messages {
+		switch kind {
+		case alerts.AlertSweepUnreadTimeout:
+			if (msg.Status.IsPending() || msg.Status.IsQueuedForPeer()) &&
+				msg.UnreadAlertAt != nil &&
+				msg.UnreadAlertAt.Int64() <= ctx.Now.Int64() &&
+				msg.UnreadAlertSentAt == nil {
+				candidates = append(candidates, msg)
+			}
+		case alerts.AlertSweepAckExpiry:
+			if msg.Status.IsDelivered() &&
+				msg.RequireAck &&
+				msg.AckState == core.AckStateStarted &&
+				msg.AckDeadlineAtMs != nil &&
+				msg.AckDeadlineAtMs.Int64() <= ctx.Now.Int64() &&
+				msg.AckExpiryAlertSentAt == nil {
+				candidates = append(candidates, msg)
+			}
+		}
+	}
+	if len(candidates) == 0 {
+		return alerts.AlertSweepOutcome{}, nil
+	}
+
+	slices.SortFunc(candidates, func(a, b core.MessageRecord) int {
+		var ta, tb int64
+		if kind == alerts.AlertSweepUnreadTimeout {
+			ta, tb = a.UnreadAlertAt.Int64(), b.UnreadAlertAt.Int64()
+		} else {
+			ta, tb = a.AckDeadlineAtMs.Int64(), b.AckDeadlineAtMs.Int64()
+		}
+		if c := cmp.Compare(ta, tb); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ID.Int64(), b.ID.Int64())
+	})
+	if len(candidates) > ctx.Limit {
+		candidates = candidates[:ctx.Limit]
+	}
+
+	stagedMsgs := make(map[core.MessageId]core.MessageRecord, len(candidates)*2)
+	claimed := make([]core.MessageRecord, 0, len(candidates))
+	for _, msg := range candidates {
+		updated := msg.Clone()
+		ts := ctx.Now
+		if kind == alerts.AlertSweepUnreadTimeout {
+			updated.UnreadAlertSentAt = &ts
+		} else {
+			updated.AckExpiryAlertSentAt = &ts
+		}
+		stagedMsgs[updated.ID] = updated.Clone()
+		claimed = append(claimed, updated)
+	}
+
+	stagedNextID := max(e.state.NextMessageID, 1)
+	stagedIdem := make(map[idempotencyIndexKey]core.MessageRecord)
+	stagedSessions := make(map[core.SessionId]core.SessionRecord)
+	lookupIdem := func(from core.SessionId, key core.IdempotencyKey) (core.MessageRecord, bool) {
+		ik := idempotencyIndexKey{fromSession: from, key: key}
+		if staged, ok := stagedIdem[ik]; ok {
+			return staged, true
+		}
+		return e.lookupByIdempotencyKeyLocked(from, key)
+	}
+
 	outcome := alerts.AlertSweepOutcome{
 		ClaimedCount: len(claimed),
 		Enqueued:     make([]core.MessageRecord, 0, len(claimed)),
 	}
 	for _, original := range claimed {
 		var senderPtr *core.SessionRecord
-		if rec, ok := cur.Sessions[original.FromSession]; ok {
+		if rec, ok := e.state.Sessions[original.FromSession]; ok {
 			cp := rec.Clone()
 			senderPtr = &cp
 		}
@@ -278,7 +834,7 @@ func (s *InMemoryStore) ClaimAndEnqueueDueAlerts(kind alerts.AlertSweepKind, ctx
 			continue
 		}
 
-		recipientRec, hasRecipient := cur.Sessions[original.ToSession]
+		recipientRec, hasRecipient := e.state.Sessions[original.ToSession]
 		var recipientStatus *core.RecipientStatus
 		if !query.IsRemoteRecipientSession(original.ToSession, original.Status.State(), hasRecipient) {
 			var rPtr *core.SessionRecord
@@ -295,61 +851,76 @@ func (s *InMemoryStore) ClaimAndEnqueueDueAlerts(kind alerts.AlertSweepKind, ctx
 		if err != nil {
 			return alerts.AlertSweepOutcome{}, NewDomainError(err)
 		}
-		nextState, sent, err := cur.SendMessage(alertInput)
+		sent, err := e.state.PlanSendMessageWithIdempotency(alertInput, stagedNextID, lookupIdem)
 		if err != nil {
 			return alerts.AlertSweepOutcome{}, NewDomainError(err)
 		}
-		cur = nextState
+		if !sent.Deduplicated {
+			stagedMsgs[sent.Message.ID] = sent.Message.Clone()
+			stagedNextID = sent.Message.ID.Int64() + 1
+			if sent.Message.IdempotencyKey != nil {
+				ik := idempotencyIndexKey{
+					fromSession: sent.Message.FromSession,
+					key:         *sent.Message.IdempotencyKey,
+				}
+				stagedIdem[ik] = sent.Message
+			}
+		}
+		if rec, ok := stagedSessions[alertInput.FromSession]; ok {
+			if ctx.Now.Int64() > rec.LastSeenAt.Int64() {
+				rec.LastSeenAt = ctx.Now
+				stagedSessions[alertInput.FromSession] = rec
+			}
+		} else if existing, ok := e.state.Sessions[alertInput.FromSession]; ok && ctx.Now.Int64() > existing.LastSeenAt.Int64() {
+			rec := existing
+			rec.LastSeenAt = ctx.Now
+			stagedSessions[alertInput.FromSession] = rec
+		}
+
 		if kind == alerts.AlertSweepUnreadTimeout {
-			if msg, ok := cur.Messages[original.ID]; ok &&
+			if msg, ok := stagedMsgs[original.ID]; ok &&
 				msg.FromSession == original.FromSession &&
 				(msg.Status.IsPending() || msg.Status.IsQueuedForPeer()) &&
 				msg.UnreadSurfacedAt == nil {
 				ts := ctx.Now
 				updated := msg.Clone()
 				updated.UnreadSurfacedAt = &ts
-				cur.Messages[original.ID] = updated
+				stagedMsgs[original.ID] = updated
 			}
 		}
-		outcome.Enqueued = append(outcome.Enqueued, sent.Message)
+		outcome.Enqueued = append(outcome.Enqueued, sent.Message.Clone())
 	}
-	s.state = cur
+
+	var delta StateDelta
+	delta.PutMessages = make([]core.MessageRecord, 0, len(stagedMsgs))
+	for _, msg := range stagedMsgs {
+		delta.PutMessages = append(delta.PutMessages, msg)
+	}
+	slices.SortFunc(delta.PutMessages, func(a, b core.MessageRecord) int {
+		return cmp.Compare(a.ID.Int64(), b.ID.Int64())
+	})
+	if stagedNextID > e.state.NextMessageID {
+		delta.NextMessageID = &stagedNextID
+	}
+	for id, rec := range stagedSessions {
+		_, protected := e.state.ProtectedSessions[id]
+		delta.PutSessions = append(delta.PutSessions, SessionWrite{
+			Record:    rec.Clone(),
+			Protected: protected,
+		})
+	}
+	if err := e.CommitDeltaLocked(delta); err != nil {
+		return alerts.AlertSweepOutcome{}, err
+	}
 	return outcome, nil
 }
 
-func (s *InMemoryStore) PruneExpired(now core.TimestampMs, ttlSeconds uint64) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	cutoff := now.SaturatingSubSecs(ttlSeconds)
-	next := s.state.Clone()
-	expired := make(map[core.SessionId]struct{})
-	for id, session := range next.Sessions {
-		if session.LastSeenAt.Int64() < cutoff.Int64() && session.Vendor.String() != "static" {
-			if _, protected := next.ProtectedSessions[id]; !protected {
-				expired[id] = struct{}{}
-			}
-		}
-	}
-	if len(expired) == 0 {
-		return 0, nil
-	}
-	for id := range expired {
-		delete(next.Sessions, id)
-		delete(next.SessionSecrets, id)
-	}
-	for msgID, msg := range next.Messages {
-		if _, gone := expired[msg.ToSession]; gone {
-			delete(next.Messages, msgID)
-		}
-	}
-	s.state = next
-	return len(expired), nil
-}
+// --- MCP transport session operations ---
 
-func (s *InMemoryStore) LoadMcpSession(mcpSessionID string) (*StoredMcpSession, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	stored, ok := s.mcpSessions[mcpSessionID]
+func (e *StateEngine) LoadMcpSession(mcpSessionID string) (*StoredMcpSession, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	stored, ok := e.mcpSessions[mcpSessionID]
 	if !ok {
 		return nil, nil
 	}
@@ -357,64 +928,78 @@ func (s *InMemoryStore) LoadMcpSession(mcpSessionID string) (*StoredMcpSession, 
 	return &cp, nil
 }
 
-func (s *InMemoryStore) SaveMcpSession(session StoredMcpSession) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (e *StateEngine) SaveMcpSession(session StoredMcpSession) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	bound := cloneSessionIDPtr(session.BoundSessionID)
 	epoch := session.SessionEpoch
 	if bound == nil {
-		if existing, ok := s.mcpSessions[session.McpSessionID]; ok {
+		if existing, ok := e.mcpSessions[session.McpSessionID]; ok {
 			bound = cloneSessionIDPtr(existing.BoundSessionID)
 			epoch = existing.SessionEpoch
 		}
 	}
-	s.mcpSessions[session.McpSessionID] = StoredMcpSession{
+	saved := StoredMcpSession{
 		McpSessionID:         session.McpSessionID,
 		InitializeParamsJSON: session.InitializeParamsJSON,
 		BoundSessionID:       bound,
 		SessionEpoch:         epoch,
 		UpdatedAtMs:          session.UpdatedAtMs,
 	}
-	s.pruneDetachedMcpSessionsLocked(
+	prunedIDs, overlayPruned := planPruneDetachedMcpSessions(
+		e.state.Sessions,
+		e.mcpSessions,
+		&saved,
 		session.UpdatedAtMs,
 		DefaultDetachedMcpSessionTTLSeconds,
 		DefaultMaxDetachedMcpSessions,
 	)
-	return nil
+	var delta StateDelta
+	if !overlayPruned {
+		delta.PutMcpSessions = []StoredMcpSession{saved}
+	}
+	delta.DeleteMcpSessions = prunedIDs
+	return e.CommitDeltaLocked(delta)
 }
 
-func (s *InMemoryStore) BindMcpSession(
+func (e *StateEngine) BindMcpSession(
 	mcpSessionID string,
 	boundSessionID core.SessionId,
 	sessionEpoch uint64,
 	updatedAtMs core.TimestampMs,
 ) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	existing, ok := s.mcpSessions[mcpSessionID]
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	existing, ok := e.mcpSessions[mcpSessionID]
 	if !ok {
 		return nil
 	}
+	updated := cloneStoredMcpSession(existing)
 	idCopy := boundSessionID
-	existing.BoundSessionID = &idCopy
-	existing.SessionEpoch = sessionEpoch
-	existing.UpdatedAtMs = updatedAtMs
-	s.mcpSessions[mcpSessionID] = existing
-	return nil
+	updated.BoundSessionID = &idCopy
+	updated.SessionEpoch = sessionEpoch
+	updated.UpdatedAtMs = updatedAtMs
+	return e.CommitDeltaLocked(StateDelta{
+		PutMcpSessions: []StoredMcpSession{updated},
+	})
 }
 
-func (s *InMemoryStore) DeleteMcpSession(mcpSessionID string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.mcpSessions, mcpSessionID)
-	return nil
+func (e *StateEngine) DeleteMcpSession(mcpSessionID string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if _, ok := e.mcpSessions[mcpSessionID]; !ok {
+		return nil
+	}
+	return e.CommitDeltaLocked(StateDelta{
+		DeleteMcpSessions: []string{mcpSessionID},
+	})
 }
 
-func (s *InMemoryStore) CountMcpSessionsForBinding(sessionID core.SessionId, sessionEpoch uint64) (int, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (e *StateEngine) CountMcpSessionsForBinding(sessionID core.SessionId, sessionEpoch uint64) (int, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	count := 0
-	for _, stored := range s.mcpSessions {
+	for _, stored := range e.mcpSessions {
 		if stored.BoundSessionID != nil && *stored.BoundSessionID == sessionID && stored.SessionEpoch == sessionEpoch {
 			count++
 		}
@@ -422,46 +1007,78 @@ func (s *InMemoryStore) CountMcpSessionsForBinding(sessionID core.SessionId, ses
 	return count, nil
 }
 
-func (s *InMemoryStore) PruneDetachedMcpSessions(now core.TimestampMs, ttlSeconds uint64, maxDetached int) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.pruneDetachedMcpSessionsLocked(now, ttlSeconds, maxDetached), nil
+func (e *StateEngine) PruneDetachedMcpSessions(now core.TimestampMs, ttlSeconds uint64, maxDetached int) (int, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	prunedIDs, _ := planPruneDetachedMcpSessions(e.state.Sessions, e.mcpSessions, nil, now, ttlSeconds, maxDetached)
+	if len(prunedIDs) == 0 {
+		return 0, nil
+	}
+	if err := e.CommitDeltaLocked(StateDelta{DeleteMcpSessions: prunedIDs}); err != nil {
+		return 0, err
+	}
+	return len(prunedIDs), nil
 }
 
-func (s *InMemoryStore) pruneDetachedMcpSessionsLocked(now core.TimestampMs, ttlSeconds uint64, maxDetached int) int {
+func planPruneDetachedMcpSessions(
+	sessions map[core.SessionId]core.SessionRecord,
+	mcpSessions map[string]StoredMcpSession,
+	overlay *StoredMcpSession,
+	now core.TimestampMs,
+	ttlSeconds uint64,
+	maxDetached int,
+) ([]string, bool) {
 	cutoff := now.SaturatingSubSecs(ttlSeconds)
 	isDetached := func(stored StoredMcpSession) bool {
 		if stored.BoundSessionID == nil {
 			return true
 		}
-		session, ok := s.state.Sessions[*stored.BoundSessionID]
+		session, ok := sessions[*stored.BoundSessionID]
 		if !ok {
 			return true
 		}
 		return session.SessionEpoch != stored.SessionEpoch || session.ExitedAt != nil
 	}
 
-	removed := 0
-	for key, stored := range s.mcpSessions {
-		if isDetached(stored) && stored.UpdatedAtMs.Int64() < cutoff.Int64() {
-			delete(s.mcpSessions, key)
-			removed++
-		}
-	}
-
 	type detachedEntry struct {
 		updatedAt int64
 		id        string
 	}
+	var removed []string
+	overlayPruned := false
 	remaining := make([]detachedEntry, 0)
-	for key, stored := range s.mcpSessions {
-		if isDetached(stored) {
-			remaining = append(remaining, detachedEntry{
-				updatedAt: stored.UpdatedAtMs.Int64(),
-				id:        key,
-			})
+
+	visit := func(key string, stored StoredMcpSession, isOverlay bool) {
+		if !isDetached(stored) {
+			return
 		}
+		if stored.UpdatedAtMs.Int64() < cutoff.Int64() {
+			if isOverlay {
+				overlayPruned = true
+				if _, existed := mcpSessions[key]; existed {
+					removed = append(removed, key)
+				}
+			} else {
+				removed = append(removed, key)
+			}
+			return
+		}
+		remaining = append(remaining, detachedEntry{
+			updatedAt: stored.UpdatedAtMs.Int64(),
+			id:        key,
+		})
 	}
+
+	for key, stored := range mcpSessions {
+		if overlay != nil && key == overlay.McpSessionID {
+			continue
+		}
+		visit(key, stored, false)
+	}
+	if overlay != nil {
+		visit(overlay.McpSessionID, *overlay, true)
+	}
+
 	if maxDetached < 0 {
 		maxDetached = 0
 	}
@@ -476,16 +1093,24 @@ func (s *InMemoryStore) pruneDetachedMcpSessionsLocked(now core.TimestampMs, ttl
 			return strings.Compare(b.id, a.id)
 		})
 		for _, entry := range remaining[maxDetached:] {
-			delete(s.mcpSessions, entry.id)
-			removed++
+			if overlay != nil && entry.id == overlay.McpSessionID {
+				overlayPruned = true
+				if _, existed := mcpSessions[entry.id]; existed {
+					removed = append(removed, entry.id)
+				}
+			} else {
+				removed = append(removed, entry.id)
+			}
 		}
 	}
-	return removed
+	return removed, overlayPruned
 }
 
-func (s *InMemoryStore) RecordFederatedOutbound(input RecordFederatedOutboundInput) (StoredMessage, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// --- Federated message operations ---
+
+func (e *StateEngine) RecordFederatedOutbound(input RecordFederatedOutboundInput) (StoredMessage, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 
 	body, err := core.ParseMessageBody(input.Body)
 	if err != nil {
@@ -501,31 +1126,34 @@ func (s *InMemoryStore) RecordFederatedOutbound(input RecordFederatedOutboundInp
 	}
 
 	if input.IdempotencyKey != nil {
-		for _, existing := range sortedStateMessages(s.state) {
-			if existing.FromSession == input.FromSession &&
-				existing.IdempotencyKey != nil &&
-				*existing.IdempotencyKey == *input.IdempotencyKey {
-				if existing.MatchesIdempotentSend(input.ToSession, body, threadID, input.RequireAck, ackTimeout) {
-					next := s.state.Clone()
-					clearSessionExited(&next, input.FromSession, input.Now)
-					s.state = next
-					return StoredMessage{Message: existing.Clone(), Deduplicated: true}, nil
+		if existing, found := e.lookupByIdempotencyKeyLocked(input.FromSession, *input.IdempotencyKey); found {
+			if existing.MatchesIdempotentSend(input.ToSession, body, threadID, input.RequireAck, ackTimeout) {
+				var delta StateDelta
+				if sw, changed := e.planTouchSessionLocked(input.FromSession, input.Now); changed {
+					delta.PutSessions = []SessionWrite{sw}
 				}
-				return StoredMessage{}, NewDomainError(&core.DomainError{
-					Code:      core.ErrCodeIdempotencyConflict,
-					MessageID: existing.ID,
-					Message:   fmt.Sprintf("idempotency_key %q was already used for message %s with a different recipient, thread, or body", *input.IdempotencyKey, existing.ID),
-				})
+				if err := e.CommitDeltaLocked(delta); err != nil {
+					return StoredMessage{}, err
+				}
+				return StoredMessage{Message: existing.Clone(), Deduplicated: true}, nil
 			}
+			return StoredMessage{}, NewDomainError(&core.DomainError{
+				Code:      core.ErrCodeIdempotencyConflict,
+				MessageID: existing.ID,
+				Message:   fmt.Sprintf("idempotency_key %q was already used for message %s with a different recipient, thread, or body", *input.IdempotencyKey, existing.ID),
+			})
 		}
 	}
 
-	if existing, found := findMessageByOriginEnvelope(s.state, input.OriginNode, input.EnvelopeID); found {
+	existing, found, err := e.lookupFederationLocked(input.OriginNode, input.EnvelopeID)
+	if err != nil {
+		return StoredMessage{}, err
+	}
+	if found {
 		return StoredMessage{Message: existing.Clone(), Deduplicated: true}, nil
 	}
 
-	next := s.state.Clone()
-	nextIDVal := max(next.NextMessageID, 1)
+	nextIDVal := max(e.state.NextMessageID, 1)
 	id, err := core.NewMessageId(nextIDVal)
 	if err != nil {
 		return StoredMessage{}, NewDomainError(err)
@@ -561,17 +1189,28 @@ func (s *InMemoryStore) RecordFederatedOutbound(input RecordFederatedOutboundInp
 		OriginNode:        &originNode,
 		EnvelopeID:        &envelopeID,
 	}
-	next.Messages[id] = msg.Clone()
-	next.NextMessageID = id.Int64() + 1
-	clearSessionExited(&next, input.FromSession, input.Now)
-	s.state = next
+
+	nextID := id.Int64() + 1
+	delta := StateDelta{
+		PutMessages:   []core.MessageRecord{msg.Clone()},
+		NextMessageID: &nextID,
+	}
+	if sw, changed := e.planTouchSessionLocked(input.FromSession, input.Now); changed {
+		delta.PutSessions = []SessionWrite{sw}
+	}
+	if err := e.CommitDeltaLocked(delta); err != nil {
+		return StoredMessage{}, err
+	}
 	return StoredMessage{Message: msg, Deduplicated: false}, nil
 }
 
-func (s *InMemoryStore) PromoteFederatedOutboundToPending(originNode core.NodeId, envelopeID core.EnvelopeId) (FederatedStateOutcome, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	existing, found := findMessageByOriginEnvelope(s.state, originNode, envelopeID)
+func (e *StateEngine) PromoteFederatedOutboundToPending(originNode core.NodeId, envelopeID core.EnvelopeId) (FederatedStateOutcome, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	existing, found, err := e.lookupFederationLocked(originNode, envelopeID)
+	if err != nil {
+		return FederatedStateOutcome{}, err
+	}
 	if !found {
 		return FederatedStateOutcome{Status: FederatedStateNotFound}, nil
 	}
@@ -587,15 +1226,15 @@ func (s *InMemoryStore) PromoteFederatedOutboundToPending(originNode core.NodeId
 	updated := existing.Clone()
 	updated.Status = nextStatus
 	updated.AckDeadlineAtMs = nil
-	next := s.state.Clone()
-	next.Messages[updated.ID] = updated.Clone()
-	s.state = next
+	if err := e.CommitDeltaLocked(StateDelta{PutMessages: []core.MessageRecord{updated.Clone()}}); err != nil {
+		return FederatedStateOutcome{}, err
+	}
 	return FederatedStateOutcome{Status: FederatedStateApplied, Message: &updated}, nil
 }
 
-func (s *InMemoryStore) IngestFederatedMessage(input IngestFederatedMessageInput) (StoredMessage, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (e *StateEngine) IngestFederatedMessage(input IngestFederatedMessageInput) (StoredMessage, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 
 	body, err := core.ParseMessageBody(input.Body)
 	if err != nil {
@@ -610,19 +1249,22 @@ func (s *InMemoryStore) IngestFederatedMessage(input IngestFederatedMessageInput
 		return StoredMessage{}, NewDomainError(err)
 	}
 
-	if existing, found := findMessageByOriginEnvelope(s.state, input.OriginNode, input.EnvelopeID); found {
+	existing, found, err := e.lookupFederationLocked(input.OriginNode, input.EnvelopeID)
+	if err != nil {
+		return StoredMessage{}, err
+	}
+	if found {
 		return StoredMessage{Message: existing.Clone(), Deduplicated: true}, nil
 	}
 
-	if _, ok := s.state.Sessions[input.ToSession]; !ok {
+	if _, ok := e.state.Sessions[input.ToSession]; !ok {
 		return StoredMessage{}, NewDomainError(&core.DomainError{
 			Code:    core.ErrCodeUnknownTargetSession,
 			Message: fmt.Sprintf("target session %q is not registered; call `list_sessions` to see active peers", input.ToSession),
 		})
 	}
 
-	next := s.state.Clone()
-	nextIDVal := max(next.NextMessageID, 1)
+	nextIDVal := max(e.state.NextMessageID, 1)
 	id, err := core.NewMessageId(nextIDVal)
 	if err != nil {
 		return StoredMessage{}, NewDomainError(err)
@@ -652,19 +1294,27 @@ func (s *InMemoryStore) IngestFederatedMessage(input IngestFederatedMessageInput
 		OriginMessageID:   originMsgID,
 		EnvelopeID:        &envelopeID,
 	}
-	next.Messages[id] = msg.Clone()
-	next.NextMessageID = id.Int64() + 1
-	s.state = next
+
+	nextID := id.Int64() + 1
+	if err := e.CommitDeltaLocked(StateDelta{
+		PutMessages:   []core.MessageRecord{msg.Clone()},
+		NextMessageID: &nextID,
+	}); err != nil {
+		return StoredMessage{}, err
+	}
 	return StoredMessage{Message: msg, Deduplicated: false}, nil
 }
 
-func (s *InMemoryStore) ApplyFederatedDeliveryReceipt(input ApplyFederatedDeliveryReceiptInput) (FederatedStateOutcome, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (e *StateEngine) ApplyFederatedDeliveryReceipt(input ApplyFederatedDeliveryReceiptInput) (FederatedStateOutcome, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	if err := ValidateFederatedRemoteNodeRequired(input.RemoteNode); err != nil {
 		return FederatedStateOutcome{}, err
 	}
-	existing, found := findMessageByOriginEnvelope(s.state, input.OriginNode, input.EnvelopeID)
+	existing, found, err := e.lookupFederationLocked(input.OriginNode, input.EnvelopeID)
+	if err != nil {
+		return FederatedStateOutcome{}, err
+	}
 	if !found {
 		return FederatedStateOutcome{Status: FederatedStateNotFound}, nil
 	}
@@ -688,19 +1338,22 @@ func (s *InMemoryStore) ApplyFederatedDeliveryReceipt(input ApplyFederatedDelive
 		input.DeliveredAt,
 	)
 	updated.AckExpired = false
-	next := s.state.Clone()
-	next.Messages[updated.ID] = updated.Clone()
-	s.state = next
+	if err := e.CommitDeltaLocked(StateDelta{PutMessages: []core.MessageRecord{updated.Clone()}}); err != nil {
+		return FederatedStateOutcome{}, err
+	}
 	return FederatedStateOutcome{Status: FederatedStateApplied, Message: &updated}, nil
 }
 
-func (s *InMemoryStore) ApplyFederatedAck(input ApplyFederatedAckInput) (FederatedStateOutcome, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (e *StateEngine) ApplyFederatedAck(input ApplyFederatedAckInput) (FederatedStateOutcome, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	if err := ValidateFederatedRemoteNodeRequired(input.RemoteNode); err != nil {
 		return FederatedStateOutcome{}, err
 	}
-	existing, found := findMessageByOriginEnvelope(s.state, input.OriginNode, input.EnvelopeID)
+	existing, found, err := e.lookupFederationLocked(input.OriginNode, input.EnvelopeID)
+	if err != nil {
+		return FederatedStateOutcome{}, err
+	}
 	if !found {
 		return FederatedStateOutcome{Status: FederatedStateNotFound}, nil
 	}
@@ -765,9 +1418,9 @@ func (s *InMemoryStore) ApplyFederatedAck(input ApplyFederatedAckInput) (Federat
 		updated.AckExpiryAlertSentAt = nil
 	}
 
-	next := s.state.Clone()
-	next.Messages[updated.ID] = updated.Clone()
-	s.state = next
+	if err := e.CommitDeltaLocked(StateDelta{PutMessages: []core.MessageRecord{updated.Clone()}}); err != nil {
+		return FederatedStateOutcome{}, err
+	}
 	return FederatedStateOutcome{
 		Status:           FederatedStateApplied,
 		Message:          &updated,
@@ -775,10 +1428,13 @@ func (s *InMemoryStore) ApplyFederatedAck(input ApplyFederatedAckInput) (Federat
 	}, nil
 }
 
-func (s *InMemoryStore) ApplyFederatedRevoke(input ApplyFederatedRevokeInput) (FederatedStateOutcome, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	existing, found := findMessageByOriginEnvelope(s.state, input.OriginNode, input.EnvelopeID)
+func (e *StateEngine) ApplyFederatedRevoke(input ApplyFederatedRevokeInput) (FederatedStateOutcome, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	existing, found, err := e.lookupFederationLocked(input.OriginNode, input.EnvelopeID)
+	if err != nil {
+		return FederatedStateOutcome{}, err
+	}
 	if !found {
 		return FederatedStateOutcome{Status: FederatedStateNotFound}, nil
 	}
@@ -795,121 +1451,33 @@ func (s *InMemoryStore) ApplyFederatedRevoke(input ApplyFederatedRevokeInput) (F
 	updated.Status = revokedStatus
 	updated.AckDeadlineAtMs = nil
 	updated.AckExpired = false
-	next := s.state.Clone()
-	next.Messages[updated.ID] = updated.Clone()
-	s.state = next
+	if err := e.CommitDeltaLocked(StateDelta{PutMessages: []core.MessageRecord{updated.Clone()}}); err != nil {
+		return FederatedStateOutcome{}, err
+	}
 	return FederatedStateOutcome{Status: FederatedStateApplied, Message: &updated}, nil
 }
 
-func claimDueAlertsInState(
-	state core.BrokerState,
-	kind alerts.AlertSweepKind,
-	now core.TimestampMs,
-	limit int,
-) (core.BrokerState, []core.MessageRecord) {
-	if limit <= 0 {
-		return state.Clone(), []core.MessageRecord{}
-	}
-	candidates := make([]core.MessageRecord, 0)
-	for _, msg := range state.Messages {
-		switch kind {
-		case alerts.AlertSweepUnreadTimeout:
-			if (msg.Status.IsPending() || msg.Status.IsQueuedForPeer()) &&
-				msg.UnreadAlertAt != nil &&
-				msg.UnreadAlertAt.Int64() <= now.Int64() &&
-				msg.UnreadAlertSentAt == nil {
-				candidates = append(candidates, msg)
-			}
-		case alerts.AlertSweepAckExpiry:
-			if msg.Status.IsDelivered() &&
-				msg.RequireAck &&
-				msg.AckState == core.AckStateStarted &&
-				msg.AckDeadlineAtMs != nil &&
-				msg.AckDeadlineAtMs.Int64() <= now.Int64() &&
-				msg.AckExpiryAlertSentAt == nil {
-				candidates = append(candidates, msg)
-			}
-		}
-	}
+// --- InMemoryStore ---
 
-	slices.SortFunc(candidates, func(a, b core.MessageRecord) int {
-		var ta, tb int64
-		if kind == alerts.AlertSweepUnreadTimeout {
-			ta, tb = a.UnreadAlertAt.Int64(), b.UnreadAlertAt.Int64()
-		} else {
-			ta, tb = a.AckDeadlineAtMs.Int64(), b.AckDeadlineAtMs.Int64()
-		}
-		if ta < tb {
-			return -1
-		}
-		if ta > tb {
-			return 1
-		}
-		if a.ID.Int64() < b.ID.Int64() {
-			return -1
-		}
-		if a.ID.Int64() > b.ID.Int64() {
-			return 1
-		}
-		return 0
-	})
-	if len(candidates) > limit {
-		candidates = candidates[:limit]
-	}
-
-	next := state.Clone()
-	claimed := make([]core.MessageRecord, 0, len(candidates))
-	for _, msg := range candidates {
-		updated := msg.Clone()
-		ts := now
-		if kind == alerts.AlertSweepUnreadTimeout {
-			updated.UnreadAlertSentAt = &ts
-		} else {
-			updated.AckExpiryAlertSentAt = &ts
-		}
-		next.Messages[updated.ID] = updated.Clone()
-		claimed = append(claimed, updated)
-	}
-	return next, claimed
+// InMemoryStore is an in-memory BrokerStore backed directly by StateEngine for unit and
+// differential tests.
+type InMemoryStore struct {
+	*StateEngine
 }
 
-func clearSessionExited(state *core.BrokerState, sessionID core.SessionId, now core.TimestampMs) {
-	rec, ok := state.Sessions[sessionID]
-	if !ok {
-		return
+var _ BrokerStore = (*InMemoryStore)(nil)
+
+// NewInMemoryStore returns an initialized empty InMemoryStore.
+func NewInMemoryStore() *InMemoryStore {
+	return &InMemoryStore{
+		StateEngine: NewStateEngine(StateEngineHooks{}),
 	}
-	if now.Int64() > rec.LastSeenAt.Int64() {
-		rec.LastSeenAt = now
-	}
-	rec.ExitedAt = nil
-	state.Sessions[sessionID] = rec
 }
 
-func sortedStateMessages(state core.BrokerState) []core.MessageRecord {
-	out := make([]core.MessageRecord, 0, len(state.Messages))
-	for _, msg := range state.Messages {
-		out = append(out, msg)
-	}
-	slices.SortFunc(out, func(a, b core.MessageRecord) int {
-		if a.ID.Int64() < b.ID.Int64() {
-			return -1
-		}
-		if a.ID.Int64() > b.ID.Int64() {
-			return 1
-		}
-		return 0
-	})
-	return out
-}
-
-func findMessageByOriginEnvelope(state core.BrokerState, originNode core.NodeId, envelopeID core.EnvelopeId) (core.MessageRecord, bool) {
-	for _, msg := range sortedStateMessages(state) {
-		if msg.OriginNode != nil && *msg.OriginNode == originNode &&
-			msg.EnvelopeID != nil && *msg.EnvelopeID == envelopeID {
-			return msg, true
-		}
-	}
-	return core.MessageRecord{}, false
+// WithProtectedSessions marks session IDs that PruneExpired must never remove.
+func (s *InMemoryStore) WithProtectedSessions(sessions map[core.SessionId]struct{}) *InMemoryStore {
+	s.AddProtectedSessions(sessions)
+	return s
 }
 
 func cloneStoredMcpSession(s StoredMcpSession) StoredMcpSession {
@@ -919,6 +1487,14 @@ func cloneStoredMcpSession(s StoredMcpSession) StoredMcpSession {
 }
 
 func cloneSessionIDPtr(p *core.SessionId) *core.SessionId {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneStringPtr(p *string) *string {
 	if p == nil {
 		return nil
 	}

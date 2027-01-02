@@ -452,3 +452,86 @@ func TestInspectStatusAndSweeperDryRun(t *testing.T) {
 		t.Fatalf("unexpected segment status: %+v", stAfter.Segments[0])
 	}
 }
+
+func TestArchivedMessageV1FixtureAndExportedJSONLRedaction(t *testing.T) {
+	// Pinned archive_schema_version: 1 NDJSON line matching the on-disk archive format.
+	const pinnedV1Line = `{"archive_schema_version":1,"id":"019bc137-082b-77e8-b036-b623b267281e","time":"2026-01-15T10:20:30.123000000Z","message_id":1,"from_session":"alice","to_session":"bob","thread_id":"thread-alpha","idempotency_key":"idem-key-1","body":"sealed v1 payload","metadata":{"k1":"v1","k2":"v2"},"delivery_state":"delivered","delivered_at_ms":1768472460000,"created_at_ms":1768472430123,"ack_state":"finished","ack_updated_at_ms":1768472520000,"ack_note":"completed cleanly","require_ack":true,"ack_timeout_seconds":120,"delivery_attempts":2,"ack_expired":false,"origin_node":"node-west","origin_message_id":99,"envelope_id":"01960000-0000-7000-8000-000000000001"}`
+
+	rec, err := archive.UnmarshalArchivedMessage([]byte(pinnedV1Line))
+	if err != nil {
+		t.Fatalf("UnmarshalArchivedMessage(pinnedV1Line): %v", err)
+	}
+	msg, err := rec.ToMessageRecord()
+	if err != nil {
+		t.Fatalf("ToMessageRecord: %v", err)
+	}
+	rebuilt, err := archive.NewArchivedMessage(msg)
+	if err != nil {
+		t.Fatalf("NewArchivedMessage: %v", err)
+	}
+	rebuiltLine, err := rebuilt.MarshalNDJSON()
+	if err != nil {
+		t.Fatalf("MarshalNDJSON: %v", err)
+	}
+	// Replace only the deterministic UUID if fixture ID differs, then verify exact v1 schema parity.
+	if rebuilt.ID != rec.ID {
+		wantID, idErr := archive.DeterministicArchiveUUIDv7(msg.CreatedAt, msg.ID)
+		if idErr != nil {
+			t.Fatalf("DeterministicArchiveUUIDv7: %v", idErr)
+		}
+		if rebuilt.ID != wantID {
+			t.Fatalf("DeterministicArchiveUUIDv7 mismatch: got=%s want=%s", rebuilt.ID, wantID)
+		}
+		rebuilt.ID = rec.ID
+		rebuiltLine, err = rebuilt.MarshalNDJSON()
+		if err != nil {
+			t.Fatalf("MarshalNDJSON normalized: %v", err)
+		}
+	}
+	if string(rebuiltLine) != pinnedV1Line {
+		t.Fatalf("archive v1 NDJSON drifted:\n got: %s\nwant: %s", rebuiltLine, pinnedV1Line)
+	}
+
+	// Verify ExportedJSONLRecord omits raw body and ack_note when redacted (and clears embedded fields).
+	redacted := archive.NewExportedJSONLRecord(rec, false)
+	if redacted.Body != nil || redacted.AckNote != nil || redacted.MessageRecordPayloadV1.Body != "" || redacted.MessageRecordPayloadV1.AckNote != nil {
+		t.Fatalf("expected redacted ExportedJSONLRecord to clear raw body/ack_note, got %+v", redacted)
+	}
+	redactedRaw, err := json.Marshal(redacted)
+	if err != nil {
+		t.Fatalf("json.Marshal(redacted): %v", err)
+	}
+	if strings.Contains(string(redactedRaw), "sealed v1 payload") || strings.Contains(string(redactedRaw), "completed cleanly") {
+		t.Fatalf("redacted JSONL leaked plaintext: %s", redactedRaw)
+	}
+	var redactedMap map[string]any
+	if err := json.Unmarshal(redactedRaw, &redactedMap); err != nil {
+		t.Fatalf("unmarshal redactedMap: %v", err)
+	}
+	if _, hasBody := redactedMap["body"]; hasBody {
+		t.Fatalf("redacted JSONL must omit 'body' key: %s", redactedRaw)
+	}
+	if _, hasNote := redactedMap["ack_note"]; hasNote {
+		t.Fatalf("redacted JSONL must omit 'ack_note' key: %s", redactedRaw)
+	}
+
+	// Verify ExportedJSONLRecord with includeBody=true emits body/ack_note and unmarshals cleanly.
+	withBody := archive.NewExportedJSONLRecord(rec, true)
+	withBodyRaw, err := json.Marshal(withBody)
+	if err != nil {
+		t.Fatalf("json.Marshal(withBody): %v", err)
+	}
+	var decodedExport archive.ExportedJSONLRecord
+	if err := json.Unmarshal(withBodyRaw, &decodedExport); err != nil {
+		t.Fatalf("json.Unmarshal(withBodyRaw): %v", err)
+	}
+	if decodedExport.Body == nil || *decodedExport.Body != "sealed v1 payload" {
+		t.Fatalf("decoded ExportedJSONLRecord body mismatch: %v", decodedExport.Body)
+	}
+	if decodedExport.AckNote == nil || *decodedExport.AckNote != "completed cleanly" {
+		t.Fatalf("decoded ExportedJSONLRecord ack_note mismatch: %v", decodedExport.AckNote)
+	}
+	if decodedExport.FromSession != "alice" || decodedExport.ToSession != "bob" || decodedExport.MessageID != 1 {
+		t.Fatalf("decoded ExportedJSONLRecord metadata mismatch: %+v", decodedExport)
+	}
+}

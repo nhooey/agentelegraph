@@ -1,6 +1,9 @@
 package core_test
 
 import (
+	"bytes"
+	"encoding/json"
+	"reflect"
 	"testing"
 
 	"github.com/nhooey/agentelegraph/internal/core"
@@ -255,5 +258,145 @@ func TestParseClientVendorCanonicalAliases(t *testing.T) {
 
 	if _, err := core.ParseClientVendor("   "); !core.HasErrorCode(err, core.ErrCodeInvalidVendor) {
 		t.Fatalf("expected ErrCodeInvalidVendor for blank vendor, got %v", err)
+	}
+}
+
+func TestMessageRecordV1CanonicalJSONCompatibility(t *testing.T) {
+	id, _ := core.NewMessageId(42)
+	originMsgID, _ := core.NewMessageId(7)
+	from := mustSID(t, "alice")
+	to := mustSID(t, "bob@node-b")
+	thread := "deploy-v1"
+	idem, _ := core.ParseIdempotencyKey("idem-42")
+	createdAt := mustTS(t, 1_700_000_000_000)
+	deliveredAt := mustTS(t, 1_700_000_001_000)
+	ackUpdatedAt := mustTS(t, 1_700_000_002_000)
+	ackNote := "working"
+	ackTimeout := uint64(60)
+	ackDeadline := mustTS(t, 1_700_000_062_000)
+	unreadAlertAt := mustTS(t, 1_700_000_000_500)
+	unreadAlertSentAt := mustTS(t, 1_700_000_000_600)
+	ackExpiryAlertSentAt := mustTS(t, 1_700_000_070_000)
+	unreadSurfacedAt := mustTS(t, 1_700_000_000_700)
+	unreadResolvedNotifiedAt := mustTS(t, 1_700_000_003_000)
+	originNode, _ := core.ParseNodeId("node-a")
+	envID, _ := core.ParseEnvelopeId("01960000-0000-7000-8000-000000000042")
+
+	full := core.MessageRecord{
+		ID:                       id,
+		FromSession:              from,
+		ToSession:                to,
+		ThreadID:                 &thread,
+		IdempotencyKey:           &idem,
+		Body:                     "hello canonical v1",
+		Metadata:                 map[string]string{"a": "1", "z": "9"},
+		Status:                   core.DeliveredStatus(deliveredAt),
+		CreatedAt:                createdAt,
+		AckState:                 core.AckStateStarted,
+		AckUpdatedAtMs:           &ackUpdatedAt,
+		AckNote:                  &ackNote,
+		RequireAck:               true,
+		AckTimeoutSeconds:        &ackTimeout,
+		AckDeadlineAtMs:          &ackDeadline,
+		DeliveryAttempts:         2,
+		AckExpired:               true,
+		UnreadAlertAt:            &unreadAlertAt,
+		UnreadAlertSentAt:        &unreadAlertSentAt,
+		AckExpiryAlertSentAt:     &ackExpiryAlertSentAt,
+		UnreadSurfacedAt:         &unreadSurfacedAt,
+		UnreadResolvedNotifiedAt: &unreadResolvedNotifiedAt,
+		OriginNode:               &originNode,
+		OriginMessageID:          &originMsgID,
+		EnvelopeID:               &envID,
+	}
+
+	const wantFullJSON = `{"id":42,"from_session":"alice","to_session":"bob@node-b","thread_id":"deploy-v1","idempotency_key":"idem-42","body":"hello canonical v1","metadata":{"a":"1","z":"9"},"delivery_state":"delivered","delivered_at_ms":1700000001000,"created_at_ms":1700000000000,"ack_state":"started","ack_updated_at_ms":1700000002000,"ack_note":"working","require_ack":true,"ack_timeout_seconds":60,"ack_deadline_at_ms":1700000062000,"delivery_attempts":2,"ack_expired":true,"unread_alert_at_ms":1700000000500,"unread_alert_sent_at_ms":1700000000600,"ack_expiry_alert_sent_at_ms":1700000070000,"unread_surfaced_at_ms":1700000000700,"unread_resolved_notified_at_ms":1700000003000,"origin_node":"node-a","origin_message_id":7,"envelope_id":"01960000-0000-7000-8000-000000000042"}`
+
+	encoded, err := core.MarshalMessageRecordV1(full)
+	if err != nil {
+		t.Fatalf("MarshalMessageRecordV1(full): %v", err)
+	}
+	if string(encoded) != wantFullJSON {
+		t.Fatalf("canonical v1 JSON drifted:\n got: %s\nwant: %s", encoded, wantFullJSON)
+	}
+
+	decoded, err := core.UnmarshalMessageRecordV1([]byte(wantFullJSON))
+	if err != nil {
+		t.Fatalf("UnmarshalMessageRecordV1(full): %v", err)
+	}
+	if !reflect.DeepEqual(decoded, full) {
+		t.Fatalf("decoded v1 MessageRecord mismatch:\n got: %#v\nwant: %#v", decoded, full)
+	}
+
+	// Minimal pending record omits optional keys and decodes with non-nil empty Metadata.
+	minID, _ := core.NewMessageId(1)
+	minimal := core.MessageRecord{
+		ID:          minID,
+		FromSession: mustSID(t, "alice"),
+		ToSession:   mustSID(t, "bob"),
+		Body:        "ping",
+		Metadata:    map[string]string{},
+		Status:      core.PendingStatus(),
+		CreatedAt:   mustTS(t, 5_000),
+		AckState:    core.AckStateUnacked,
+	}
+	const wantMinimalJSON = `{"id":1,"from_session":"alice","to_session":"bob","body":"ping","delivery_state":"pending","created_at_ms":5000,"ack_state":"unacked","require_ack":false,"delivery_attempts":0,"ack_expired":false}`
+	minEncoded, err := core.MarshalMessageRecordV1(minimal)
+	if err != nil {
+		t.Fatalf("MarshalMessageRecordV1(minimal): %v", err)
+	}
+	if string(minEncoded) != wantMinimalJSON {
+		t.Fatalf("minimal v1 JSON drifted:\n got: %s\nwant: %s", minEncoded, wantMinimalJSON)
+	}
+	minDecoded, err := core.UnmarshalMessageRecordV1([]byte(wantMinimalJSON))
+	if err != nil {
+		t.Fatalf("UnmarshalMessageRecordV1(minimal): %v", err)
+	}
+	if !reflect.DeepEqual(minDecoded, minimal) {
+		t.Fatalf("decoded minimal v1 MessageRecord mismatch:\n got: %#v\nwant: %#v", minDecoded, minimal)
+	}
+
+	// Revoked record preserves revoked_at_ms and rejects mismatched state/timestamp parts.
+	revokedAt := mustTS(t, 9_000)
+	revoked := minimal
+	revoked.Status = core.RevokedStatus(revokedAt)
+	revRaw, err := core.MarshalMessageRecordV1(revoked)
+	if err != nil {
+		t.Fatalf("MarshalMessageRecordV1(revoked): %v", err)
+	}
+	if !bytes.Contains(revRaw, []byte(`"revoked_at_ms":9000`)) {
+		t.Fatalf("expected revoked_at_ms in %s", revRaw)
+	}
+	revDecoded, err := core.UnmarshalMessageRecordV1(revRaw)
+	if err != nil || !reflect.DeepEqual(revDecoded, revoked) {
+		t.Fatalf("revoked round-trip failed: err=%v got=%#v", err, revDecoded)
+	}
+
+	// MessageRecordPayloadV1.Clone isolates pointers and metadata maps.
+	p1 := core.NewMessageRecordPayloadV1(full)
+	p2 := p1.Clone()
+	*p2.ThreadID = "mutated"
+	p2.Metadata["a"] = "mutated"
+	*p2.DeliveredAtMs = 0
+	if *p1.ThreadID != "deploy-v1" || p1.Metadata["a"] != "1" || *p1.DeliveredAtMs != 1_700_000_001_000 {
+		t.Fatalf("MessageRecordPayloadV1.Clone aliased original: %+v", p1)
+	}
+
+	// Reject malformed persisted state/timestamp combinations.
+	badJSON := `{"id":1,"from_session":"alice","to_session":"bob","body":"ping","delivery_state":"pending","delivered_at_ms":5001,"created_at_ms":5000,"ack_state":"unacked"}`
+	if _, err := core.UnmarshalMessageRecordV1([]byte(badJSON)); err == nil {
+		t.Fatal("expected error decoding pending record with delivered_at_ms")
+	}
+	// Wire JSON remains distinct from persistence v1 JSON.
+	var wireObj map[string]any
+	wireBytes, err := json.Marshal(minimal)
+	if err != nil {
+		t.Fatalf("json.Marshal(minimal): %v", err)
+	}
+	if err := json.Unmarshal(wireBytes, &wireObj); err != nil {
+		t.Fatalf("unmarshal wireObj: %v", err)
+	}
+	if _, hasState := wireObj["state"]; !hasState {
+		t.Fatalf("expected wire JSON to keep 'state' key, got %s", wireBytes)
 	}
 }

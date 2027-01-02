@@ -1,20 +1,26 @@
 ---
-state: approved
+state: implemented
 needs:
   - core-channels-and-storage-dead-code-removal
 touches:
   - internal/core/message.go
+  - internal/core/state.go
+  - internal/core/state_test.go
   - internal/storage/memory.go
   - internal/storage/store.go
+  - internal/storage/contract_test.go
   - internal/storage/bbolt/codec.go
   - internal/storage/bbolt/store.go
+  - internal/storage/bbolt/store_test.go
   - internal/storage/bbolt/messages.go
   - internal/storage/bbolt/sessions.go
   - internal/storage/bbolt/federation.go
+  - internal/storage/bbolt/maintenance.go
   - internal/storage/archive/manifest.go
-  - internal/storage/archive/writer.go
   - internal/storage/archive/export.go
+  - internal/storage/archive/export_test.go
   - internal/storage/tiered/tiered.go
+  - internal/storage/tiered/tiered_test.go
 observed-commit: d4dd0e8
 ---
 
