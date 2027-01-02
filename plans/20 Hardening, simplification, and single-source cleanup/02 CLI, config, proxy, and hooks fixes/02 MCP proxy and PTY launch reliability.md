@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - logging-archive-cli-display-overrides-and-unified-mux
 touches:

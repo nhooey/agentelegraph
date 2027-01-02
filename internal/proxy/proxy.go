@@ -22,10 +22,11 @@ import (
 )
 
 const (
-	jsonrpcServerError    = -32000
-	jsonrpcMethodNotFound = -32601
-	jsonrpcParseError     = -32700
-	stdoutChannelCapacity = 256
+	jsonrpcServerError        = -32000
+	jsonrpcMethodNotFound     = -32601
+	jsonrpcParseError         = -32700
+	stdoutChannelCapacity     = 256
+	notificationQueueCapacity = 64
 )
 
 // ProxyEndpoint holds the target broker HTTP base URL and Streamable HTTP MCP URL.
@@ -51,6 +52,7 @@ type ProxyRuntimeConfig struct {
 	StateRoot                 string
 	AntigravityStateDir       string
 	AntigravityConversationID string
+	SSEReadTimeout            time.Duration
 }
 
 // RuntimeConfigFromStartup builds ProxyRuntimeConfig from pre-loaded DisplayFormat and agyVersion.
@@ -120,8 +122,20 @@ func RunProxyIOWithConfig(
 	ctx, cancel := context.WithCancel(parentCtx)
 	defer cancel()
 
-	transport := NewUpstreamTransport(endpoint.BaseURL, endpoint.MCPURL, retryPolicy)
+	sseReadTimeout := cfg.SSEReadTimeout
+	if sseReadTimeout <= 0 {
+		sseReadTimeout = UpstreamSSEReadTimeout
+	}
+	transport := NewUpstreamTransportWithTimeouts(
+		endpoint.BaseURL,
+		endpoint.MCPURL,
+		retryPolicy,
+		UpstreamConnectTimeout,
+		UpstreamTCPKeepAlive,
+		sseReadTimeout,
+	)
 	stdoutCh := make(chan map[string]any, stdoutChannelCapacity)
+	notifCh := make(chan downstreamNotification, notificationQueueCapacity)
 
 	writerDone := make(chan struct{})
 	go func() {
@@ -133,6 +147,7 @@ func RunProxyIOWithConfig(
 			}
 			raw = append(raw, '\n')
 			if _, err := writer.Write(raw); err != nil {
+				cancel()
 				return
 			}
 		}
@@ -144,10 +159,18 @@ func RunProxyIOWithConfig(
 		state:           NewProxyState(),
 		inFlightCancels: make(map[InFlightKey]context.CancelFunc),
 		stdoutCh:        stdoutCh,
+		notifCh:         notifCh,
 		sseWake:         make(chan struct{}, 1),
 		ctx:             ctx,
 		cancel:          cancel,
 	}
+	transport.SetNotificationHandler(rt.sendStdout)
+
+	rt.wg.Add(1)
+	go func() {
+		defer rt.wg.Done()
+		rt.runNotificationWorker()
+	}()
 
 	lineCh := make(chan lineReadResult, 16)
 	go func() {
@@ -156,10 +179,17 @@ func RunProxyIOWithConfig(
 		// Support large JSON-RPC payloads (up to 16 MiB).
 		scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
 		for scanner.Scan() {
-			lineCh <- lineReadResult{line: scanner.Text()}
+			select {
+			case lineCh <- lineReadResult{line: scanner.Text()}:
+			case <-ctx.Done():
+				return
+			}
 		}
 		if err := scanner.Err(); err != nil {
-			lineCh <- lineReadResult{err: err}
+			select {
+			case lineCh <- lineReadResult{err: err}:
+			case <-ctx.Done():
+			}
 		}
 	}()
 
@@ -190,6 +220,7 @@ readLoop:
 		}
 	}
 
+	close(notifCh)
 	rt.cleanShutdown()
 	rt.wg.Wait()
 	close(stdoutCh)
@@ -203,6 +234,11 @@ type lineReadResult struct {
 	err  error
 }
 
+type downstreamNotification struct {
+	method string
+	params map[string]any
+}
+
 type proxyRuntime struct {
 	transport       *UpstreamTransport
 	cfg             ProxyRuntimeConfig
@@ -213,7 +249,10 @@ type proxyRuntime struct {
 	inFlightMu      sync.Mutex
 	inFlightCancels map[InFlightKey]context.CancelFunc
 	stdoutCh        chan map[string]any
-	sseStarted      atomic.Bool
+	notifCh         chan downstreamNotification
+	sseMu           sync.Mutex
+	sseStarted      bool
+	sseStartSeq     uint64
 	sseWake         chan struct{}
 	ctx             context.Context
 	cancel          context.CancelFunc
@@ -222,8 +261,36 @@ type proxyRuntime struct {
 
 func (rt *proxyRuntime) sendStdout(msg map[string]any) {
 	select {
+	case <-rt.ctx.Done():
+		return
+	default:
+	}
+	select {
 	case rt.stdoutCh <- msg:
 	case <-rt.ctx.Done():
+	}
+}
+
+func (rt *proxyRuntime) enqueueNotification(method string, params map[string]any) {
+	select {
+	case rt.notifCh <- downstreamNotification{method: method, params: params}:
+	case <-rt.ctx.Done():
+	default:
+		// Bounded queue saturated: drop instead of stalling stdin readLoop.
+	}
+}
+
+func (rt *proxyRuntime) runNotificationWorker() {
+	for {
+		select {
+		case <-rt.ctx.Done():
+			return
+		case notif, ok := <-rt.notifCh:
+			if !ok {
+				return
+			}
+			rt.handleDownstreamNotification(notif.method, notif.params)
+		}
 	}
 }
 
@@ -259,8 +326,10 @@ func (rt *proxyRuntime) handleDownstreamMessage(msg map[string]any) {
 	params, _ := msg["params"].(map[string]any)
 
 	if !hasID {
-		if method != "" {
+		if method == "notifications/cancelled" {
 			rt.handleDownstreamNotification(method, params)
+		} else if method != "" {
+			rt.enqueueNotification(method, params)
 		}
 		return
 	}

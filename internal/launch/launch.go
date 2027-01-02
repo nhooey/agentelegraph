@@ -55,11 +55,14 @@ func LaunchScrubEnvVars(h harness.Harness, isResuming bool) []string {
 	if isResuming {
 		return nil
 	}
-	adapter, ok := harness.Lookup(h)
-	if !ok {
-		return nil
+	var vars []string
+	if adapter, ok := harness.Lookup(h); ok && len(adapter.FreshLaunchScrubEnvVars) > 0 {
+		vars = append(vars, adapter.FreshLaunchScrubEnvVars...)
 	}
-	return slices.Clone(adapter.FreshLaunchScrubEnvVars)
+	if !slices.Contains(vars, EnvLaunchResumeToken) {
+		vars = append(vars, EnvLaunchResumeToken)
+	}
+	return vars
 }
 
 // TakeAgyInteractivePrompt strips any interactive prompt flag (--prompt-interactive / -i)
@@ -325,13 +328,14 @@ func FormatShellCommandWithEnv(env []EnvPair, program string, args []string) str
 }
 
 // BuildChildEnv constructs the effective environment slice for a child process from os.Environ(),
-// applying envRemove (plus optional AGENTELEGRAPH_LAUNCH_* scrubbing) and spec.Env overrides.
+// applying envRemove (plus AGENTELEGRAPH_LAUNCH_RESUME_TOKEN and optional AGENTELEGRAPH_LAUNCH_*
+// scrubbing) and spec.Env overrides.
 func BuildChildEnv(baseEnv []string, spec LaunchSpec, scrubLaunchEnv bool) []string {
 	removeSet := make(map[string]struct{}, len(spec.EnvRemove)+3)
+	removeSet[EnvLaunchResumeToken] = struct{}{}
 	if scrubLaunchEnv {
 		removeSet[EnvLaunchMode] = struct{}{}
 		removeSet[EnvLaunchName] = struct{}{}
-		removeSet[EnvLaunchResumeToken] = struct{}{}
 	}
 	for _, k := range spec.EnvRemove {
 		removeSet[k] = struct{}{}

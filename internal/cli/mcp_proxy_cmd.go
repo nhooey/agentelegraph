@@ -10,8 +10,8 @@ import (
 
 	"github.com/nhooey/agentelegraph/internal/broker"
 	"github.com/nhooey/agentelegraph/internal/config"
-	"github.com/nhooey/agentelegraph/internal/hooks"
 	"github.com/nhooey/agentelegraph/internal/proxy"
+	"github.com/nhooey/agentelegraph/internal/workarounds"
 )
 
 func newMCPProxyCmd() *cobra.Command {
@@ -41,7 +41,8 @@ func newMCPProxyCmd() *cobra.Command {
 			)
 			retryPolicy := proxy.RetryPolicyFromConfig(effective.Config.Proxy)
 			fmtCfg := broker.DisplayFormatFromConfig(effective.Config.Display)
-			rtCfg := proxy.RuntimeConfigFromStartup(fmtCfg, hooks.DetectAgyVersionFromEnv())
+			agyVersion, _ := workarounds.DetectAgyVersionFromEnv()
+			rtCfg := proxy.RuntimeConfigFromStartup(fmtCfg, agyVersion)
 
 			parentCtx := cmd.Context()
 			if parentCtx == nil {

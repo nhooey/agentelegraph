@@ -429,11 +429,20 @@ mainLoop:
 				ioOpts.StateDir,
 				time.Now().UnixMilli(),
 			)
+			cancelPhase.RecordedSurface = true
 		}
 		if !cancelPhase.CancelledSession {
+			cancelPhase.CancelledSession = true
 			_ = CancelAgySessionWaitersWithStateDir(context.Background(), cancelCtx, convID, ioOpts.StateDir)
 		}
 	default:
+		if !cancelPhase.CancelledSession {
+			fallbackConvID := extractConversationArg(spec.Args)
+			if fallbackConvID != "" || cancelPhase.HasSessionName {
+				cancelPhase.CancelledSession = true
+				_ = CancelAgySessionWaitersWithStateDir(context.Background(), cancelCtx, fallbackConvID, ioOpts.StateDir)
+			}
+		}
 	}
 
 	if cancelDoneCh != nil {
@@ -495,6 +504,29 @@ func pollMCPReady(ctx context.Context, brokerAddr netip.AddrPort, baseline uint6
 			}
 		}
 	}
+}
+
+func extractConversationArg(args []string) string {
+	var convID string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		if val, ok := strings.CutPrefix(arg, "--conversation="); ok {
+			if trimmed := strings.TrimSpace(val); trimmed != "" {
+				convID = trimmed
+			}
+			continue
+		}
+		if arg == "--conversation" && i+1 < len(args) {
+			i++
+			if trimmed := strings.TrimSpace(args[i]); trimmed != "" {
+				convID = trimmed
+			}
+		}
+	}
+	return convID
 }
 
 func exitErrToCode(err error) int {
