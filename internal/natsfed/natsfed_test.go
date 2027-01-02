@@ -51,19 +51,23 @@ func (s *recordingSink) Write(_ context.Context, env eventlog.Envelope) error {
 }
 func (s *recordingSink) Close(_ context.Context) error { return nil }
 func (s *recordingSink) countType(t eventlog.EventType) int {
+	return len(s.eventsOfType(t))
+}
+
+func (s *recordingSink) eventsOfType(t eventlog.EventType) []eventlog.Envelope {
 	spec, ok := eventlog.LookupSpec(t)
 	if !ok {
-		return 0
+		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	n := 0
+	var out []eventlog.Envelope
 	for _, e := range s.events {
 		if e.Type == spec.CloudEventsType {
-			n++
+			out = append(out, e)
 		}
 	}
-	return n
+	return out
 }
 
 type recordingWakeExecutor struct {
@@ -409,7 +413,8 @@ func TestDirectPeerSendReplyWakeAckAndStatus(t *testing.T) {
 		return err == nil && m.Message.Status.State() == core.DeliveryStateDelivered
 	})
 
-	// bot-b acknowledges started -> finished; reverse ack should sync back to laptop-a.
+	// bot-b acknowledges started -> finished; wait for each transition to land on laptop-a
+	// so reverse ack ordering is deterministic even across JetStream fetch boundaries.
 	if _, err := nodeB.svc.Ack(context.Background(), broker.AckMessageParams{
 		SessionID:     strPtr("bot-b"),
 		SessionSecret: &botSecRaw,
@@ -418,6 +423,13 @@ func TestDirectPeerSendReplyWakeAckAndStatus(t *testing.T) {
 	}, nil); err != nil {
 		t.Fatalf("Ack started: %v", err)
 	}
+	waitUntil(t, 10*time.Second, "reverse ack started on laptop-a", func() bool {
+		m, err := nodeA.svc.GetMessage(&aliceID, &aliceSec, origMsgID, nil)
+		return err == nil &&
+			m.Message.AckState == core.AckStateStarted &&
+			nodeA.sink.countType(eventlog.TypeAckUpdated) == 1
+	})
+
 	if _, err := nodeB.svc.Ack(context.Background(), broker.AckMessageParams{
 		SessionID:     strPtr("bot-b"),
 		SessionSecret: &botSecRaw,
@@ -428,12 +440,32 @@ func TestDirectPeerSendReplyWakeAckAndStatus(t *testing.T) {
 		t.Fatalf("Ack finished: %v", err)
 	}
 
-	waitUntil(t, 5*time.Second, "reverse ack finished on laptop-a", func() bool {
+	waitUntil(t, 10*time.Second, "reverse ack finished on laptop-a", func() bool {
 		m, err := nodeA.svc.GetMessage(&aliceID, &aliceSec, origMsgID, nil)
 		return err == nil &&
 			m.Message.AckState == core.AckStateFinished &&
-			m.Message.AckNote != nil && *m.Message.AckNote == "deployed ok"
+			m.Message.AckNote != nil && *m.Message.AckNote == "deployed ok" &&
+			nodeA.sink.countType(eventlog.TypeAckUpdated) == 2
 	})
+
+	// Verify CloudEvents ack.updated.v1 on laptop-a recorded accurate previous_ack_state transitions.
+	ackEvents := nodeA.sink.eventsOfType(eventlog.TypeAckUpdated)
+	if len(ackEvents) != 2 {
+		t.Fatalf("expected 2 ack.updated.v1 events on laptop-a, got %d", len(ackEvents))
+	}
+	var ack1Data, ack2Data eventlog.AckUpdatedData
+	if err := json.Unmarshal(ackEvents[0].Data, &ack1Data); err != nil {
+		t.Fatalf("unmarshal ack1 CloudEvent: %v", err)
+	}
+	if err := json.Unmarshal(ackEvents[1].Data, &ack2Data); err != nil {
+		t.Fatalf("unmarshal ack2 CloudEvent: %v", err)
+	}
+	if ack1Data.PreviousAckState != string(core.AckStateUnacked) || ack1Data.AckState != string(core.AckStateStarted) {
+		t.Fatalf("unexpected first ack.updated.v1 transition: %+v", ack1Data)
+	}
+	if ack2Data.PreviousAckState != string(core.AckStateStarted) || ack2Data.AckState != string(core.AckStateFinished) {
+		t.Fatalf("unexpected second ack.updated.v1 transition: %+v", ack2Data)
+	}
 
 	// Reply from bot-b@laptop-b back to alice@laptop-a.
 	if _, err := nodeB.svc.Send(context.Background(), broker.SendMessageParams{

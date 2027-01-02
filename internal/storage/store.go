@@ -1,6 +1,8 @@
 package storage
 
 import (
+	"fmt"
+
 	"github.com/nhooey/agentelegraph/internal/core"
 	"github.com/nhooey/agentelegraph/internal/core/alerts"
 	"github.com/nhooey/agentelegraph/internal/core/query"
@@ -92,27 +94,68 @@ const (
 
 // FederatedStateOutcome holds the result of a federated state transition.
 type FederatedStateOutcome struct {
-	Status  FederatedStateResult
-	Message *core.MessageRecord
+	Status           FederatedStateResult
+	Message          *core.MessageRecord
+	PreviousAckState core.AckState
 }
 
 // ApplyFederatedDeliveryReceiptInput holds input for applying a remote delivery receipt to a
-// message keyed by (OriginNode, EnvelopeID).
+// message keyed by (OriginNode, EnvelopeID). RemoteNode is the authenticated node that
+// originated the delivery receipt and must match the mirrored message's remote recipient node.
 type ApplyFederatedDeliveryReceiptInput struct {
 	OriginNode  core.NodeId
 	EnvelopeID  core.EnvelopeId
+	RemoteNode  core.NodeId
 	DeliveredAt core.TimestampMs
 }
 
 // ApplyFederatedAckInput holds input for idempotently and monotonically applying a remote ack
-// update to a message keyed by (OriginNode, EnvelopeID).
+// update to a message keyed by (OriginNode, EnvelopeID). RemoteNode is the authenticated node
+// that originated the ack and must match the mirrored message's remote recipient node.
 type ApplyFederatedAckInput struct {
 	OriginNode  core.NodeId
 	EnvelopeID  core.EnvelopeId
+	RemoteNode  core.NodeId
 	AckStatus   core.AckStatus
 	AckNote     *string
 	UpdatedAt   core.TimestampMs
 	DeliveredAt *core.TimestampMs
+}
+
+// ValidateFederatedRemoteNodeRequired verifies that remoteNode is non-empty before applying
+// a remote delivery receipt or ack to a mirrored outbound message.
+func ValidateFederatedRemoteNodeRequired(remoteNode core.NodeId) error {
+	if remoteNode.IsZero() {
+		return NewDomainError(&core.DomainError{
+			Code:    core.ErrCodeUnauthorizedSession,
+			Message: "federated state update requires a non-empty remote_node",
+		})
+	}
+	return nil
+}
+
+// ValidateFederatedRemoteNode verifies that remoteNode is non-empty and matches the remote
+// recipient node encoded in existing.ToSession (`<session>@<node>`).
+func ValidateFederatedRemoteNode(existing core.MessageRecord, remoteNode core.NodeId) error {
+	if err := ValidateFederatedRemoteNodeRequired(remoteNode); err != nil {
+		return err
+	}
+	addr, err := core.ParsePeerAddress(existing.ToSession.String())
+	if err != nil || addr.Node() == nil {
+		return NewDomainError(&core.DomainError{
+			Code:      core.ErrCodeUnauthorizedSession,
+			MessageID: existing.ID,
+			Message:   fmt.Sprintf("message %s recipient %q is not a host-qualified remote session", existing.ID, existing.ToSession),
+		})
+	}
+	if *addr.Node() != remoteNode {
+		return NewDomainError(&core.DomainError{
+			Code:      core.ErrCodeUnauthorizedSession,
+			MessageID: existing.ID,
+			Message:   fmt.Sprintf("remote node %q is not authorized to update message %s addressed to %q", remoteNode, existing.ID, existing.ToSession),
+		})
+	}
+	return nil
 }
 
 // ApplyFederatedRevokeInput holds input for idempotently applying a remote revoke transition

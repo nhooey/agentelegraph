@@ -453,8 +453,14 @@ func (m *bboltDiffMachine) FederatedTransitions(t *rapid.T) {
 		if wantErr == nil {
 			assertDeepEqual(t, "RecordFederatedOutbound", want, got)
 			m.recordMsgID(want.Message.ID)
-			if !slices.Contains(m.knownFedEnvelopes, key) {
-				m.knownFedEnvelopes = append(m.knownFedEnvelopes, key)
+			recorded := key
+			if addr, parseErr := core.ParsePeerAddress(want.Message.ToSession.String()); parseErr == nil && addr.Node() != nil {
+				recorded.remoteNode = *addr.Node()
+			}
+			if !slices.ContainsFunc(m.knownFedEnvelopes, func(existing fedEnvelopeKey) bool {
+				return existing.originNode == recorded.originNode && existing.envelopeID == recorded.envelopeID
+			}) {
+				m.knownFedEnvelopes = append(m.knownFedEnvelopes, recorded)
 			}
 		}
 	case 1: // PromoteFederatedOutboundToPending
@@ -491,7 +497,9 @@ func (m *bboltDiffMachine) FederatedTransitions(t *rapid.T) {
 		if wantErr == nil {
 			assertDeepEqual(t, "IngestFederatedMessage", want, got)
 			m.recordMsgID(want.Message.ID)
-			if !slices.Contains(m.knownFedEnvelopes, key) {
+			if !slices.ContainsFunc(m.knownFedEnvelopes, func(existing fedEnvelopeKey) bool {
+				return existing.originNode == key.originNode && existing.envelopeID == key.envelopeID
+			}) {
 				m.knownFedEnvelopes = append(m.knownFedEnvelopes, key)
 			}
 		}
@@ -500,6 +508,7 @@ func (m *bboltDiffMachine) FederatedTransitions(t *rapid.T) {
 		in := storage.ApplyFederatedDeliveryReceiptInput{
 			OriginNode:  key.originNode,
 			EnvelopeID:  key.envelopeID,
+			RemoteNode:  pickFederatedRemoteNode(t, "fed_deliver", key),
 			DeliveredAt: now,
 		}
 		want, wantErr := m.mem.ApplyFederatedDeliveryReceipt(in)
@@ -522,6 +531,7 @@ func (m *bboltDiffMachine) FederatedTransitions(t *rapid.T) {
 		in := storage.ApplyFederatedAckInput{
 			OriginNode: key.originNode,
 			EnvelopeID: key.envelopeID,
+			RemoteNode: pickFederatedRemoteNode(t, "fed_ack", key),
 			AckStatus:  status,
 			AckNote:    note,
 			UpdatedAt:  now,
@@ -541,6 +551,23 @@ func (m *bboltDiffMachine) FederatedTransitions(t *rapid.T) {
 		got, gotErr := m.sut.ApplyFederatedRevoke(in)
 		assertSameError(t, "ApplyFederatedRevoke", wantErr, gotErr)
 		assertDeepEqual(t, "ApplyFederatedRevoke", want, got)
+	}
+}
+
+func pickFederatedRemoteNode(t *rapid.T, label string, key fedEnvelopeKey) core.NodeId {
+	choice := rapid.IntRange(0, 4).Draw(t, label+"_remote_choice")
+	switch {
+	case choice <= 2 && !key.remoteNode.IsZero():
+		return key.remoteNode
+	case choice <= 3:
+		raw := rapid.SampledFrom([]string{"node-a", "node-b", "node-c"}).Draw(t, label+"_remote_node")
+		n, err := core.ParseNodeId(raw)
+		if err != nil {
+			t.Fatalf("ParseNodeId(%q): %v", raw, err)
+		}
+		return n
+	default:
+		return core.NodeId{}
 	}
 }
 

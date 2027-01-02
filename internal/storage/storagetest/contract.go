@@ -3,6 +3,7 @@
 package storagetest
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/nhooey/agentelegraph/internal/core"
@@ -849,6 +850,7 @@ func contractFederatedMirror(t *testing.T, store storage.BrokerStore) {
 
 	nodeA := nodeID(t, "node-a")
 	nodeB := nodeID(t, "node-b")
+	nodeC := nodeID(t, "node-c")
 	outEnv := envID(t, 1_100, 1)
 
 	// Outbound mirror recorded as queued_for_peer, deduplicated on (origin_node, envelope_id).
@@ -885,36 +887,98 @@ func contractFederatedMirror(t *testing.T, store storage.BrokerStore) {
 		t.Fatalf("PromoteFederatedOutboundToPending: %+v err=%v", prom, err)
 	}
 
-	// Apply delivery receipt -> delivered.
+	// Cross-peer delivery_receipt forgery (wrong RemoteNode or empty RemoteNode) fails closed
+	// without mutating message state.
+	for _, forgedNode := range []core.NodeId{nodeC, {}} {
+		if _, err := store.ApplyFederatedDeliveryReceipt(storage.ApplyFederatedDeliveryReceiptInput{
+			OriginNode:  nodeA,
+			EnvelopeID:  outEnv,
+			RemoteNode:  forgedNode,
+			DeliveredAt: ts(t, 1_250),
+		}); !core.HasErrorCode(err, core.ErrCodeUnauthorizedSession) {
+			t.Fatalf("expected UnauthorizedSession for forged receipt from %q, got %v", forgedNode, err)
+		}
+		if _, err := store.ApplyFederatedAck(storage.ApplyFederatedAckInput{
+			OriginNode: nodeA,
+			EnvelopeID: outEnv,
+			RemoteNode: forgedNode,
+			AckStatus:  core.AckStatusFinished,
+			UpdatedAt:  ts(t, 1_260),
+		}); !core.HasErrorCode(err, core.ErrCodeUnauthorizedSession) {
+			t.Fatalf("expected UnauthorizedSession for forged ack from %q, got %v", forgedNode, err)
+		}
+	}
+	unmutated, err := store.GetMessage(sid(t, "local-a"), out1.Message.ID)
+	if err != nil || !unmutated.Status.IsPending() || unmutated.AckState != core.AckStateUnacked {
+		t.Fatalf("forged updates must not mutate message state: %+v err=%v", unmutated, err)
+	}
+
+	// Apply legitimate delivery receipt from node-b -> delivered.
 	rcpt, err := store.ApplyFederatedDeliveryReceipt(storage.ApplyFederatedDeliveryReceiptInput{
 		OriginNode:  nodeA,
 		EnvelopeID:  outEnv,
+		RemoteNode:  nodeB,
 		DeliveredAt: ts(t, 1_300),
 	})
 	if err != nil || rcpt.Status != storage.FederatedStateApplied || !rcpt.Message.Status.IsDelivered() {
 		t.Fatalf("ApplyFederatedDeliveryReceipt: %+v err=%v", rcpt, err)
+	}
+	// Post-delivery forged receipt from node-c must still fail closed (not return AlreadyApplied).
+	if _, err := store.ApplyFederatedDeliveryReceipt(storage.ApplyFederatedDeliveryReceiptInput{
+		OriginNode:  nodeA,
+		EnvelopeID:  outEnv,
+		RemoteNode:  nodeC,
+		DeliveredAt: ts(t, 1_350),
+	}); !core.HasErrorCode(err, core.ErrCodeUnauthorizedSession) {
+		t.Fatalf("expected UnauthorizedSession for post-delivery forged receipt from node-c, got %v", err)
 	}
 
 	// Apply federated ack -> started, then duplicate/stale -> AlreadyApplied, then finished.
 	ack1, err := store.ApplyFederatedAck(storage.ApplyFederatedAckInput{
 		OriginNode: nodeA,
 		EnvelopeID: outEnv,
+		RemoteNode: nodeB,
 		AckStatus:  core.AckStatusStarted,
 		AckNote:    strPtr("on it"),
 		UpdatedAt:  ts(t, 1_400),
 	})
-	if err != nil || ack1.Status != storage.FederatedStateApplied || ack1.Message.AckState != core.AckStateStarted {
+	if err != nil || ack1.Status != storage.FederatedStateApplied || ack1.Message.AckState != core.AckStateStarted || ack1.PreviousAckState != core.AckStateUnacked {
 		t.Fatalf("ApplyFederatedAck started: %+v err=%v", ack1, err)
+	}
+	// Forged ack from node-c after started must fail closed without mutating AckState,
+	// including when the forged payload carries an oversized ack_note (auth before payload validation).
+	oversizedNote := strings.Repeat("x", core.MaxAckNoteBytes+1)
+	if _, err := store.ApplyFederatedAck(storage.ApplyFederatedAckInput{
+		OriginNode: nodeA,
+		EnvelopeID: outEnv,
+		RemoteNode: nodeC,
+		AckStatus:  core.AckStatusFinished,
+		AckNote:    &oversizedNote,
+		UpdatedAt:  ts(t, 1_450),
+	}); !core.HasErrorCode(err, core.ErrCodeUnauthorizedSession) {
+		t.Fatalf("expected UnauthorizedSession for forged ack with oversized note from node-c, got %v", err)
 	}
 	ackDup, err := store.ApplyFederatedAck(storage.ApplyFederatedAckInput{
 		OriginNode: nodeA,
 		EnvelopeID: outEnv,
+		RemoteNode: nodeB,
 		AckStatus:  core.AckStatusStarted,
 		AckNote:    strPtr("on it"),
 		UpdatedAt:  ts(t, 1_400),
 	})
 	if err != nil || ackDup.Status != storage.FederatedStateAlreadyApplied {
 		t.Fatalf("expected AlreadyApplied on dup ack, got %+v err=%v", ackDup, err)
+	}
+	ack2, err := store.ApplyFederatedAck(storage.ApplyFederatedAckInput{
+		OriginNode: nodeA,
+		EnvelopeID: outEnv,
+		RemoteNode: nodeB,
+		AckStatus:  core.AckStatusFinished,
+		AckNote:    strPtr("done"),
+		UpdatedAt:  ts(t, 1_500),
+	})
+	if err != nil || ack2.Status != storage.FederatedStateApplied || ack2.Message.AckState != core.AckStateFinished || ack2.PreviousAckState != core.AckStateStarted {
+		t.Fatalf("ApplyFederatedAck finished: %+v err=%v", ack2, err)
 	}
 
 	// Inbound federated message ingest + revoke.

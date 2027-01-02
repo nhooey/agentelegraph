@@ -677,9 +677,15 @@ func (s *InMemoryStore) IngestFederatedMessage(input IngestFederatedMessageInput
 func (s *InMemoryStore) ApplyFederatedDeliveryReceipt(input ApplyFederatedDeliveryReceiptInput) (FederatedStateOutcome, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := ValidateFederatedRemoteNodeRequired(input.RemoteNode); err != nil {
+		return FederatedStateOutcome{}, err
+	}
 	existing, found := findMessageByOriginEnvelope(s.state, input.OriginNode, input.EnvelopeID)
 	if !found {
 		return FederatedStateOutcome{Status: FederatedStateNotFound}, nil
+	}
+	if err := ValidateFederatedRemoteNode(existing, input.RemoteNode); err != nil {
+		return FederatedStateOutcome{}, err
 	}
 	if existing.Status.IsDelivered() {
 		cp := existing.Clone()
@@ -707,14 +713,21 @@ func (s *InMemoryStore) ApplyFederatedDeliveryReceipt(input ApplyFederatedDelive
 func (s *InMemoryStore) ApplyFederatedAck(input ApplyFederatedAckInput) (FederatedStateOutcome, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	ackNote, err := core.ValidateAckNote(input.AckNote)
-	if err != nil {
-		return FederatedStateOutcome{}, NewDomainError(err)
+	if err := ValidateFederatedRemoteNodeRequired(input.RemoteNode); err != nil {
+		return FederatedStateOutcome{}, err
 	}
 	existing, found := findMessageByOriginEnvelope(s.state, input.OriginNode, input.EnvelopeID)
 	if !found {
 		return FederatedStateOutcome{Status: FederatedStateNotFound}, nil
 	}
+	if err := ValidateFederatedRemoteNode(existing, input.RemoteNode); err != nil {
+		return FederatedStateOutcome{}, err
+	}
+	ackNote, err := core.ValidateAckNote(input.AckNote)
+	if err != nil {
+		return FederatedStateOutcome{}, NewDomainError(err)
+	}
+	prevAckState := existing.AckState
 
 	deliveredStatus := existing.Status
 	attempts := existing.DeliveryAttempts
@@ -771,7 +784,11 @@ func (s *InMemoryStore) ApplyFederatedAck(input ApplyFederatedAckInput) (Federat
 	next := s.state.Clone()
 	next.Messages[updated.ID] = updated.Clone()
 	s.state = next
-	return FederatedStateOutcome{Status: FederatedStateApplied, Message: &updated}, nil
+	return FederatedStateOutcome{
+		Status:           FederatedStateApplied,
+		Message:          &updated,
+		PreviousAckState: prevAckState,
+	}, nil
 }
 
 func (s *InMemoryStore) ApplyFederatedRevoke(input ApplyFederatedRevokeInput) (FederatedStateOutcome, error) {

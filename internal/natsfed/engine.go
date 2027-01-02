@@ -43,11 +43,15 @@ type EngineOptions struct {
 }
 
 type peerMetrics struct {
-	connected    atomic.Bool
-	enqueued     atomic.Uint64
-	ingested     atomic.Uint64
-	deadLettered atomic.Uint64
-	peerRejected atomic.Uint64
+	connectedConsumers atomic.Int32
+	enqueued           atomic.Uint64
+	ingested           atomic.Uint64
+	deadLettered       atomic.Uint64
+	peerRejected       atomic.Uint64
+}
+
+func (m *peerMetrics) isConnected() bool {
+	return m.connectedConsumers.Load() > 0
 }
 
 type outboundRef struct {
@@ -467,12 +471,12 @@ func (e *Engine) Start(ctx context.Context, svc *broker.BrokerService) {
 	runCtx, cancel := context.WithCancel(ctx)
 	e.runCancel = cancel
 
-	// Watch FED_OUT ack/term advisories locally to promote queued_for_peer -> pending.
-	e.wg.Add(1)
-	go func() {
-		defer e.wg.Done()
-		e.watchFedOutAdvisories(runCtx)
-	}()
+	// Watch FED_OUT (and FED_RELAY in relay mode) ack/term advisories locally to promote
+	// queued_for_peer -> pending and reclaim confirmed stream entries.
+	e.startFedOutAdvisoryWatcher(runCtx)
+	if e.fedRelay != nil {
+		e.startFedRelayAdvisoryWatcher(runCtx)
+	}
 
 	peerIDs := sortedNodeIDs(e.peers)
 	switch e.mode {
@@ -492,7 +496,6 @@ func (e *Engine) Start(ctx context.Context, svc *broker.BrokerService) {
 					StreamFedOut,
 					fmt.Sprintf("to_%s", sanitizeConsumerToken(e.localNode.String())),
 					fmt.Sprintf("%s.%s.%s.>", SubjectPrefix, p.NodeID.String(), e.localNode.String()),
-					true,
 				)
 			}(peer)
 
@@ -507,7 +510,6 @@ func (e *Engine) Start(ctx context.Context, svc *broker.BrokerService) {
 						StreamFedRelay,
 						fmt.Sprintf("to_%s", sanitizeConsumerToken(e.localNode.String())),
 						fmt.Sprintf("%s.*.%s.>", SubjectPrefix, e.localNode.String()),
-						false,
 					)
 				}(peer)
 			}
@@ -525,7 +527,6 @@ func (e *Engine) Start(ctx context.Context, svc *broker.BrokerService) {
 					StreamFedOut,
 					fmt.Sprintf("relay_%s_from_%s", sanitizeConsumerToken(e.localNode.String()), sanitizeConsumerToken(p.NodeID.String())),
 					fmt.Sprintf("%s.%s.>", SubjectPrefix, p.NodeID.String()),
-					true,
 				)
 			}(peer)
 		}
@@ -603,7 +604,7 @@ func (e *Engine) Status() broker.FederationStatus {
 			TrustedRelay: p.TrustedRelay,
 		}
 		if m := e.metrics[id]; m != nil {
-			ps.Connected = m.connected.Load()
+			ps.Connected = m.isConnected()
 			ps.Enqueued = m.enqueued.Load()
 			ps.Ingested = m.ingested.Load()
 			ps.DeadLettered = m.deadLettered.Load()

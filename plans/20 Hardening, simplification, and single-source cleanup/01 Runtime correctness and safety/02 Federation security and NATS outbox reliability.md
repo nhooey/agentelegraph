@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - collapse-config-schema-and-multiplexer-contract
 touches:
@@ -9,7 +9,10 @@ touches:
   - internal/natsfed/natsfed_test.go
   - internal/natsfed/resilience_and_security_test.go
   - internal/broker/federation.go
+  - internal/storage/store.go
   - internal/storage/bbolt/federation.go
+  - internal/storage/bbolt_differential_actions_test.go
+  - internal/storage/bbolt_differential_test.go
   - internal/storage/memory.go
   - internal/storage/storagetest/contract.go
 observed-commit: d4dd0e8
