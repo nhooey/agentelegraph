@@ -34,7 +34,7 @@ func (s *BboltStore) VerifySessionSecret(sessionID core.SessionId, secret core.S
 func (s *BboltStore) Register(input core.RegisterInput) (storage.StoredRegistration, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	next, outcome, _, err := s.state.Register(input)
+	next, outcome, err := s.state.Register(input)
 	if err != nil {
 		return storage.StoredRegistration{}, storage.NewDomainError(err)
 	}
@@ -75,7 +75,7 @@ func (s *BboltStore) Register(input core.RegisterInput) (storage.StoredRegistrat
 func (s *BboltStore) MarkSessionExited(sessionID core.SessionId, exitedAt core.TimestampMs) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	next, updated, _ := s.state.MarkSessionExited(sessionID, exitedAt)
+	next, updated := s.state.MarkSessionExited(sessionID, exitedAt)
 	if !updated {
 		return false, nil
 	}

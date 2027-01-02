@@ -12,7 +12,6 @@ import (
 	"github.com/nhooey/agentelegraph/internal/core/display"
 	"github.com/nhooey/agentelegraph/internal/core/query"
 	"github.com/nhooey/agentelegraph/internal/eventlog"
-	"github.com/nhooey/agentelegraph/internal/storage"
 )
 
 const (
@@ -595,6 +594,3 @@ func (s *BrokerService) Revoke(
 		awareness,
 	), nil
 }
-
-// Keep storage import referenced when needed in future extensions.
-var _ storage.BrokerStore = nil

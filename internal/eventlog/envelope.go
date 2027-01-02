@@ -3,7 +3,6 @@ package eventlog
 import (
 	"bytes"
 	"crypto/rand"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,6 +10,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/nhooey/agentelegraph/internal/core"
 )
 
 // TimestampFormat formats UTC instants as RFC 3339 nanosecond timestamps with explicit Z suffix.
@@ -48,29 +49,27 @@ func FormatTimestamp(t time.Time) string {
 	return t.UTC().Format(TimestampFormat)
 }
 
-// NewUUIDv7At constructs an RFC 9562 UUIDv7 using the provided UTC timestamp and randomness reader.
+// NewUUIDv7At constructs an RFC 9562 UUIDv7 using core's canonical UUIDv7 generator,
+// the provided UTC timestamp, and randomness reader.
 // Passing a deterministic clock and io.Reader produces reproducible UUIDv7 values in tests.
 func NewUUIDv7At(t time.Time, r io.Reader) (uuid.UUID, error) {
 	if r == nil {
 		r = rand.Reader
 	}
-	var u uuid.UUID
 	ms := t.UTC().UnixMilli()
-	if ms < 0 {
+	ts, err := core.NewTimestampMs(ms)
+	if err != nil {
 		return uuid.Nil, fmt.Errorf("cannot encode negative unix millisecond timestamp %d into UUIDv7", ms)
 	}
-	var tsBytes [8]byte
-	binary.BigEndian.PutUint64(tsBytes[:], uint64(ms))
-	// 48-bit big-endian Unix timestamp in milliseconds occupies bytes 0..5.
-	copy(u[0:6], tsBytes[2:8])
-	if _, err := io.ReadFull(r, u[6:16]); err != nil {
+	var randomBytes [10]byte
+	if _, err := io.ReadFull(r, randomBytes[:]); err != nil {
 		return uuid.Nil, fmt.Errorf("read UUIDv7 entropy: %w", err)
 	}
-	// Set version 7 (0111) in the high nibble of byte 6.
-	u[6] = (u[6] & 0x0f) | 0x70
-	// Set RFC 4122/9562 variant (10xx) in the top two bits of byte 8.
-	u[8] = (u[8] & 0x3f) | 0x80
-	return u, nil
+	envID, err := core.EnvelopeIdFromTimestampAndRandom(ts, randomBytes)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	return uuid.UUID(envID.Bytes()), nil
 }
 
 // BuilderOptions configures a CloudEvents 1.0 Envelope Builder.

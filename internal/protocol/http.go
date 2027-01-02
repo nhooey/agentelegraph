@@ -29,9 +29,6 @@ const (
 	// without consuming `resolved_outbound` or stamping `unread_surfaced_at`.
 	HeaderInternalRebind = "X-Agentelegraph-Internal-Rebind"
 
-	// HeaderFederationNodeID carries the calling remote peer's NodeId on authenticated `/federation/*` requests.
-	HeaderFederationNodeID = "X-Agentelegraph-Node-Id"
-
 	// HeaderMCPSessionID is the Streamable HTTP MCP transport session header.
 	HeaderMCPSessionID = "Mcp-Session-Id"
 )
@@ -43,11 +40,7 @@ type (
 	SendMessageRequest      = broker.SendMessageParams
 	SendMessageResponse     = broker.SendMessageResponse
 	WaitForMessageRequest   = broker.WaitForMessageParams
-	WaitForMessageResponse  = broker.WaitForMessageResponse
 	RevokeMessageRequest    = broker.RevokeMessageParams
-	RevokeMessageResponse   = broker.RevokeMessageResponse
-	AckMessageRequest       = broker.AckMessageParams
-	AckMessageResponse      = broker.AckMessageResponse
 	MessageStatusResponse   = broker.MessageStatusResponse
 )
 

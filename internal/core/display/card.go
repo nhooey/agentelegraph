@@ -189,11 +189,6 @@ func BuildMultiMessageCard(card MultiMessageCard, fmtCfg DisplayFormat) DisplayC
 	}
 }
 
-// BuildRevokeCard builds a pure DisplayCard IR for a local message revocation confirmation.
-func BuildRevokeCard(toSession string, id int64, fmtCfg DisplayFormat) DisplayCard {
-	return BuildRevokeCardWithRemote(toSession, id, false, fmtCfg)
-}
-
 // BuildRevokeCardWithRemote builds a pure DisplayCard IR for local or best-effort remote revocation.
 func BuildRevokeCardWithRemote(toSession string, id int64, remoteRevokeQueued bool, fmtCfg DisplayFormat) DisplayCard {
 	suffix := "revoked"

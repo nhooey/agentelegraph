@@ -1,7 +1,5 @@
 // Package channels provides a transport-agnostic push-channel subscriber registry and
-// driver dispatch supporting Claude Code MCP channels (`notifications/claude/channel`),
-// reserved Antigravity MCP push channels (`notifications/antigravity/channel`), and
-// non-blocking bounded local event-bridge subscribers.
+// driver dispatch supporting Claude Code MCP channels (`notifications/claude/channel`).
 package channels
 
 import (
@@ -18,9 +16,6 @@ import (
 const (
 	// ClaudeChannelMethod is the MCP notification method emitted to connected Claude Code channel peers.
 	ClaudeChannelMethod = "notifications/claude/channel"
-
-	// AntigravityChannelMethod is the reserved MCP notification method for future Antigravity native MCP push channels.
-	AntigravityChannelMethod = "notifications/antigravity/channel"
 
 	// ClaudeChannelCapability is the experimental MCP capability key advertised for Claude Code Channels.
 	ClaudeChannelCapability = "claude/channel"
@@ -59,75 +54,17 @@ func (f MCPNotifierFunc) SendNotification(ctx context.Context, notification MCPN
 	return f(ctx, notification)
 }
 
-// PushEvent is a structured event delivered to LocalEventBridge subscribers.
-type PushEvent struct {
-	Message          core.MessageRecord
-	FormattedContent string
-}
-
 // PushDriverKind identifies which transport driver owns a session's push subscription.
 type PushDriverKind string
 
 const (
-	DriverClaudeMcpChannel      PushDriverKind = "claude_mcp_channel"
-	DriverAntigravityMcpChannel PushDriverKind = "antigravity_mcp_channel"
-	DriverLocalEventBridge      PushDriverKind = "local_event_bridge"
+	DriverClaudeMcpChannel PushDriverKind = "claude_mcp_channel"
 )
-
-// LocalEventBridge is a bounded, non-blocking in-process push event subscriber channel.
-// Slow consumers never block broker send/sweep paths; closed bridges trigger clean eviction.
-type LocalEventBridge struct {
-	mu     sync.RWMutex
-	closed bool
-	ch     chan PushEvent
-}
-
-// NewLocalEventBridge creates a LocalEventBridge with the specified buffer size (minimum 1).
-func NewLocalEventBridge(buffer int) *LocalEventBridge {
-	if buffer < 1 {
-		buffer = 1
-	}
-	return &LocalEventBridge{
-		ch: make(chan PushEvent, buffer),
-	}
-}
-
-// Events returns the read-only event stream channel for consumers.
-func (b *LocalEventBridge) Events() <-chan PushEvent {
-	return b.ch
-}
-
-// TrySend attempts to enqueue event without blocking.
-// Returns (true, false) if enqueued, (false, true) if closed, or (false, false) if full.
-func (b *LocalEventBridge) TrySend(event PushEvent) (pushed bool, closed bool) {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	if b.closed {
-		return false, true
-	}
-	select {
-	case b.ch <- event:
-		return true, false
-	default:
-		return false, false
-	}
-}
-
-// Close closes the bridge idempotently so future TrySend calls report closed and trigger unregister.
-func (b *LocalEventBridge) Close() {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.closed {
-		b.closed = true
-		close(b.ch)
-	}
-}
 
 // PushDriver represents an active transport driver bound to a SessionId.
 type PushDriver struct {
 	kind     PushDriverKind
 	notifier MCPNotifier
-	bridge   *LocalEventBridge
 }
 
 // ClaudeMcpChannel constructs a PushDriver for Claude Code Streamable HTTP MCP channels.
@@ -135,22 +72,6 @@ func ClaudeMcpChannel(notifier MCPNotifier) PushDriver {
 	return PushDriver{
 		kind:     DriverClaudeMcpChannel,
 		notifier: notifier,
-	}
-}
-
-// AntigravityMcpChannel constructs a PushDriver for reserved Antigravity MCP push channels.
-func AntigravityMcpChannel(notifier MCPNotifier) PushDriver {
-	return PushDriver{
-		kind:     DriverAntigravityMcpChannel,
-		notifier: notifier,
-	}
-}
-
-// LocalEventBridgeDriver constructs a PushDriver for a bounded non-blocking LocalEventBridge.
-func LocalEventBridgeDriver(bridge *LocalEventBridge) PushDriver {
-	return PushDriver{
-		kind:   DriverLocalEventBridge,
-		bridge: bridge,
 	}
 }
 
@@ -394,56 +315,6 @@ func (r *PushChannelRegistry) PushMessage(ctx context.Context, msg core.MessageR
 			return DisconnectedOutcome()
 		}
 		return PushedOutcome(DriverClaudeMcpChannel)
-
-	case DriverAntigravityMcpChannel:
-		if entry.driver.notifier == nil {
-			r.UnregisterIfRegistration(msg.ToSession, entry.registrationID)
-			return DisconnectedOutcome()
-		}
-		notif := BuildMCPChannelNotification(AntigravityChannelMethod, msg, fmtCfg)
-		if err := entry.driver.notifier.SendNotification(ctx, notif); err != nil {
-			slog.Debug(
-				"dropping disconnected push channel subscriber",
-				"session_id", msg.ToSession.String(),
-				"driver", string(DriverAntigravityMcpChannel),
-				"registration_id", entry.registrationID,
-				"error", err,
-			)
-			r.UnregisterIfRegistration(msg.ToSession, entry.registrationID)
-			return DisconnectedOutcome()
-		}
-		return PushedOutcome(DriverAntigravityMcpChannel)
-
-	case DriverLocalEventBridge:
-		if entry.driver.bridge == nil {
-			r.UnregisterIfRegistration(msg.ToSession, entry.registrationID)
-			return DisconnectedOutcome()
-		}
-		event := PushEvent{
-			Message:          msg.Clone(),
-			FormattedContent: FormatChannelContent(msg, fmtCfg),
-		}
-		pushed, closed := entry.driver.bridge.TrySend(event)
-		if pushed {
-			return PushedOutcome(DriverLocalEventBridge)
-		}
-		if closed {
-			slog.Debug(
-				"dropping disconnected local event-bridge subscriber",
-				"session_id", msg.ToSession.String(),
-				"driver", string(DriverLocalEventBridge),
-				"registration_id", entry.registrationID,
-			)
-			r.UnregisterIfRegistration(msg.ToSession, entry.registrationID)
-			return DisconnectedOutcome()
-		}
-		slog.Warn(
-			"local event-bridge channel is full; skipping push notification (message remains durable)",
-			"session_id", msg.ToSession.String(),
-			"driver", string(DriverLocalEventBridge),
-			"registration_id", entry.registrationID,
-		)
-		return NoSubscriberOutcome()
 
 	default:
 		return NoSubscriberOutcome()

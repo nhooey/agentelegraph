@@ -566,20 +566,6 @@ func TestActivityDeterministicTieBreaking(t *testing.T) {
 		makeRow(5, alice, bob, nil),
 	}
 
-	st := core.NewBrokerState()
-	for _, r := range rows {
-		st.Messages[r.ID] = core.MessageRecord{
-			ID:          r.ID,
-			FromSession: r.FromSession,
-			ToSession:   r.ToSession,
-			ThreadID:    r.ThreadID,
-			Body:        "payload",
-			Status:      core.PendingStatus(),
-			CreatedAt:   r.CreatedAt,
-			AckState:    core.AckStateUnacked,
-		}
-	}
-
 	type wantKey struct {
 		from   string
 		to     string
@@ -614,7 +600,6 @@ func TestActivityDeterministicTieBreaking(t *testing.T) {
 	aq := query.DefaultActivityQuery()
 	for range 25 {
 		assertOrder("projectActivitySnapshot", projectActivitySnapshot(rows, aq, now).Conversations)
-		assertOrder("EvaluateActivitySnapshot", query.EvaluateActivitySnapshot(st, aq, now, 300, nil).Conversations)
 	}
 }
 

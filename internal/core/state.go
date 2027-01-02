@@ -77,23 +77,23 @@ type RegisterOutcome struct {
 
 // Register registers a new session, refreshes an authorized existing session, takes over
 // an active static identity, or reclaims an expired/exited session with no active listener.
-func (s BrokerState) Register(input RegisterInput) (BrokerState, RegisterOutcome, []DomainEvent, error) {
+func (s BrokerState) Register(input RegisterInput) (BrokerState, RegisterOutcome, error) {
 	vendor, err := ParseClientVendor(input.Vendor.String())
 	if err != nil {
-		return BrokerState{}, RegisterOutcome{}, nil, err
+		return BrokerState{}, RegisterOutcome{}, err
 	}
 	workspace, err := ParseWorkspace(input.Workspace)
 	if err != nil {
-		return BrokerState{}, RegisterOutcome{}, nil, err
+		return BrokerState{}, RegisterOutcome{}, err
 	}
 	description := NormalizeOptionalText(input.Description)
 	incomingConvID, err := ValidateConversationId(input.ConversationID)
 	if err != nil {
-		return BrokerState{}, RegisterOutcome{}, nil, err
+		return BrokerState{}, RegisterOutcome{}, err
 	}
 	incomingMetadata, err := ValidateSessionMetadata(input.Metadata)
 	if err != nil {
-		return BrokerState{}, RegisterOutcome{}, nil, err
+		return BrokerState{}, RegisterOutcome{}, err
 	}
 
 	var existing ExistingSession
@@ -116,7 +116,7 @@ func (s BrokerState) Register(input RegisterInput) (BrokerState, RegisterOutcome
 
 	resolution, err := ResolveRegistration(existing, input)
 	if err != nil {
-		return BrokerState{}, RegisterOutcome{}, nil, err
+		return BrokerState{}, RegisterOutcome{}, err
 	}
 
 	var existingConvID *string
@@ -133,7 +133,7 @@ func (s BrokerState) Register(input RegisterInput) (BrokerState, RegisterOutcome
 		incomingMetadata,
 	)
 	if err != nil {
-		return BrokerState{}, RegisterOutcome{}, nil, err
+		return BrokerState{}, RegisterOutcome{}, err
 	}
 
 	mode := input.Mode
@@ -162,54 +162,25 @@ func (s BrokerState) Register(input RegisterInput) (BrokerState, RegisterOutcome
 		next.ProtectedSessions[record.SessionID] = struct{}{}
 	}
 
-	eventKind := EventSessionRegistered
-	switch resolution.Decision {
-	case RegistrationRefreshExisting:
-		eventKind = EventSessionRefreshed
-	case RegistrationTakeoverExisting:
-		eventKind = EventSessionTakenOver
-	case RegistrationReclaimExpired:
-		eventKind = EventSessionReclaimed
-	}
-	events := []DomainEvent{
-		{
-			Kind:         eventKind,
-			Timestamp:    input.Now,
-			SessionID:    record.SessionID,
-			SessionEpoch: record.SessionEpoch,
-			Vendor:       record.Vendor.String(),
-			Workspace:    record.Workspace,
-			Mode:         record.Mode,
-		},
-	}
-
 	return next, RegisterOutcome{
 		Session:            record,
 		SessionSecret:      resolution.SessionSecret,
 		Created:            resolution.Created,
 		SupersededExisting: resolution.SupersededExisting,
-	}, events, nil
+	}, nil
 }
 
 // MarkSessionExited marks an existing session as cleanly exited at exitedAt.
-func (s BrokerState) MarkSessionExited(sessionID SessionId, exitedAt TimestampMs) (BrokerState, bool, []DomainEvent) {
+func (s BrokerState) MarkSessionExited(sessionID SessionId, exitedAt TimestampMs) (BrokerState, bool) {
 	next := s.Clone()
 	rec, ok := next.Sessions[sessionID]
 	if !ok {
-		return next, false, nil
+		return next, false
 	}
 	ts := exitedAt
 	rec.ExitedAt = &ts
 	next.Sessions[sessionID] = rec
-	events := []DomainEvent{
-		{
-			Kind:         EventSessionExited,
-			Timestamp:    exitedAt,
-			SessionID:    sessionID,
-			SessionEpoch: rec.SessionEpoch,
-		},
-	}
-	return next, true, events
+	return next, true
 }
 
 // ListSessions returns active sessions within ttlSeconds ordered deterministically by SessionId.
@@ -265,18 +236,18 @@ type EnqueueOutcome struct {
 
 // SendMessage enqueues a durable message to a registered target session, or returns the
 // original message when (from_session, idempotency_key) was already stored with a matching payload.
-func (s BrokerState) SendMessage(input SendMessageInput) (BrokerState, EnqueueOutcome, []DomainEvent, error) {
+func (s BrokerState) SendMessage(input SendMessageInput) (BrokerState, EnqueueOutcome, error) {
 	body, err := ParseMessageBody(input.Body)
 	if err != nil {
-		return BrokerState{}, EnqueueOutcome{}, nil, err
+		return BrokerState{}, EnqueueOutcome{}, err
 	}
 	if err := ValidateMessageMetadata(input.Metadata); err != nil {
-		return BrokerState{}, EnqueueOutcome{}, nil, err
+		return BrokerState{}, EnqueueOutcome{}, err
 	}
 	threadID := NormalizeOptionalText(input.ThreadID)
 	ackTimeout, err := ValidateSendAckLease(input.RequireAck, input.AckTimeoutSeconds)
 	if err != nil {
-		return BrokerState{}, EnqueueOutcome{}, nil, err
+		return BrokerState{}, EnqueueOutcome{}, err
 	}
 
 	if input.IdempotencyKey != nil {
@@ -290,9 +261,9 @@ func (s BrokerState) SendMessage(input SendMessageInput) (BrokerState, EnqueueOu
 					return next, EnqueueOutcome{
 						Message:      existing.Clone(),
 						Deduplicated: true,
-					}, nil, nil
+					}, nil
 				}
-				return BrokerState{}, EnqueueOutcome{}, nil, &DomainError{
+				return BrokerState{}, EnqueueOutcome{}, &DomainError{
 					Code:      ErrCodeIdempotencyConflict,
 					MessageID: existing.ID,
 					Message: fmt.Sprintf(
@@ -306,7 +277,7 @@ func (s BrokerState) SendMessage(input SendMessageInput) (BrokerState, EnqueueOu
 	}
 
 	if _, ok := s.Sessions[input.ToSession]; !ok {
-		return BrokerState{}, EnqueueOutcome{}, nil, newDomainError(
+		return BrokerState{}, EnqueueOutcome{}, newDomainError(
 			ErrCodeUnknownTargetSession,
 			"target session %q is not registered; call `list_sessions` to see active peers",
 			input.ToSession,
@@ -319,7 +290,7 @@ func (s BrokerState) SendMessage(input SendMessageInput) (BrokerState, EnqueueOu
 	}
 	id, err := NewMessageId(nextIDVal)
 	if err != nil {
-		return BrokerState{}, EnqueueOutcome{}, nil, err
+		return BrokerState{}, EnqueueOutcome{}, err
 	}
 
 	var idemCopy *IdempotencyKey
@@ -349,24 +320,10 @@ func (s BrokerState) SendMessage(input SendMessageInput) (BrokerState, EnqueueOu
 	next.NextMessageID = id.Int64() + 1
 	touchSessionActivity(next.Sessions, msg.FromSession, input.Now)
 
-	msgID := id
-	events := []DomainEvent{
-		{
-			Kind:          EventMessageSent,
-			Timestamp:     input.Now,
-			FromSession:   msg.FromSession,
-			ToSession:     msg.ToSession,
-			MessageID:     &msgID,
-			ThreadID:      cloneStringPtr(msg.ThreadID),
-			DeliveryState: DeliveryStatePending,
-			AckState:      AckStateUnacked,
-		},
-	}
-
 	return next, EnqueueOutcome{
 		Message:      msg,
 		Deduplicated: false,
-	}, events, nil
+	}, nil
 }
 
 // EnqueueBatchOutcome holds the result of SendMessagesBatch.
@@ -375,23 +332,21 @@ type EnqueueBatchOutcome struct {
 }
 
 // SendMessagesBatch atomically enqueues a batch of messages; if any fails, caller state is unchanged.
-func (s BrokerState) SendMessagesBatch(inputs []SendMessageInput) (BrokerState, EnqueueBatchOutcome, []DomainEvent, error) {
+func (s BrokerState) SendMessagesBatch(inputs []SendMessageInput) (BrokerState, EnqueueBatchOutcome, error) {
 	if len(inputs) == 0 {
-		return s.Clone(), EnqueueBatchOutcome{Messages: []EnqueueOutcome{}}, nil, nil
+		return s.Clone(), EnqueueBatchOutcome{Messages: []EnqueueOutcome{}}, nil
 	}
 	cur := s.Clone()
 	outcomes := make([]EnqueueOutcome, 0, len(inputs))
-	var allEvents []DomainEvent
 	for _, input := range inputs {
-		next, out, evs, err := cur.SendMessage(input)
+		next, out, err := cur.SendMessage(input)
 		if err != nil {
-			return BrokerState{}, EnqueueBatchOutcome{}, nil, err
+			return BrokerState{}, EnqueueBatchOutcome{}, err
 		}
 		cur = next
 		outcomes = append(outcomes, out)
-		allEvents = append(allEvents, evs...)
 	}
-	return cur, EnqueueBatchOutcome{Messages: outcomes}, allEvents, nil
+	return cur, EnqueueBatchOutcome{Messages: outcomes}, nil
 }
 
 // DeliverOutcome holds the result of DrainUnread.
@@ -401,10 +356,9 @@ type DeliverOutcome struct {
 
 // DrainUnread atomically re-queues eligible expired unacked require_ack messages (when redelivery
 // is enabled) and drains all pending messages for sessionID in FIFO (MessageId ASC) order.
-func (s BrokerState) DrainUnread(sessionID SessionId, now TimestampMs, redelivery RedeliveryPolicy) (BrokerState, DeliverOutcome, []DomainEvent) {
+func (s BrokerState) DrainUnread(sessionID SessionId, now TimestampMs, redelivery RedeliveryPolicy) (BrokerState, DeliverOutcome) {
 	next := s.Clone()
 	delivered := []MessageRecord{}
-	var events []DomainEvent
 
 	for _, msg := range s.sortedMessages() {
 		if msg.ToSession != sessionID {
@@ -414,36 +368,12 @@ func (s BrokerState) DrainUnread(sessionID SessionId, now TimestampMs, redeliver
 		if redelivery.ShouldRequeue(msg, now) {
 			if requeued, ok := msg.RequeueExpired(); ok {
 				candidate = requeued
-				msgID := candidate.ID
-				events = append(events, DomainEvent{
-					Kind:            EventMessageRequeued,
-					Timestamp:       now,
-					FromSession:     candidate.FromSession,
-					ToSession:       candidate.ToSession,
-					MessageID:       &msgID,
-					ThreadID:        cloneStringPtr(candidate.ThreadID),
-					DeliveryState:   DeliveryStatePending,
-					AckState:        candidate.AckState,
-					DeliveryAttempt: candidate.DeliveryAttempts,
-				})
 			}
 		}
 		if candidate.Status.IsPending() {
 			if deliveredMsg, ok := candidate.Deliver(now); ok {
 				next.Messages[deliveredMsg.ID] = deliveredMsg.Clone()
 				delivered = append(delivered, deliveredMsg)
-				msgID := deliveredMsg.ID
-				events = append(events, DomainEvent{
-					Kind:            EventMessageDelivered,
-					Timestamp:       now,
-					FromSession:     deliveredMsg.FromSession,
-					ToSession:       deliveredMsg.ToSession,
-					MessageID:       &msgID,
-					ThreadID:        cloneStringPtr(deliveredMsg.ThreadID),
-					DeliveryState:   DeliveryStateDelivered,
-					AckState:        deliveredMsg.AckState,
-					DeliveryAttempt: deliveredMsg.DeliveryAttempts,
-				})
 			}
 		} else if candidate.ID == msg.ID {
 			next.Messages[candidate.ID] = candidate.Clone()
@@ -451,7 +381,7 @@ func (s BrokerState) DrainUnread(sessionID SessionId, now TimestampMs, redeliver
 	}
 
 	touchSessionActivity(next.Sessions, sessionID, now)
-	return next, DeliverOutcome{Delivered: delivered}, events
+	return next, DeliverOutcome{Delivered: delivered}
 }
 
 // ClaimReplyOutcome holds the result of DrainMatchingReply.
@@ -466,10 +396,9 @@ func (s BrokerState) DrainMatchingReply(
 	threadID *string,
 	since, now TimestampMs,
 	redelivery RedeliveryPolicy,
-) (BrokerState, ClaimReplyOutcome, []DomainEvent) {
+) (BrokerState, ClaimReplyOutcome) {
 	expectedThread := NormalizeOptionalText(threadID)
 	next := s.Clone()
-	var events []DomainEvent
 
 	for _, msg := range s.sortedMessages() {
 		if msg.ToSession != toSession || msg.FromSession != fromSession || msg.CreatedAt.Int64() < since.Int64() {
@@ -488,18 +417,6 @@ func (s BrokerState) DrainMatchingReply(
 				continue
 			}
 			candidate = requeued
-			msgID := candidate.ID
-			events = append(events, DomainEvent{
-				Kind:            EventMessageRequeued,
-				Timestamp:       now,
-				FromSession:     candidate.FromSession,
-				ToSession:       candidate.ToSession,
-				MessageID:       &msgID,
-				ThreadID:        cloneStringPtr(candidate.ThreadID),
-				DeliveryState:   DeliveryStatePending,
-				AckState:        candidate.AckState,
-				DeliveryAttempt: candidate.DeliveryAttempts,
-			})
 		}
 		deliveredMsg, ok := candidate.Deliver(now)
 		if !ok {
@@ -507,24 +424,12 @@ func (s BrokerState) DrainMatchingReply(
 		}
 		next.Messages[deliveredMsg.ID] = deliveredMsg.Clone()
 		touchSessionActivity(next.Sessions, toSession, now)
-		msgID := deliveredMsg.ID
-		events = append(events, DomainEvent{
-			Kind:            EventMessageDelivered,
-			Timestamp:       now,
-			FromSession:     deliveredMsg.FromSession,
-			ToSession:       deliveredMsg.ToSession,
-			MessageID:       &msgID,
-			ThreadID:        cloneStringPtr(deliveredMsg.ThreadID),
-			DeliveryState:   DeliveryStateDelivered,
-			AckState:        deliveredMsg.AckState,
-			DeliveryAttempt: deliveredMsg.DeliveryAttempts,
-		})
 		replyCopy := deliveredMsg
-		return next, ClaimReplyOutcome{Reply: &replyCopy}, events
+		return next, ClaimReplyOutcome{Reply: &replyCopy}
 	}
 
 	touchSessionActivity(next.Sessions, toSession, now)
-	return next, ClaimReplyOutcome{Reply: nil}, nil
+	return next, ClaimReplyOutcome{Reply: nil}
 }
 
 // RevokeOutcome holds the result of RevokeMessage.
@@ -533,21 +438,21 @@ type RevokeOutcome struct {
 }
 
 // RevokeMessage revokes a pending or queued_for_peer outbound message sent by fromSession.
-func (s BrokerState) RevokeMessage(fromSession SessionId, messageID MessageId, now TimestampMs) (BrokerState, RevokeOutcome, []DomainEvent, error) {
+func (s BrokerState) RevokeMessage(fromSession SessionId, messageID MessageId, now TimestampMs) (BrokerState, RevokeOutcome, error) {
 	existing, ok := s.Messages[messageID]
 	if !ok {
-		return BrokerState{}, RevokeOutcome{}, nil, &DomainError{
+		return BrokerState{}, RevokeOutcome{}, &DomainError{
 			Code:      ErrCodeUnknownMessage,
 			MessageID: messageID,
 			Message:   fmt.Sprintf("message %s was not found", messageID),
 		}
 	}
 	if existing.FromSession != fromSession {
-		return BrokerState{}, RevokeOutcome{}, nil, unauthorizedSessionError(fromSession)
+		return BrokerState{}, RevokeOutcome{}, unauthorizedSessionError(fromSession)
 	}
 	status, ok := existing.Status.Revoke(now)
 	if !ok {
-		return BrokerState{}, RevokeOutcome{}, nil, &DomainError{
+		return BrokerState{}, RevokeOutcome{}, &DomainError{
 			Code:      ErrCodeMessageNotRevocable,
 			MessageID: messageID,
 			Message:   fmt.Sprintf("message %s cannot be revoked because its state is %q", messageID, existing.Status.State()),
@@ -563,21 +468,7 @@ func (s BrokerState) RevokeMessage(fromSession SessionId, messageID MessageId, n
 	next.Messages[messageID] = revoked.Clone()
 	touchSessionActivity(next.Sessions, fromSession, now)
 
-	msgID := messageID
-	events := []DomainEvent{
-		{
-			Kind:          EventMessageRevoked,
-			Timestamp:     now,
-			FromSession:   revoked.FromSession,
-			ToSession:     revoked.ToSession,
-			MessageID:     &msgID,
-			ThreadID:      cloneStringPtr(revoked.ThreadID),
-			DeliveryState: DeliveryStateRevoked,
-			AckState:      revoked.AckState,
-		},
-	}
-
-	return next, RevokeOutcome{Message: revoked}, events, nil
+	return next, RevokeOutcome{Message: revoked}, nil
 }
 
 // AckOutcome holds the result of AckMessage.
@@ -587,21 +478,21 @@ type AckOutcome struct {
 
 // AckMessage transitions a message's recipient acknowledgment status (accepted, started, finished, failed).
 // If the message is still Pending, atomically promotes it to Delivered{at: now} and increments DeliveryAttempts.
-func (s BrokerState) AckMessage(input AckMessageInput) (BrokerState, AckOutcome, []DomainEvent, error) {
+func (s BrokerState) AckMessage(input AckMessageInput) (BrokerState, AckOutcome, error) {
 	ackNote, err := ValidateAckNote(input.Note)
 	if err != nil {
-		return BrokerState{}, AckOutcome{}, nil, err
+		return BrokerState{}, AckOutcome{}, err
 	}
 	existing, ok := s.Messages[input.MessageID]
 	if !ok {
-		return BrokerState{}, AckOutcome{}, nil, &DomainError{
+		return BrokerState{}, AckOutcome{}, &DomainError{
 			Code:      ErrCodeUnknownMessage,
 			MessageID: input.MessageID,
 			Message:   fmt.Sprintf("message %s was not found", input.MessageID),
 		}
 	}
 	if existing.ToSession != input.CallerSession {
-		return BrokerState{}, AckOutcome{}, nil, &DomainError{
+		return BrokerState{}, AckOutcome{}, &DomainError{
 			Code:      ErrCodeUnauthorizedAck,
 			MessageID: input.MessageID,
 			SessionID: input.CallerSession,
@@ -610,7 +501,7 @@ func (s BrokerState) AckMessage(input AckMessageInput) (BrokerState, AckOutcome,
 	}
 	nextAckState, err := ValidateAckTransition(existing.Status.State(), existing.AckState, input.Status, input.MessageID)
 	if err != nil {
-		return BrokerState{}, AckOutcome{}, nil, err
+		return BrokerState{}, AckOutcome{}, err
 	}
 
 	nextStatus := existing.Status
@@ -638,23 +529,7 @@ func (s BrokerState) AckMessage(input AckMessageInput) (BrokerState, AckOutcome,
 	next.Messages[input.MessageID] = updated.Clone()
 	touchSessionActivity(next.Sessions, input.CallerSession, input.Now)
 
-	msgID := input.MessageID
-	events := []DomainEvent{
-		{
-			Kind:            EventAckUpdated,
-			Timestamp:       input.Now,
-			FromSession:     updated.FromSession,
-			ToSession:       updated.ToSession,
-			MessageID:       &msgID,
-			ThreadID:        cloneStringPtr(updated.ThreadID),
-			DeliveryState:   updated.Status.State(),
-			AckState:        updated.AckState,
-			AckNote:         cloneStringPtr(updated.AckNote),
-			DeliveryAttempt: updated.DeliveryAttempts,
-		},
-	}
-
-	return next, AckOutcome{Message: updated}, events, nil
+	return next, AckOutcome{Message: updated}, nil
 }
 
 // MessageHistory returns non-destructive conversation history scoped to query.CallerSession,

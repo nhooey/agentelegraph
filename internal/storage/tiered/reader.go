@@ -43,24 +43,6 @@ func NewArchiveReader(dir string, opts ...ReaderOption) *ArchiveReader {
 	return r
 }
 
-// Dir returns the archive directory path scanned by this reader.
-func (r *ArchiveReader) Dir() string {
-	if r == nil {
-		return ""
-	}
-	return r.dir
-}
-
-// ListPartitions returns manifests for all monthly partitions in r.Dir(), sorted
-// chronologically by month ascending. Missing directories return an empty slice
-// and nil error.
-func (r *ArchiveReader) ListPartitions() ([]archive.PartitionManifest, error) {
-	if r == nil || strings.TrimSpace(r.dir) == "" {
-		return []archive.PartitionManifest{}, nil
-	}
-	return archive.ListPartitions(r.dir)
-}
-
 // ManifestMatchesBounds reports whether a partition described by manifest can
 // possibly contain any message satisfying bounds.
 func ManifestMatchesBounds(manifest archive.PartitionManifest, bounds query.ArchiveScanBounds) bool {
@@ -179,16 +161,4 @@ func (r *ArchiveReader) GetMessage(messageID core.MessageId) (core.MessageRecord
 		return core.MessageRecord{}, false, err
 	}
 	return found, ok, nil
-}
-
-// ReadMessages collects all archived messages matching bounds.
-func (r *ArchiveReader) ReadMessages(bounds query.ArchiveScanBounds) ([]core.MessageRecord, error) {
-	var out []core.MessageRecord
-	if err := r.Scan(bounds, func(msg core.MessageRecord) error {
-		out = append(out, msg)
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-	return out, nil
 }

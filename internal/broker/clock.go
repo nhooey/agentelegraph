@@ -69,16 +69,6 @@ func (c *ManualClock) Set(ts core.TimestampMs) {
 	c.nowMs.Store(ts.Int64())
 }
 
-// SetMillis validates ms and atomically sets the clock.
-func (c *ManualClock) SetMillis(ms int64) (core.TimestampMs, error) {
-	ts, err := core.NewTimestampMs(ms)
-	if err != nil {
-		return core.TimestampMs{}, err
-	}
-	c.Set(ts)
-	return ts, nil
-}
-
 // AdvanceMs atomically advances the clock by deltaMs milliseconds with saturation.
 func (c *ManualClock) AdvanceMs(deltaMs uint64) core.TimestampMs {
 	var delta int64

@@ -147,9 +147,10 @@ func newUnauthorizedSessionError(sessionID core.SessionId) *BrokerError {
 	}
 }
 
-func newForbiddenBodyScopeError(sessionID core.SessionId) *BrokerError {
+func newForbiddenBodyScopeError(sessionID core.SessionId, cause error) *BrokerError {
 	return &BrokerError{
 		Kind:      ErrKindForbiddenBodyScope,
+		Err:       cause,
 		SessionID: sessionID,
 		Message:   fmt.Sprintf("forbidden message body scope for session %q: caller must be included in from_session or to_session when include_body is true", sessionID),
 	}

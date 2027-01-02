@@ -9,21 +9,6 @@ import (
 	"github.com/nhooey/agentelegraph/internal/eventlog"
 )
 
-// ValidateMessageBodyScope rejects message-body queries whose explicit from_session / to_session
-// filters exclude caller from participating on either side.
-func ValidateMessageBodyScope(q query.Query, caller core.SessionId) error {
-	if !q.EffectiveIncludeBody() || q.Messages == nil {
-		return nil
-	}
-	f := q.Messages
-	fromAllows := f.FromSession == nil || core.GlobMatch(*f.FromSession, caller.String())
-	toAllows := f.ToSession == nil || core.GlobMatch(*f.ToSession, caller.String())
-	if !fromAllows && !toAllows {
-		return newForbiddenBodyScopeError(caller)
-	}
-	return nil
-}
-
 type awarenessMutationEvents struct {
 	surfacedIDs []int64
 	oldestAgeMs uint64
@@ -249,8 +234,8 @@ func (s *BrokerService) QueryWithAwarenessMode(
 		if callerSession == nil {
 			return query.CommandEnvelope[query.QueryResponse]{}, newSessionNotBoundError()
 		}
-		if err := ValidateMessageBodyScope(q, *callerSession); err != nil {
-			return query.CommandEnvelope[query.QueryResponse]{}, err
+		if err := query.ValidateMessageBodyScope(q, *callerSession); err != nil {
+			return query.CommandEnvelope[query.QueryResponse]{}, newForbiddenBodyScopeError(*callerSession, err)
 		}
 	}
 

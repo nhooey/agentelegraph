@@ -79,7 +79,7 @@ func (s *InMemoryStore) VerifySessionSecret(sessionID core.SessionId, secret cor
 func (s *InMemoryStore) Register(input core.RegisterInput) (StoredRegistration, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	next, outcome, _, err := s.state.Register(input)
+	next, outcome, err := s.state.Register(input)
 	if err != nil {
 		return StoredRegistration{}, NewDomainError(err)
 	}
@@ -102,7 +102,7 @@ func (s *InMemoryStore) Register(input core.RegisterInput) (StoredRegistration, 
 func (s *InMemoryStore) MarkSessionExited(sessionID core.SessionId, exitedAt core.TimestampMs) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	next, updated, _ := s.state.MarkSessionExited(sessionID, exitedAt)
+	next, updated := s.state.MarkSessionExited(sessionID, exitedAt)
 	s.state = next
 	return updated, nil
 }
@@ -137,7 +137,7 @@ func (s *InMemoryStore) GetMessage(callerSession core.SessionId, messageID core.
 func (s *InMemoryStore) SendMessage(input core.SendMessageInput) (StoredMessage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	next, outcome, _, err := s.state.SendMessage(input)
+	next, outcome, err := s.state.SendMessage(input)
 	if err != nil {
 		return StoredMessage{}, NewDomainError(err)
 	}
@@ -152,7 +152,7 @@ func (s *InMemoryStore) SendMessage(input core.SendMessageInput) (StoredMessage,
 func (s *InMemoryStore) SendMessagesBatch(inputs []core.SendMessageInput) ([]StoredMessage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	next, outcome, _, err := s.state.SendMessagesBatch(inputs)
+	next, outcome, err := s.state.SendMessagesBatch(inputs)
 	if err != nil {
 		return nil, NewDomainError(err)
 	}
@@ -173,7 +173,7 @@ func (s *InMemoryStore) SendMessagesBatch(inputs []core.SendMessageInput) ([]Sto
 func (s *InMemoryStore) DrainUnread(sessionID core.SessionId, now core.TimestampMs, redelivery core.RedeliveryPolicy) ([]core.MessageRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	next, outcome, _ := s.state.DrainUnread(sessionID, now, redelivery)
+	next, outcome := s.state.DrainUnread(sessionID, now, redelivery)
 	clearSessionExited(&next, sessionID, now)
 	s.state = next
 	return outcome.Delivered, nil
@@ -187,7 +187,7 @@ func (s *InMemoryStore) DrainMatchingReply(
 ) (*core.MessageRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	next, outcome, _ := s.state.DrainMatchingReply(toSession, fromSession, threadID, since, now, redelivery)
+	next, outcome := s.state.DrainMatchingReply(toSession, fromSession, threadID, since, now, redelivery)
 	clearSessionExited(&next, toSession, now)
 	s.state = next
 	return outcome.Reply, nil
@@ -196,7 +196,7 @@ func (s *InMemoryStore) DrainMatchingReply(
 func (s *InMemoryStore) AckMessage(input core.AckMessageInput) (core.MessageRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	next, outcome, _, err := s.state.AckMessage(input)
+	next, outcome, err := s.state.AckMessage(input)
 	if err != nil {
 		return core.MessageRecord{}, NewDomainError(err)
 	}
@@ -208,7 +208,7 @@ func (s *InMemoryStore) AckMessage(input core.AckMessageInput) (core.MessageReco
 func (s *InMemoryStore) RevokeMessage(fromSession core.SessionId, messageID core.MessageId, now core.TimestampMs) (core.MessageRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	next, outcome, _, err := s.state.RevokeMessage(fromSession, messageID, now)
+	next, outcome, err := s.state.RevokeMessage(fromSession, messageID, now)
 	if err != nil {
 		return core.MessageRecord{}, NewDomainError(err)
 	}
@@ -247,22 +247,6 @@ func (s *InMemoryStore) ClaimResolvedOutboundUnreads(fromSession core.SessionId,
 	next, resolved := query.ClaimResolvedOutboundUnreads(s.state, fromSession, now)
 	s.state = next
 	return resolved, nil
-}
-
-func (s *InMemoryStore) ClaimDueUnreadAlerts(now core.TimestampMs, limit int) ([]core.MessageRecord, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	next, claimed := claimDueAlertsInState(s.state, alerts.AlertSweepUnreadTimeout, now, limit)
-	s.state = next
-	return claimed, nil
-}
-
-func (s *InMemoryStore) ClaimDueAckExpiryAlerts(now core.TimestampMs, limit int) ([]core.MessageRecord, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	next, claimed := claimDueAlertsInState(s.state, alerts.AlertSweepAckExpiry, now, limit)
-	s.state = next
-	return claimed, nil
 }
 
 func (s *InMemoryStore) ClaimAndEnqueueDueAlerts(kind alerts.AlertSweepKind, ctx AlertSweepContext) (alerts.AlertSweepOutcome, error) {
@@ -311,7 +295,7 @@ func (s *InMemoryStore) ClaimAndEnqueueDueAlerts(kind alerts.AlertSweepKind, ctx
 		if err != nil {
 			return alerts.AlertSweepOutcome{}, NewDomainError(err)
 		}
-		nextState, sent, _, err := cur.SendMessage(alertInput)
+		nextState, sent, err := cur.SendMessage(alertInput)
 		if err != nil {
 			return alerts.AlertSweepOutcome{}, NewDomainError(err)
 		}

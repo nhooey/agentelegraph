@@ -457,56 +457,6 @@ func (s *BboltStore) DeleteMessages(ids []core.MessageId) (int, error) {
 	return len(deleted), nil
 }
 
-// ImportState atomically persists a complete BrokerState and StoredMcpSession slice into
-// the bbolt store, replacing any existing in-memory snapshot upon commit.
-func (s *BboltStore) ImportState(state core.BrokerState, mcpSessions []storage.StoredMcpSession) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	next := state.Clone()
-	delta := txDelta{
-		putSessions:    make([]sessionWrite, 0, len(next.Sessions)),
-		putSecrets:     make(map[core.SessionId]core.SessionSecret, len(next.SessionSecrets)),
-		putMessages:    make([]core.MessageRecord, 0, len(next.Messages)),
-		putMcpSessions: make([]storage.StoredMcpSession, 0, len(mcpSessions)),
-	}
-	for id, rec := range next.Sessions {
-		_, protected := next.ProtectedSessions[id]
-		delta.putSessions = append(delta.putSessions, sessionWrite{record: rec, protected: protected})
-	}
-	for id, secret := range next.SessionSecrets {
-		delta.putSecrets[id] = secret
-	}
-	var maxID int64
-	for _, msg := range next.Messages {
-		delta.putMessages = append(delta.putMessages, msg)
-		if msg.ID.Int64() > maxID {
-			maxID = msg.ID.Int64()
-		}
-	}
-	if maxID+1 > next.NextMessageID {
-		next.NextMessageID = maxID + 1
-	}
-	if next.NextMessageID < 1 {
-		next.NextMessageID = 1
-	}
-	nextID := next.NextMessageID
-	delta.nextMessageID = &nextID
-
-	nextMcp := make(map[string]storage.StoredMcpSession, len(mcpSessions))
-	for _, rec := range mcpSessions {
-		cp := cloneStoredMcpSession(rec)
-		nextMcp[cp.McpSessionID] = cp
-		delta.putMcpSessions = append(delta.putMcpSessions, cp)
-	}
-
-	if err := s.commitDeltaLocked(delta); err != nil {
-		return err
-	}
-	s.state = next
-	s.mcpSessions = nextMcp
-	return nil
-}
-
 func cloneBoltOptions(opts *bolt.Options) *bolt.Options {
 	if opts == nil {
 		return &bolt.Options{Timeout: defaultOpenTimeout}

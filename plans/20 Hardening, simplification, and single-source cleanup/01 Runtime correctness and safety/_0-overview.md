@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - core-broker-display-and-tailnet-hardening
   - federation-security-and-nats-outbox-reliability

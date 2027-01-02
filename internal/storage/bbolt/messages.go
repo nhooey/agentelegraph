@@ -40,7 +40,7 @@ func (s *BboltStore) GetMessage(callerSession core.SessionId, messageID core.Mes
 func (s *BboltStore) SendMessage(input core.SendMessageInput) (storage.StoredMessage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	next, outcome, _, err := s.state.SendMessage(input)
+	next, outcome, err := s.state.SendMessage(input)
 	if err != nil {
 		return storage.StoredMessage{}, storage.NewDomainError(err)
 	}
@@ -69,7 +69,7 @@ func (s *BboltStore) SendMessage(input core.SendMessageInput) (storage.StoredMes
 func (s *BboltStore) SendMessagesBatch(inputs []core.SendMessageInput) ([]storage.StoredMessage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	next, outcome, _, err := s.state.SendMessagesBatch(inputs)
+	next, outcome, err := s.state.SendMessagesBatch(inputs)
 	if err != nil {
 		return nil, storage.NewDomainError(err)
 	}
@@ -116,7 +116,7 @@ func (s *BboltStore) SendMessagesBatch(inputs []core.SendMessageInput) ([]storag
 func (s *BboltStore) DrainUnread(sessionID core.SessionId, now core.TimestampMs, redelivery core.RedeliveryPolicy) ([]core.MessageRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	next, outcome, _ := s.state.DrainUnread(sessionID, now, redelivery)
+	next, outcome := s.state.DrainUnread(sessionID, now, redelivery)
 	clearSessionExited(&next, sessionID, now)
 
 	var delta txDelta
@@ -145,7 +145,7 @@ func (s *BboltStore) DrainMatchingReply(
 ) (*core.MessageRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	next, outcome, _ := s.state.DrainMatchingReply(toSession, fromSession, threadID, since, now, redelivery)
+	next, outcome := s.state.DrainMatchingReply(toSession, fromSession, threadID, since, now, redelivery)
 	clearSessionExited(&next, toSession, now)
 
 	var delta txDelta
@@ -169,7 +169,7 @@ func (s *BboltStore) DrainMatchingReply(
 func (s *BboltStore) AckMessage(input core.AckMessageInput) (core.MessageRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	next, outcome, _, err := s.state.AckMessage(input)
+	next, outcome, err := s.state.AckMessage(input)
 	if err != nil {
 		return core.MessageRecord{}, storage.NewDomainError(err)
 	}
@@ -192,7 +192,7 @@ func (s *BboltStore) AckMessage(input core.AckMessageInput) (core.MessageRecord,
 func (s *BboltStore) RevokeMessage(fromSession core.SessionId, messageID core.MessageId, now core.TimestampMs) (core.MessageRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	next, outcome, _, err := s.state.RevokeMessage(fromSession, messageID, now)
+	next, outcome, err := s.state.RevokeMessage(fromSession, messageID, now)
 	if err != nil {
 		return core.MessageRecord{}, storage.NewDomainError(err)
 	}
@@ -275,34 +275,6 @@ func (s *BboltStore) ClaimResolvedOutboundUnreads(fromSession core.SessionId, no
 	return resolved, nil
 }
 
-func (s *BboltStore) ClaimDueUnreadAlerts(now core.TimestampMs, limit int) ([]core.MessageRecord, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	next, claimed := claimDueAlertsInState(s.state, alerts.AlertSweepUnreadTimeout, now, limit)
-	if len(claimed) == 0 {
-		return claimed, nil
-	}
-	if err := s.commitDeltaLocked(txDelta{putMessages: claimed}); err != nil {
-		return nil, err
-	}
-	s.state = next
-	return claimed, nil
-}
-
-func (s *BboltStore) ClaimDueAckExpiryAlerts(now core.TimestampMs, limit int) ([]core.MessageRecord, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	next, claimed := claimDueAlertsInState(s.state, alerts.AlertSweepAckExpiry, now, limit)
-	if len(claimed) == 0 {
-		return claimed, nil
-	}
-	if err := s.commitDeltaLocked(txDelta{putMessages: claimed}); err != nil {
-		return nil, err
-	}
-	s.state = next
-	return claimed, nil
-}
-
 func (s *BboltStore) ClaimAndEnqueueDueAlerts(kind alerts.AlertSweepKind, ctx storage.AlertSweepContext) (alerts.AlertSweepOutcome, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -358,7 +330,7 @@ func (s *BboltStore) ClaimAndEnqueueDueAlerts(kind alerts.AlertSweepKind, ctx st
 		if err != nil {
 			return alerts.AlertSweepOutcome{}, storage.NewDomainError(err)
 		}
-		nextState, sent, _, err := cur.SendMessage(alertInput)
+		nextState, sent, err := cur.SendMessage(alertInput)
 		if err != nil {
 			return alerts.AlertSweepOutcome{}, storage.NewDomainError(err)
 		}
