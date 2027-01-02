@@ -1,9 +1,15 @@
-package main
+package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -11,10 +17,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nhooey/agentelegraph/internal/cli"
+	"github.com/nhooey/agentelegraph/internal/config"
 	"github.com/nhooey/agentelegraph/internal/core"
 	"github.com/nhooey/agentelegraph/internal/core/query"
 	"github.com/nhooey/agentelegraph/internal/eventlog"
+	"github.com/nhooey/agentelegraph/internal/server"
 	"github.com/nhooey/agentelegraph/internal/storage/archive"
 	"github.com/nhooey/agentelegraph/internal/storage/bbolt"
 	"github.com/nhooey/agentelegraph/internal/storage/tiered"
@@ -22,7 +29,7 @@ import (
 
 func execArchiveCLI(t *testing.T, args ...string) (string, error) {
 	t.Helper()
-	root := cli.NewRootCmd(newArchiveCmd())
+	root := NewRootCmd()
 	var stdout, stderr bytes.Buffer
 	root.SetOut(&stdout)
 	root.SetErr(&stderr)
@@ -58,7 +65,7 @@ storage:
 	return cfgPath
 }
 
-func seedBboltForArchiveCLI(t *testing.T, dbPath string) (string, string) {
+func seedBboltForArchiveCLI(t *testing.T, dbPath string) string {
 	t.Helper()
 	store, err := bbolt.Open(dbPath, nil)
 	if err != nil {
@@ -131,7 +138,7 @@ func seedBboltForArchiveCLI(t *testing.T, dbPath string) (string, string) {
 		t.Fatalf("SendMessage recent: %v", err)
 	}
 
-	return secretCanary, "recent-live-message"
+	return secretCanary
 }
 
 func TestArchiveCLIEndToEndLifecycle(t *testing.T) {
@@ -139,7 +146,7 @@ func TestArchiveCLIEndToEndLifecycle(t *testing.T) {
 	dbPath := filepath.Join(tmp, "broker.bbolt")
 	archiveDir := filepath.Join(tmp, "archive")
 	cfgPath := writeArchiveTestConfig(t, tmp, dbPath, archiveDir)
-	secretCanary, _ := seedBboltForArchiveCLI(t, dbPath)
+	secretCanary := seedBboltForArchiveCLI(t, dbPath)
 
 	// 1. archive status --json before sweep.
 	out, err := execArchiveCLI(t, "archive", "status", "--config", cfgPath, "--json")
@@ -345,5 +352,349 @@ func TestArchiveCLIEndToEndLifecycle(t *testing.T) {
 	}
 	if len(qRespAfter.Messages) != 1 {
 		t.Fatalf("expected 1 active message after purge, got %d", len(qRespAfter.Messages))
+	}
+}
+
+func TestArchiveCLITildeExpansionAndEmptyFlags(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(homeDir, ".config"))
+	t.Setenv(config.SystemConfigEnvVar, "")
+
+	defaultDB := filepath.Join(homeDir, ".local", "share", "agentelegraph", "broker.bbolt")
+	defaultArchive := filepath.Join(homeDir, ".local", "share", "agentelegraph", "archive")
+	seedBboltForArchiveCLI(t, defaultDB)
+
+	// Shipped defaults use ~/.local/share/agentelegraph/... and must expand cleanly.
+	out, err := execArchiveCLI(t, "archive", "status", "--json")
+	if err != nil {
+		t.Fatalf("archive status with default tilde paths failed: %v", err)
+	}
+	var st archive.ArchiveStatus
+	if err := json.Unmarshal([]byte(out), &st); err != nil {
+		t.Fatalf("unmarshal status: %v\n%s", err, out)
+	}
+	if st.BboltPath != defaultDB {
+		t.Fatalf("BboltPath = %q, want %q", st.BboltPath, defaultDB)
+	}
+	if st.ArchiveDir != defaultArchive {
+		t.Fatalf("ArchiveDir = %q, want %q", st.ArchiveDir, defaultArchive)
+	}
+	if st.ActiveMessages != 4 {
+		t.Fatalf("ActiveMessages = %d, want 4", st.ActiveMessages)
+	}
+
+	// Explicit ~/ CLI overrides also expand cleanly on archive run.
+	customArchive := filepath.Join(homeDir, "custom-archive")
+	runOut, err := execArchiveCLI(
+		t, "archive", "run",
+		"--bbolt-path", "~/.local/share/agentelegraph/broker.bbolt",
+		"--archive-dir", "~/custom-archive",
+		"--json",
+	)
+	if err != nil {
+		t.Fatalf("archive run with tilde CLI flags failed: %v", err)
+	}
+	var rep archiveRunReport
+	if err := json.Unmarshal([]byte(runOut), &rep); err != nil {
+		t.Fatalf("unmarshal run report: %v\n%s", err, runOut)
+	}
+	if rep.ArchivedCount != 3 {
+		t.Fatalf("ArchivedCount = %d, want 3", rep.ArchivedCount)
+	}
+	if _, err := os.Stat(customArchive); err != nil {
+		t.Fatalf("expected expanded custom archive dir %q to exist: %v", customArchive, err)
+	}
+
+	// Explicit empty flags must fail cleanly rather than falling back silently.
+	for _, args := range [][]string{
+		{"archive", "status", "--config", ""},
+		{"archive", "status", "--system-config", ""},
+		{"archive", "status", "--bbolt-path", ""},
+		{"archive", "status", "--archive-dir", ""},
+	} {
+		if _, err := execArchiveCLI(t, args...); err == nil {
+			t.Fatalf("expected error for %v, got nil", args)
+		}
+	}
+}
+
+func TestServeEmptyConfigRejectedAndSlogLevelWiring(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv(config.SystemConfigEnvVar, "")
+
+	// Both `serve --config ""` and root `--config ""` must fail cleanly via ConfigPathPtr().
+	for _, args := range [][]string{
+		{"serve", "--config", ""},
+		{"serve", "--config", "   "},
+		{"--config", ""},
+	} {
+		if _, err := execArchiveCLI(t, args...); err == nil || !strings.Contains(err.Error(), "--config") {
+			t.Fatalf("expected --config error for %v, got %v", args, err)
+		}
+	}
+
+	// Verify ParseSlogLevel and NewTextLogger emit slog.Debug for debug/trace and suppress for info/warn/error.
+	cases := []struct {
+		level     config.LogLevel
+		wantDebug bool
+		wantTrace bool
+		wantInfo  bool
+		wantWarn  bool
+		wantErr   bool
+	}{
+		{level: config.LogLevelError, wantErr: true},
+		{level: config.LogLevelWarn, wantWarn: true, wantErr: true},
+		{level: config.LogLevelInfo, wantInfo: true, wantWarn: true, wantErr: true},
+		{level: config.LogLevelDebug, wantDebug: true, wantInfo: true, wantWarn: true, wantErr: true},
+		{level: config.LogLevelTrace, wantTrace: true, wantDebug: true, wantInfo: true, wantWarn: true, wantErr: true},
+	}
+
+	prevDefault := slog.Default()
+	defer slog.SetDefault(prevDefault)
+
+	ctx := context.Background()
+	for _, tc := range cases {
+		var buf bytes.Buffer
+		logger := server.NewTextLogger(&buf, tc.level)
+		slog.SetDefault(logger)
+
+		if got := slog.Default().Enabled(ctx, server.LevelTrace); got != tc.wantTrace {
+			t.Fatalf("level=%s trace enabled=%v, want %v", tc.level, got, tc.wantTrace)
+		}
+		if got := slog.Default().Enabled(ctx, slog.LevelDebug); got != tc.wantDebug {
+			t.Fatalf("level=%s debug enabled=%v, want %v", tc.level, got, tc.wantDebug)
+		}
+
+		slog.Debug("debug-sentinel")
+		slog.Info("info-sentinel")
+		slog.Warn("warn-sentinel")
+		slog.Error("error-sentinel")
+
+		out := buf.String()
+		if strings.Contains(out, "debug-sentinel") != tc.wantDebug {
+			t.Fatalf("level=%s debug emission mismatch: out=%q", tc.level, out)
+		}
+		if strings.Contains(out, "info-sentinel") != tc.wantInfo {
+			t.Fatalf("level=%s info emission mismatch: out=%q", tc.level, out)
+		}
+		if strings.Contains(out, "warn-sentinel") != tc.wantWarn {
+			t.Fatalf("level=%s warn emission mismatch: out=%q", tc.level, out)
+		}
+		if strings.Contains(out, "error-sentinel") != tc.wantErr {
+			t.Fatalf("level=%s error emission mismatch: out=%q", tc.level, out)
+		}
+	}
+
+	// Verify RunDaemonWithOptions configures slog.Default from cfg.Logging.Level when opts.Logger == nil.
+	effective, err := config.LoadShippedDefaults()
+	if err != nil {
+		t.Fatalf("LoadShippedDefaults: %v", err)
+	}
+	dir := t.TempDir()
+	cfg := effective.Config
+	cfg.Storage.BboltPath = filepath.Join(dir, "broker.bbolt")
+	cfg.Storage.Archive.Enabled = false
+	cfg.Logging.Level = config.LogLevelDebug
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	dCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	readyCh := make(chan struct{}, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- server.RunDaemonWithOptions(dCtx, cfg, server.DaemonOptions{
+			Listener: ln,
+			OnReady: func(net.Addr) {
+				readyCh <- struct{}{}
+			},
+		})
+	}()
+	select {
+	case <-readyCh:
+	case runErr := <-errCh:
+		t.Fatalf("RunDaemonWithOptions exited early: %v", runErr)
+	case <-time.After(10 * time.Second):
+		cancel()
+		t.Fatal("timed out waiting for RunDaemonWithOptions OnReady")
+	}
+	debugEnabled := slog.Default().Enabled(ctx, slog.LevelDebug)
+	cancel()
+	select {
+	case runErr := <-errCh:
+		if runErr != nil {
+			t.Fatalf("RunDaemonWithOptions shutdown error: %v", runErr)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for RunDaemonWithOptions shutdown")
+	}
+	if !debugEnabled {
+		t.Fatalf("expected slog.Default() to have Debug enabled when logging.level=debug")
+	}
+}
+
+func TestActivityDeterministicTieBreaking(t *testing.T) {
+	alice, _ := core.ParseSessionId("alice")
+	bob, _ := core.ParseSessionId("bob")
+	carol, _ := core.ParseSessionId("carol")
+	ts, _ := core.NewTimestampMs(1_700_000_000_000)
+	now, _ := core.NewTimestampMs(1_700_000_010_000)
+	alpha := "alpha"
+	beta := "beta"
+
+	makeRow := func(id int64, from, to core.SessionId, thr *string) query.MessageQueryRow {
+		mid, _ := core.NewMessageId(id)
+		return query.MessageQueryRow{
+			ID:          mid,
+			FromSession: from,
+			ToSession:   to,
+			ThreadID:    thr,
+			State:       core.DeliveryStatePending,
+			CreatedAt:   ts,
+			AckState:    core.AckStateUnacked,
+		}
+	}
+
+	rows := []query.MessageQueryRow{
+		makeRow(1, bob, alice, &alpha),
+		makeRow(2, alice, carol, &alpha),
+		makeRow(3, alice, bob, &beta),
+		makeRow(4, alice, bob, &alpha),
+		makeRow(5, alice, bob, nil),
+	}
+
+	st := core.NewBrokerState()
+	for _, r := range rows {
+		st.Messages[r.ID] = core.MessageRecord{
+			ID:          r.ID,
+			FromSession: r.FromSession,
+			ToSession:   r.ToSession,
+			ThreadID:    r.ThreadID,
+			Body:        "payload",
+			Status:      core.PendingStatus(),
+			CreatedAt:   r.CreatedAt,
+			AckState:    core.AckStateUnacked,
+		}
+	}
+
+	type wantKey struct {
+		from   string
+		to     string
+		thread string
+	}
+	want := []wantKey{
+		{from: "alice", to: "bob", thread: ""},
+		{from: "alice", to: "bob", thread: "alpha"},
+		{from: "alice", to: "bob", thread: "beta"},
+		{from: "alice", to: "carol", thread: "alpha"},
+		{from: "bob", to: "alice", thread: "alpha"},
+	}
+
+	assertOrder := func(label string, convs []query.ConversationActivityRow) {
+		t.Helper()
+		if len(convs) != len(want) {
+			t.Fatalf("%s: len=%d, want %d", label, len(convs), len(want))
+		}
+		for i, w := range want {
+			gotThr := ""
+			if convs[i].ThreadID != nil {
+				gotThr = *convs[i].ThreadID
+			}
+			if convs[i].FromSession.String() != w.from || convs[i].ToSession.String() != w.to || gotThr != w.thread {
+				t.Fatalf("%s[%d] = (%s -> %s, %q), want (%s -> %s, %q)",
+					label, i, convs[i].FromSession, convs[i].ToSession, gotThr, w.from, w.to, w.thread)
+			}
+		}
+	}
+
+	// Repeat across many runs to catch any Go map iteration nondeterminism.
+	aq := query.DefaultActivityQuery()
+	for range 25 {
+		assertOrder("projectActivitySnapshot", projectActivitySnapshot(rows, aq, now).Conversations)
+		assertOrder("EvaluateActivitySnapshot", query.EvaluateActivitySnapshot(st, aq, now, 300, nil).Conversations)
+	}
+}
+
+func TestUnreadNoBodyAndIncludeBodyFlags(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	var captured []query.Query
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/query" {
+			http.NotFound(w, r)
+			return
+		}
+		var q query.Query
+		if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		captured = append(captured, q)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(query.CommandEnvelope[query.QueryResponse]{
+			Data: query.QueryResponse{
+				View:     q.EffectiveView(),
+				Messages: []query.MessageQueryRow{},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	parsedURL, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("url.Parse: %v", err)
+	}
+	host := parsedURL.Hostname()
+	port := parsedURL.Port()
+
+	type flagCase struct {
+		label       string
+		args        []string
+		wantInclude bool
+	}
+	cases := []flagCase{
+		{
+			label:       "default metadata-only",
+			args:        []string{"unread", "--host", host, "--port", port, "--json"},
+			wantInclude: false,
+		},
+		{
+			label:       "explicit --no-body",
+			args:        []string{"unread", "--host", host, "--port", port, "--no-body", "--json"},
+			wantInclude: false,
+		},
+		{
+			label:       "explicit --no-body=false",
+			args:        []string{"unread", "--host", host, "--port", port, "--no-body=false", "--session-id", "alice", "--session-secret", "sec", "--json"},
+			wantInclude: true,
+		},
+		{
+			label:       "explicit --include-body",
+			args:        []string{"unread", "--host", host, "--port", port, "--include-body", "--session-id", "alice", "--session-secret", "sec", "--json"},
+			wantInclude: true,
+		},
+		{
+			label:       "explicit --include-body=false",
+			args:        []string{"unread", "--host", host, "--port", port, "--include-body=false", "--json"},
+			wantInclude: false,
+		},
+	}
+
+	for i, tc := range cases {
+		if _, err := execArchiveCLI(t, tc.args...); err != nil {
+			t.Fatalf("case %q failed: %v", tc.label, err)
+		}
+		if len(captured) != i+1 {
+			t.Fatalf("case %q: expected %d requests, got %d", tc.label, i+1, len(captured))
+		}
+		if got := captured[i].EffectiveIncludeBody(); got != tc.wantInclude {
+			t.Fatalf("case %q: EffectiveIncludeBody() = %v, want %v", tc.label, got, tc.wantInclude)
+		}
+	}
+
+	if _, err := execArchiveCLI(t, "unread", "--host", host, "--port", port, "--include-body", "--no-body"); err == nil {
+		t.Fatal("expected error combining --include-body and --no-body on unread")
 	}
 }

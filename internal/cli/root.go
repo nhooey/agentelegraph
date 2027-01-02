@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/signal"
 	"strings"
@@ -52,8 +53,7 @@ func ExitCode(err error) int {
 }
 
 // NewRootCmd constructs the complete `agentelegraph` Cobra command tree.
-// Additional subcommands (such as `archive`) can be attached via extraCmds.
-func NewRootCmd(extraCmds ...*cobra.Command) *cobra.Command {
+func NewRootCmd() *cobra.Command {
 	var rootOverrides ServeOverrides
 
 	rootCmd := &cobra.Command{
@@ -103,12 +103,8 @@ func NewRootCmd(extraCmds ...*cobra.Command) *cobra.Command {
 		newPreviewCmd(),
 		newSessionTitleCmd(),
 		newPushBridgeCmd(),
+		newArchiveCmd(),
 	)
-	for _, extra := range extraCmds {
-		if extra != nil {
-			rootCmd.AddCommand(extra)
-		}
-	}
 
 	return rootCmd
 }
@@ -128,15 +124,13 @@ func newServeCmd() *cobra.Command {
 }
 
 func runServe(parentCtx context.Context, overrides *ServeOverrides) error {
-	var cfgPath *string
-	if strings.TrimSpace(overrides.Config) != "" {
-		p := overrides.Config
-		cfgPath = &p
-	}
-	effective, err := config.LoadFromEnvironment(cfgPath, overrides.ToFlagOverrides())
+	effective, err := config.LoadFromEnvironment(overrides.ConfigPathPtr(), overrides.ToFlagOverrides())
 	if err != nil {
 		return fmt.Errorf("config error: %w", err)
 	}
+
+	logger := server.NewTextLogger(os.Stderr, effective.Config.Logging.Level)
+	slog.SetDefault(logger)
 
 	if parentCtx == nil {
 		parentCtx = context.Background()
@@ -146,14 +140,15 @@ func runServe(parentCtx context.Context, overrides *ServeOverrides) error {
 
 	return server.RunDaemonWithOptions(ctx, effective.Config, server.DaemonOptions{
 		Version: Version,
+		Logger:  logger,
 	})
 }
 
 // Execute runs the root CLI command against os.Args and returns any error.
-func Execute(extraCmds ...*cobra.Command) error {
+func Execute() error {
 	if handled, err := tryFastHookDispatch(os.Args[1:]); handled {
 		return err
 	}
-	root := NewRootCmd(extraCmds...)
+	root := NewRootCmd()
 	return root.Execute()
 }

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"os/exec"
 	"strconv"
 	"strings"
 	"time"
@@ -17,6 +16,7 @@ import (
 	"github.com/nhooey/agentelegraph/internal/config"
 	"github.com/nhooey/agentelegraph/internal/core/display"
 	"github.com/nhooey/agentelegraph/internal/core/harness"
+	"github.com/nhooey/agentelegraph/internal/mux"
 )
 
 const (
@@ -83,22 +83,10 @@ func CollectMuxPaneMetadataFromEnv() map[string]string {
 	return out
 }
 
-// SyncMuxTitleFromEnv best-effort updates the tmux window title when TMUX_PANE is set.
+// SyncMuxTitleFromEnv best-effort updates the multiplexer or terminal title
+// according to effective multiplexer configuration.
 func SyncMuxTitleFromEnv(title string) {
-	clean, ok := client.NonEmptyTrimmed(title)
-	if !ok {
-		return
-	}
-	pane := client.ReadNonEmptyEnv(client.EnvTmuxPane)
-	if pane == "" {
-		return
-	}
-	tmuxPath, err := exec.LookPath("tmux")
-	if err != nil {
-		return
-	}
-	cmd := exec.Command(tmuxPath, "rename-window", "-t", pane, clean)
-	_ = cmd.Run()
+	mux.SyncTitleFromEnv(title)
 }
 
 // HookDecisionKind classifies the outcome of a PreToolUse parity/patching hook.

@@ -418,6 +418,13 @@ func newUnreadCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			noBody := true
+			switch {
+			case cmd.Flags().Changed("include-body"):
+				noBody = !includeBody
+			case cmd.Flags().Changed("no-body"):
+				noBody = filter.NoBody
+			}
 			return runQueryCLI(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), &brokerArgs, queryCLIOptions{
 				View:           query.QueryViewMessages,
 				From:           from,
@@ -434,7 +441,7 @@ func newUnreadCmd() *cobra.Command {
 				CreatedBefore:  filter.CreatedBefore,
 				Sort:           filter.Sort,
 				Limit:          limitPtr,
-				NoBody:         !includeBody,
+				NoBody:         noBody,
 				IncludeArchive: includeArchivePtr,
 				SessionID:      auth.SessionID,
 				SessionSecret:  auth.SessionSecret,

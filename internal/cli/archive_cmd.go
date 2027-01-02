@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"encoding/json"
@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
-	"github.com/nhooey/agentelegraph/internal/cli"
 	"github.com/nhooey/agentelegraph/internal/config"
 	"github.com/nhooey/agentelegraph/internal/storage/archive"
 	"github.com/nhooey/agentelegraph/internal/storage/bbolt"
@@ -22,36 +22,59 @@ type archiveStorageFlags struct {
 	Config       string
 	BboltPath    string
 	ArchiveDir   string
+	flags        *pflag.FlagSet
 }
 
 func (f *archiveStorageFlags) addFlags(cmd *cobra.Command) {
-	cmd.Flags().StringVar(&f.SystemConfig, "system-config", "", "Path to an optional system YAML config file")
-	cmd.Flags().StringVar(&f.Config, "config", "", "Path to a sparse user YAML config file")
-	cmd.Flags().StringVar(&f.BboltPath, "bbolt-path", "", "Path to active broker.bbolt file (overrides storage.bbolt_path)")
-	cmd.Flags().StringVar(&f.ArchiveDir, "archive-dir", "", "Path to monthly archive directory (overrides storage.archive.dir)")
+	f.flags = cmd.Flags()
+	f.flags.StringVar(&f.SystemConfig, "system-config", "", "Path to an optional system YAML config file")
+	f.flags.StringVar(&f.Config, "config", "", "Path to a sparse user YAML config file")
+	f.flags.StringVar(&f.BboltPath, "bbolt-path", "", "Path to active broker.bbolt file (overrides storage.bbolt_path)")
+	f.flags.StringVar(&f.ArchiveDir, "archive-dir", "", "Path to monthly archive directory (overrides storage.archive.dir)")
+}
+
+func (f *archiveStorageFlags) flagChanged(name string) bool {
+	return f.flags != nil && f.flags.Changed(name)
 }
 
 func (f *archiveStorageFlags) resolveConfig() (config.EffectiveConfig, string, string, error) {
 	var cfgPath *string
-	if trimmed := strings.TrimSpace(f.Config); trimmed != "" {
-		cfgPath = &trimmed
+	if f.flagChanged("config") || strings.TrimSpace(f.Config) != "" {
+		p := f.Config
+		cfgPath = &p
 	}
 	var overrides config.FlagOverrides
-	if trimmed := strings.TrimSpace(f.SystemConfig); trimmed != "" {
-		overrides.SystemConfig = &trimmed
+	if f.flagChanged("system-config") || strings.TrimSpace(f.SystemConfig) != "" {
+		p := f.SystemConfig
+		overrides.SystemConfig = &p
 	}
 	effective, err := config.LoadFromEnvironment(cfgPath, overrides)
 	if err != nil {
 		return config.EffectiveConfig{}, "", "", fmt.Errorf("load configuration: %w", err)
 	}
 	bboltPath := effective.Config.Storage.BboltPath
-	if trimmed := strings.TrimSpace(f.BboltPath); trimmed != "" {
+	if f.flagChanged("bbolt-path") {
+		trimmed := strings.TrimSpace(f.BboltPath)
+		if trimmed == "" {
+			return config.EffectiveConfig{}, "", "", fmt.Errorf("--bbolt-path must not be empty")
+		}
+		bboltPath = trimmed
+	} else if trimmed := strings.TrimSpace(f.BboltPath); trimmed != "" {
 		bboltPath = trimmed
 	}
 	archiveDir := effective.Config.Storage.Archive.Dir
-	if trimmed := strings.TrimSpace(f.ArchiveDir); trimmed != "" {
+	if f.flagChanged("archive-dir") {
+		trimmed := strings.TrimSpace(f.ArchiveDir)
+		if trimmed == "" {
+			return config.EffectiveConfig{}, "", "", fmt.Errorf("--archive-dir must not be empty")
+		}
+		archiveDir = trimmed
+	} else if trimmed := strings.TrimSpace(f.ArchiveDir); trimmed != "" {
 		archiveDir = trimmed
 	}
+	homeDir, _ := os.UserHomeDir()
+	bboltPath = config.ExpandTildePath(bboltPath, homeDir)
+	archiveDir = config.ExpandTildePath(archiveDir, homeDir)
 	return effective, bboltPath, archiveDir, nil
 }
 
@@ -387,7 +410,7 @@ func newArchivePurgeCmd() *cobra.Command {
 }
 
 func parseArchiveTimestamp(raw, flagName string) (time.Time, error) {
-	ts, err := cli.ParseTimestampMs(raw, flagName)
+	ts, err := ParseTimestampMs(raw, flagName)
 	if err != nil {
 		return time.Time{}, err
 	}

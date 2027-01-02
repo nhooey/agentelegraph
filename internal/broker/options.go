@@ -27,26 +27,14 @@ func DisplayFormatFromConfig(cfg config.DisplayConfig) display.DisplayFormat {
 	if cfg.UnreadAlertPrefix != "" {
 		out.UnreadAlertPrefix = cfg.UnreadAlertPrefix
 	}
-	if cfg.SessionEmoji != "" {
-		out.SessionEmoji = cfg.SessionEmoji
-	}
-	if cfg.ThreadEmoji != "" {
-		out.ThreadEmoji = cfg.ThreadEmoji
-	}
-	if cfg.SequenceEmoji != "" {
-		out.SequenceEmoji = cfg.SequenceEmoji
-	}
-	if cfg.FieldConnector != "" {
-		out.FieldConnector = cfg.FieldConnector
-	}
-	if cfg.GroupSeparator != "" {
-		out.GroupSeparator = cfg.GroupSeparator
-	}
+	out.SessionEmoji = cfg.SessionEmoji
+	out.ThreadEmoji = cfg.ThreadEmoji
+	out.SequenceEmoji = cfg.SequenceEmoji
+	out.FieldConnector = cfg.FieldConnector
+	out.GroupSeparator = cfg.GroupSeparator
 	out.QuoteThread = cfg.QuoteThread
 	out.UnderlineHeaders = cfg.UnderlineHeaders
-	if cfg.UnderlineChar != "" {
-		out.UnderlineChar = cfg.UnderlineChar
-	}
+	out.UnderlineChar = cfg.UnderlineChar
 	out.FrameBody = cfg.FrameBody
 	if cfg.RuleMaxWidth > 0 {
 		out.RuleMaxWidth = cfg.RuleMaxWidth

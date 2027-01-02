@@ -2,6 +2,7 @@ package query
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/nhooey/agentelegraph/internal/core"
 	"github.com/nhooey/agentelegraph/internal/core/alerts"
@@ -104,6 +105,31 @@ type convAcc struct {
 	latestMessageID core.MessageId
 }
 
+// CompareConversationActivityRows defines a deterministic total ordering for active
+// conversation rows: most recent activity first, breaking equal-timestamp ties by
+// from_session, to_session, and thread_id ascending (unthreaded before threaded).
+func CompareConversationActivityRows(a, b ConversationActivityRow) int {
+	if c := cmpInt64Desc(a.LastActivityAt.Int64(), b.LastActivityAt.Int64()); c != 0 {
+		return c
+	}
+	if c := strings.Compare(a.FromSession.String(), b.FromSession.String()); c != 0 {
+		return c
+	}
+	if c := strings.Compare(a.ToSession.String(), b.ToSession.String()); c != 0 {
+		return c
+	}
+	switch {
+	case a.ThreadID == nil && b.ThreadID == nil:
+		return 0
+	case a.ThreadID == nil:
+		return -1
+	case b.ThreadID == nil:
+		return 1
+	default:
+		return strings.Compare(*a.ThreadID, *b.ThreadID)
+	}
+}
+
 // EvaluateActivitySnapshot purely projects a strictly metadata-only ActivitySnapshot from state.
 func EvaluateActivitySnapshot(
 	state core.BrokerState,
@@ -150,37 +176,21 @@ func EvaluateActivitySnapshot(
 			}
 		}
 
-		type sortableConv struct {
-			latestID core.MessageId
-			row      ConversationActivityRow
-		}
-		sortable := make([]sortableConv, 0, len(groups))
+		conversations = make([]ConversationActivityRow, 0, len(groups))
 		for _, acc := range groups {
-			sortable = append(sortable, sortableConv{
-				latestID: acc.latestMessageID,
-				row: ConversationActivityRow{
-					FromSession:    acc.from,
-					ToSession:      acc.to,
-					ThreadID:       acc.threadID,
-					MessageCount:   acc.messageCount,
-					LatestStatus:   acc.latestStatus,
-					LastActivityAt: acc.lastActivityAt,
-					IdleMs:         core.ElapsedMsSince(now, acc.lastActivityAt),
-				},
+			conversations = append(conversations, ConversationActivityRow{
+				FromSession:    acc.from,
+				ToSession:      acc.to,
+				ThreadID:       acc.threadID,
+				MessageCount:   acc.messageCount,
+				LatestStatus:   acc.latestStatus,
+				LastActivityAt: acc.lastActivityAt,
+				IdleMs:         core.ElapsedMsSince(now, acc.lastActivityAt),
 			})
 		}
-		slices.SortFunc(sortable, func(a, b sortableConv) int {
-			if c := cmpInt64Desc(a.row.LastActivityAt.Int64(), b.row.LastActivityAt.Int64()); c != 0 {
-				return c
-			}
-			return cmpInt64Desc(a.latestID.Int64(), b.latestID.Int64())
-		})
-		if len(sortable) > limit {
-			sortable = sortable[:limit]
-		}
-		conversations = make([]ConversationActivityRow, len(sortable))
-		for i, s := range sortable {
-			conversations[i] = s.row
+		slices.SortFunc(conversations, CompareConversationActivityRows)
+		if len(conversations) > limit {
+			conversations = conversations[:limit]
 		}
 	}
 

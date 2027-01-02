@@ -153,23 +153,7 @@ func TestExitBannerAndPromptReadyWatchers(t *testing.T) {
 	}
 }
 
-func TestMuxTitlePlanAndDirectLaunchSpec(t *testing.T) {
-	// Tmux preferred over OSC 2 with -- separator.
-	act := PlanMuxTitleSync("-t injected", MuxEnv{Tmux: "/tmp/tmux", TmuxPane: "%7"}, DefaultMuxTitleOptions())
-	if act == nil || act.Kind != MuxTitleActionRunCommands || len(act.Commands) != 1 {
-		t.Fatalf("unexpected tmux action: %+v", act)
-	}
-	wantArgs := []string{"rename-window", "-t", "%7", "--", "-t injected"}
-	if !slices.Equal(act.Commands[0].Args, wantArgs) {
-		t.Fatalf("tmux args = %v, want %v", act.Commands[0].Args, wantArgs)
-	}
-
-	// Standalone OSC 2 strips control chars.
-	osc := PlanMuxTitleSync("bad\x1b]0;inj\x07title", MuxEnv{}, DefaultMuxTitleOptions())
-	if osc == nil || osc.Kind != MuxTitleActionWriteOSC2 || osc.OSC2 != "\x1b]2;bad]0;injtitle\x07" {
-		t.Fatalf("unexpected OSC2 action: %+v", osc)
-	}
-
+func TestBuildLaunchSpecAndDirectLaunchSpec(t *testing.T) {
 	// BuildLaunchSpec + TakeAgyInteractivePrompt
 	spec := BuildLaunchSpec(harness.HarnessAntigravity, "my-agy", "/tmp/my-repo", core.RegisterModeListen, nil, "/opt/my wrappers/agy")
 	stripped, prompt, ok := spec.TakeAgyInteractivePrompt()

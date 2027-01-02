@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -31,7 +32,39 @@ import (
 const (
 	defaultSessionPruneInterval   = 60 * time.Second
 	defaultMaxDetachedMCPSessions = 1024
+
+	// LevelTrace is the slog.Level used for logging.level == "trace".
+	LevelTrace = slog.LevelDebug - 4
 )
+
+var slogLevels = map[config.LogLevel]slog.Level{
+	config.LogLevelError: slog.LevelError,
+	config.LogLevelWarn:  slog.LevelWarn,
+	config.LogLevelInfo:  slog.LevelInfo,
+	config.LogLevelDebug: slog.LevelDebug,
+	config.LogLevelTrace: LevelTrace,
+}
+
+// ParseSlogLevel maps a configured config.LogLevel to a Go log/slog level,
+// defaulting to slog.LevelInfo for empty or unrecognized values.
+func ParseSlogLevel(level config.LogLevel) slog.Level {
+	normalized := config.LogLevel(strings.ToLower(strings.TrimSpace(string(level))))
+	if mapped, ok := slogLevels[normalized]; ok {
+		return mapped
+	}
+	return slog.LevelInfo
+}
+
+// NewTextLogger constructs a text slog.Logger writing to w filtered at level.
+// When w is nil, os.Stderr is used.
+func NewTextLogger(w io.Writer, level config.LogLevel) *slog.Logger {
+	if w == nil {
+		w = os.Stderr
+	}
+	return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{
+		Level: ParseSlogLevel(level),
+	}))
+}
 
 // BackgroundTask is a named, context-scoped daemon goroutine supervised by RunDaemonWithOptions.
 // Tasks start in slice order and drain in reverse (LIFO) order during graceful shutdown.
@@ -72,7 +105,8 @@ func RunDaemonWithOptions(ctx context.Context, cfg config.AppConfig, opts Daemon
 	}
 	logger := opts.Logger
 	if logger == nil {
-		logger = slog.Default()
+		logger = NewTextLogger(os.Stderr, cfg.Logging.Level)
+		slog.SetDefault(logger)
 	}
 	homeDir, _ := os.UserHomeDir()
 

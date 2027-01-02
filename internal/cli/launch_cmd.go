@@ -4,11 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"net/netip"
 	"os"
 	"os/exec"
-	"strconv"
 	"strings"
 	"time"
 
@@ -21,6 +19,7 @@ import (
 	"github.com/nhooey/agentelegraph/internal/core/harness"
 	"github.com/nhooey/agentelegraph/internal/hooks"
 	"github.com/nhooey/agentelegraph/internal/launch"
+	"github.com/nhooey/agentelegraph/internal/mux"
 )
 
 const exitSIGINT = 130
@@ -258,7 +257,7 @@ func runLaunch(cmd *cobra.Command, req launchRequest) error {
 
 	launchSessionName, _ := spec.EnvValue(launch.EnvLaunchName)
 	if launchSessionName != "" {
-		launch.SyncMuxTitle(launchSessionName, launch.MuxTitleOptionsFromConfig(effective.Config.Multiplexer))
+		mux.SyncTitleFromConfig(launchSessionName, effective.Config.Multiplexer)
 	}
 
 	if timingDir := hooks.DefaultRegisterTimingDir(); timingDir != "" {
@@ -472,6 +471,3 @@ func preRegisterHarnessSession(
 	}
 	return true
 }
-
-var _ = net.JoinHostPort
-var _ = strconv.Itoa
