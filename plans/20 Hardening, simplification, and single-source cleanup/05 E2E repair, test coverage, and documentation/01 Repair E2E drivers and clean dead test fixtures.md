@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - hooks-state-client-credentials-and-setup-hardening
 touches:
@@ -12,6 +12,7 @@ touches:
   - docs/assets/banner.jpg
   - internal/launch/pty_test.go
   - internal/workarounds/runtime.go
+  - internal/workarounds/runtime_test.go
   - internal/workarounds/scripts/
   - nix/nspawn/federation-nodes.nix
 observed-commit: d4dd0e8

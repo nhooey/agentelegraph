@@ -2,6 +2,8 @@ package muxe2e
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -17,6 +19,7 @@ import (
 
 	"github.com/nhooey/agentelegraph"
 	"github.com/nhooey/agentelegraph/internal/client"
+	"github.com/nhooey/agentelegraph/internal/core"
 	"github.com/nhooey/agentelegraph/internal/core/harness"
 	"github.com/nhooey/agentelegraph/internal/protocol"
 	"github.com/nhooey/agentelegraph/internal/setup"
@@ -123,6 +126,22 @@ func pickEphemeralLoopbackPort() (uint16, error) {
 	return uint16(addr.Port), nil
 }
 
+func ensureBrokerAdminToken(runDir string) (string, error) {
+	tokenPath := BrokerAdminTokenPath(runDir)
+	if _, ok := ReadBrokerAdminToken(runDir); ok {
+		return tokenPath, nil
+	}
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", RuntimeErr("generate broker admin token: %v", err)
+	}
+	token := hex.EncodeToString(raw[:]) + "\n"
+	if err := os.WriteFile(tokenPath, []byte(token), 0o600); err != nil {
+		return "", RuntimeErr("write %s: %v", tokenPath, err)
+	}
+	return tokenPath, nil
+}
+
 func opEnsureWorkspace(cfg *RunConfig, desired DesiredSpec, brokerBinPath string) error {
 	if err := os.MkdirAll(cfg.RunDir, 0o700); err != nil {
 		return RuntimeErr("create run_dir %s: %v", cfg.RunDir, err)
@@ -154,6 +173,9 @@ func opEnsureWorkspace(cfg *RunConfig, desired DesiredSpec, brokerBinPath string
 			return RuntimeErr("write broker.port: %v", err)
 		}
 	}
+	if _, err := ensureBrokerAdminToken(cfg.RunDir); err != nil {
+		return err
+	}
 	desiredJSON, err := ToPrettyJSON(desired)
 	if err != nil {
 		return err
@@ -170,6 +192,10 @@ func OpEnsurePaneBroker(cfg *RunConfig, desired DesiredSpec) error {
 	if !ok {
 		return RuntimeErr("broker.port missing")
 	}
+	adminTokenPath, err := ensureBrokerAdminToken(cfg.RunDir)
+	if err != nil {
+		return err
+	}
 	driverExe, err := os.Executable()
 	if err != nil {
 		return RuntimeErr("resolve current executable: %v", err)
@@ -182,6 +208,8 @@ func OpEnsurePaneBroker(cfg *RunConfig, desired DesiredSpec) error {
 		"--work-dir", desired.Broker.WorkDir,
 		"--env", "AGENTELEGRAPH_REGISTER_TIMING_DIR=" + timingDir,
 		"--env", "AGENTELEGRAPH__STORAGE__BBOLT_PATH=" + desired.BboltPath,
+		"--env", "AGENTELEGRAPH__SERVER__ADMIN_TOKEN_ENV=null",
+		"--env", "AGENTELEGRAPH__SERVER__ADMIN_TOKEN_FILE=" + adminTokenPath,
 		"--",
 		desired.Broker.LauncherPath,
 		"serve",
@@ -484,19 +512,12 @@ func stageLivePeerFiles(cfg *RunConfig, peer DesiredPeerSpec, h harness.Harness,
 		return writeFile(filepath.Join(root, "skills", "agentelegraph", "SKILL.md"), skillMD)
 
 	case harness.HarnessOpenCode:
-		ocCfg, err := ToPrettyJSON(map[string]any{
-			"mcp": map[string]any{
-				"agentelegraph": map[string]any{
-					"type":    "remote",
-					"url":     mcpURL,
-					"enabled": true,
-				},
-			},
-		})
+		ocPath := filepath.Join(cfg.RunDir, "config", "opencode-"+peer.Role+".json")
+		ocCfg, err := setup.MergeOpenCodeMCPConfig(ocPath, nil, brokerBin, mcpURL, "", mode)
 		if err != nil {
-			return err
+			return RuntimeErr("render opencode config: %v", err)
 		}
-		if err := writeFile(filepath.Join(cfg.RunDir, "config", "opencode-"+peer.Role+".json"), ocCfg); err != nil {
+		if err := writeFile(ocPath, ocCfg); err != nil {
 			return err
 		}
 		script, err := readEmbeddedAsset("plugins/opencode/agentelegraph.ts")
@@ -603,8 +624,21 @@ func BuildPeerCommand(cfg *RunConfig, peer DesiredPeerSpec, brokerBin string, po
 		if resume {
 			return nil, RuntimeErr("codex CLI does not support --continue resume flag")
 		}
-		quotedURL, _ := json.Marshal(mcpURL)
-		trailingArgs = []string{"--dangerously-bypass-approvals-and-sandbox", "-c", "mcp_servers.agentelegraph.url=" + string(quotedURL)}
+		if cfg.Transport == TransportDirectHTTP {
+			quotedURL, _ := json.Marshal(mcpURL)
+			trailingArgs = []string{
+				"--dangerously-bypass-approvals-and-sandbox",
+				"-c", "mcp_servers.agentelegraph.url=" + string(quotedURL),
+			}
+		} else {
+			quotedBin, _ := json.Marshal(brokerBin)
+			quotedArgs, _ := json.Marshal(setup.ProxyArgsForBrokerURL(mcpURL))
+			trailingArgs = []string{
+				"--dangerously-bypass-approvals-and-sandbox",
+				"-c", "mcp_servers.agentelegraph.command=" + string(quotedBin),
+				"-c", "mcp_servers.agentelegraph.args=" + string(quotedArgs),
+			}
+		}
 	case harness.HarnessGrok:
 		trailingArgs = []string{"--always-approve"}
 		if resume {
@@ -971,14 +1005,41 @@ func findPeer(peers []DesiredPeerSpec, role string) (DesiredPeerSpec, bool) {
 	return DesiredPeerSpec{}, false
 }
 
+func cancelRunWaiters(ctx context.Context, cfg *RunConfig, c *client.BrokerClient) bool {
+	if adminToken, ok := ReadBrokerAdminToken(cfg.RunDir); ok {
+		if resp, err := c.CancelWaitersWithAuth(ctx, protocol.CancelTarget{Kind: protocol.CancelTargetAll}, "", adminToken); err == nil && resp.IsSuccess() {
+			return true
+		}
+	}
+	creds := loadAllPeerCredentials(cfg.RunDir)
+	if len(creds) == 0 {
+		return false
+	}
+	attempted := false
+	allOK := true
+	for _, cred := range creds {
+		sid, err := core.ParseSessionId(cred.SessionID)
+		if err != nil {
+			continue
+		}
+		attempted = true
+		resp, err := c.CancelWaitersWithAuth(ctx, protocol.CancelTarget{
+			Kind:      protocol.CancelTargetSession,
+			SessionID: sid,
+		}, cred.SessionSecret, "")
+		if err != nil || !resp.IsSuccess() {
+			allOK = false
+		}
+	}
+	return attempted && allOK
+}
+
 // ExecuteTeardown cancels waiters, stops run-owned PIDs, tears down tmux, and removes run_dir unless --keep-temp.
 func ExecuteTeardown(ctx context.Context, cfg *RunConfig) (TeardownReport, error) {
 	waitersCancelled := false
 	if port, ok := ReadBrokerPort(cfg.RunDir); ok {
 		c := client.FromBaseURL(fmt.Sprintf("http://127.0.0.1:%d", port), 2*time.Second)
-		if resp, err := c.CancelWaitersWithAuth(ctx, protocol.CancelTarget{Kind: protocol.CancelTargetAll}, "", ""); err == nil && resp.IsSuccess() {
-			waitersCancelled = true
-		}
+		waitersCancelled = cancelRunWaiters(ctx, cfg, c)
 	}
 
 	pidsDir := filepath.Join(cfg.RunDir, "pids")

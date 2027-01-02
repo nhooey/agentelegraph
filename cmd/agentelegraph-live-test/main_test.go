@@ -5,10 +5,23 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/nhooey/agentelegraph/internal/broker"
+	"github.com/nhooey/agentelegraph/internal/client"
+	"github.com/nhooey/agentelegraph/internal/config"
+	"github.com/nhooey/agentelegraph/internal/core"
 	"github.com/nhooey/agentelegraph/internal/core/harness"
+	"github.com/nhooey/agentelegraph/internal/core/query"
+	"github.com/nhooey/agentelegraph/internal/server"
+	"github.com/nhooey/agentelegraph/internal/storage"
 )
 
 func intPtr(v int) *int       { return &v }
@@ -182,7 +195,7 @@ func TestContinueResumeTableAndCLIFlags(t *testing.T) {
 	}
 }
 
-func TestHeadlessAgyMCPConfigAndProtocolPrompts(t *testing.T) {
+func TestHeadlessAgyMCPConfigAndPrompts(t *testing.T) {
 	cfg := BuildHeadlessAgyMCPConfig("http://127.0.0.1:7337/mcp")
 	servers := cfg["mcpServers"].(map[string]any)
 	broker := servers["broker"].(map[string]any)
@@ -197,11 +210,187 @@ func TestHeadlessAgyMCPConfigAndProtocolPrompts(t *testing.T) {
 		}
 	}
 
-	for _, sc := range []ProtocolScenario{ScenarioAck, ScenarioRevoke, ScenarioToFilter, ScenarioWaitReplySeconds, ScenarioRequireAck} {
-		p := buildProtocolScenarioPrompt(sc, harness.HarnessClaudeCode, harness.HarnessCodex, "/tmp/ws", "nonce-1", 45)
-		if !strings.Contains(p, "`register`") {
-			t.Fatalf("scenario %s missing register step", sc)
+	relay := buildRelayPrompt(harness.HarnessAntigravity, harness.HarnessCodex, "sec-agy", "/tmp/ws", 45)
+	if !strings.Contains(relay, `session_secret="sec-agy"`) {
+		t.Fatalf("relay prompt missing session_secret: %s", relay)
+	}
+	initP := buildInitiatorPrompt(
+		harness.HarnessClaudeCode,
+		harness.HarnessAntigravity,
+		[]harness.Harness{harness.HarnessClaudeCode, harness.HarnessAntigravity},
+		"sec-claude", "relay-1234", "/tmp/ws", 45,
+	)
+	if !strings.Contains(initP, `session_secret="sec-claude"`) {
+		t.Fatalf("initiator prompt missing session_secret: %s", initP)
+	}
+	cont := buildContinuePrompt(harness.HarnessClaudeCode, "sec-claude", "/tmp/ws", "relay-1234-cont")
+	if !strings.Contains(cont, `session_secret="sec-claude"`) {
+		t.Fatalf("continue prompt missing session_secret: %s", cont)
+	}
+}
+
+type statusCaptureWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusCaptureWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func TestReadBrokerTelemetryAuthenticatesBodyQueriesWithout401(t *testing.T) {
+	root := t.TempDir()
+	dbPath := filepath.Join(root, "broker.bbolt")
+	sessionSecrets := map[string]string{
+		"claude-test": "live-sec-claude-001",
+		"agy-test":    "live-sec-agy-002",
+		"codex-test":  "live-sec-codex-003",
+	}
+
+	cfgPath, err := writeLiveTestBrokerConfig(root, dbPath, sessionSecrets)
+	if err != nil {
+		t.Fatalf("writeLiveTestBrokerConfig: %v", err)
+	}
+	rawCfg, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read broker.yaml: %v", err)
+	}
+	eff, err := config.LoadConfig(&config.NamedYAML{Label: cfgPath, YAML: string(rawCfg)}, nil, config.FlagOverrides{})
+	if err != nil {
+		t.Fatalf("config.LoadConfig: %v", err)
+	}
+	if eff.Config.Storage.BboltPath != dbPath {
+		t.Fatalf("Storage.BboltPath = %q, want %q", eff.Config.Storage.BboltPath, dbPath)
+	}
+	resolvedIDs, err := broker.ResolveStaticIdentities(eff.Config.Sessions.Identities, root)
+	if err != nil {
+		t.Fatalf("ResolveStaticIdentities: %v", err)
+	}
+
+	opts := broker.DefaultBrokerOptions()
+	opts.StaticIdentities = resolvedIDs
+	svc := broker.NewBrokerService(storage.NewInMemoryStore(), opts)
+	eff.Config.Server.Host = "127.0.0.1"
+	eff.Config.Server.Port = 0
+	router := server.NewRouter(svc, eff.Config, server.RouterOptions{})
+	t.Cleanup(func() {
+		router.Close()
+		_ = svc.Shutdown(context.Background())
+	})
+
+	var unauthorizedCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+		router.ServeHTTP(cw, r)
+		if cw.status == http.StatusUnauthorized {
+			unauthorizedCount.Add(1)
 		}
+	}))
+	defer srv.Close()
+
+	bc := client.FromBaseURL(srv.URL, 5*time.Second)
+	ctx := context.Background()
+
+	// Sanity check: an unauthenticated IncludeBody:true query must fail with HTTP 401.
+	incBody := true
+	unauthResp, err := bc.Query(ctx, query.Query{View: query.QueryViewMessages, IncludeBody: &incBody})
+	if err != nil {
+		t.Fatalf("unauthenticated Query error: %v", err)
+	}
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated IncludeBody query status = %d, want 401", unauthResp.StatusCode)
+	}
+	unauthorizedCount.Store(0)
+
+	order := []harness.Harness{harness.HarnessClaudeCode, harness.HarnessAntigravity, harness.HarnessCodex}
+	for _, h := range order {
+		adapter, _ := harness.Lookup(h)
+		sid := testSessionID(h)
+		sec := sessionSecrets[sid]
+		regResp, regErr := bc.RegisterSession(ctx, broker.RegisterParams{
+			SessionID:     sPtr(sid),
+			SessionSecret: sPtr(sec),
+			Vendor:        adapter.CanonicalVendorLabel,
+			Workspace:     root,
+		})
+		if regErr != nil || !regResp.IsSuccess() {
+			t.Fatalf("register %s failed: err=%v status=%d", sid, regErr, regResp.StatusCode)
+		}
+	}
+
+	const nonce = "relay-auth1234"
+	hops := []struct {
+		from string
+		to   string
+		body string
+	}{
+		{"claude-test", "agy-test", "RELAY " + nonce + ": claude-test"},
+		{"agy-test", "codex-test", "RELAY " + nonce + ": claude-test -> agy-test"},
+		{"codex-test", "claude-test", "RELAY " + nonce + ": claude-test -> agy-test -> codex-test"},
+	}
+	zeroTimeout := int64(0)
+	for _, hop := range hops {
+		fromSec := sessionSecrets[hop.from]
+		toSec := sessionSecrets[hop.to]
+		sendResp, sendErr := bc.SendMessage(ctx, broker.SendMessageParams{
+			FromSession:   sPtr(hop.from),
+			SessionSecret: sPtr(fromSec),
+			ToSession:     sPtr(hop.to),
+			Body:          hop.body,
+		})
+		if sendErr != nil || !sendResp.IsSuccess() {
+			t.Fatalf("send %s->%s failed: err=%v status=%d", hop.from, hop.to, sendErr, sendResp.StatusCode)
+		}
+		waitResp, waitErr := bc.WaitForMessage(ctx, broker.WaitForMessageParams{
+			SessionID:      sPtr(hop.to),
+			SessionSecret:  sPtr(toSec),
+			TimeoutSeconds: &zeroTimeout,
+		})
+		if waitErr != nil || !waitResp.IsSuccess() || len(waitResp.Data.Data.Messages) != 1 {
+			t.Fatalf("wait %s failed: err=%v status=%d", hop.to, waitErr, waitResp.StatusCode)
+		}
+	}
+
+	postSessions, err := readBrokerSessions(ctx, bc)
+	if err != nil {
+		t.Fatalf("readBrokerSessions: %v", err)
+	}
+	if len(postSessions) != 3 {
+		t.Fatalf("readBrokerSessions len = %d, want 3", len(postSessions))
+	}
+
+	sessions, messages, err := readBrokerTelemetry(ctx, bc, sessionSecrets)
+	if err != nil {
+		t.Fatalf("readBrokerTelemetry: %v", err)
+	}
+	if got := unauthorizedCount.Load(); got != 0 {
+		t.Fatalf("observed %d HTTP 401 responses during authenticated telemetry queries, want 0", got)
+	}
+	if len(sessions) != 3 || len(messages) != 3 {
+		t.Fatalf("got %d sessions and %d messages, want 3 and 3", len(sessions), len(messages))
+	}
+	for i, hop := range hops {
+		if messages[i].FromSession != hop.from || messages[i].ToSession != hop.to || messages[i].Body != hop.body {
+			t.Fatalf("messages[%d] = %+v, want %s->%s %q", i, messages[i], hop.from, hop.to, hop.body)
+		}
+		if messages[i].DeliveryState != string(core.DeliveryStateDelivered) {
+			t.Fatalf("messages[%d].DeliveryState = %q, want delivered", i, messages[i].DeliveryState)
+		}
+	}
+
+	report, err := BuildBenchmarkReport(BenchmarkInputs{
+		Nonce:       nonce,
+		AgentsOrder: order,
+		RunOutputs:  sampleRunOutputs(),
+		Sessions:    sessions,
+		Messages:    messages,
+	})
+	if err != nil {
+		t.Fatalf("BuildBenchmarkReport from authenticated telemetry: %v", err)
+	}
+	if len(report.Hops) != 3 {
+		t.Fatalf("report.Hops len = %d, want 3", len(report.Hops))
 	}
 }
 

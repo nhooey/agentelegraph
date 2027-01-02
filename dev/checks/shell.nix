@@ -5,14 +5,13 @@
 }:
 let
   shellcheckScripts = [
-    ../../tests/fixtures/launch/launch_path_trap.sh
     ../../tests/fixtures/launch/launch_target_ok.sh
     ../../tests/fixtures/launch/launch_healthy_ok.sh
-    ../../tests/fixtures/launch/stalled_broker.sh
-    ../../tests/fixtures/agy/mock_agentapi.sh
-    ../../tests/fixtures/agy/mock_agy_exit_hang.sh
-    ../../tests/fixtures/agy/mock_agy_mcp_ready.sh
-    ../../tests/fixtures/agy/mock_agy_tmux_exit_hang.sh
+    ../../tests/fixtures/launch/pty_exit_banner_hang.sh
+    ../../tests/fixtures/launch/pty_prompt_ready.sh
+    ../../internal/workarounds/scripts/record-env.sh
+    ../../internal/workarounds/scripts/mutate-input.sh
+    ../../internal/workarounds/scripts/pre-invocation-hook.sh
     ../../tools/check-go-sdk-session-store-canary.sh
   ];
 in
