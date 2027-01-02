@@ -218,9 +218,15 @@ func (s *BboltStore) IngestFederatedMessage(input storage.IngestFederatedMessage
 func (s *BboltStore) ApplyFederatedDeliveryReceipt(input storage.ApplyFederatedDeliveryReceiptInput) (storage.FederatedStateOutcome, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := storage.ValidateFederatedRemoteNodeRequired(input.RemoteNode); err != nil {
+		return storage.FederatedStateOutcome{}, err
+	}
 	existing, found := findMessageByOriginEnvelope(s.state, input.OriginNode, input.EnvelopeID)
 	if !found {
 		return storage.FederatedStateOutcome{Status: storage.FederatedStateNotFound}, nil
+	}
+	if err := storage.ValidateFederatedRemoteNode(existing, input.RemoteNode); err != nil {
+		return storage.FederatedStateOutcome{}, err
 	}
 	if existing.Status.IsDelivered() {
 		cp := existing.Clone()
@@ -251,14 +257,21 @@ func (s *BboltStore) ApplyFederatedDeliveryReceipt(input storage.ApplyFederatedD
 func (s *BboltStore) ApplyFederatedAck(input storage.ApplyFederatedAckInput) (storage.FederatedStateOutcome, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	ackNote, err := core.ValidateAckNote(input.AckNote)
-	if err != nil {
-		return storage.FederatedStateOutcome{}, storage.NewDomainError(err)
+	if err := storage.ValidateFederatedRemoteNodeRequired(input.RemoteNode); err != nil {
+		return storage.FederatedStateOutcome{}, err
 	}
 	existing, found := findMessageByOriginEnvelope(s.state, input.OriginNode, input.EnvelopeID)
 	if !found {
 		return storage.FederatedStateOutcome{Status: storage.FederatedStateNotFound}, nil
 	}
+	if err := storage.ValidateFederatedRemoteNode(existing, input.RemoteNode); err != nil {
+		return storage.FederatedStateOutcome{}, err
+	}
+	ackNote, err := core.ValidateAckNote(input.AckNote)
+	if err != nil {
+		return storage.FederatedStateOutcome{}, storage.NewDomainError(err)
+	}
+	prevAckState := existing.AckState
 
 	deliveredStatus := existing.Status
 	attempts := existing.DeliveryAttempts
@@ -318,7 +331,11 @@ func (s *BboltStore) ApplyFederatedAck(input storage.ApplyFederatedAckInput) (st
 		return storage.FederatedStateOutcome{}, err
 	}
 	s.state = next
-	return storage.FederatedStateOutcome{Status: storage.FederatedStateApplied, Message: &updated}, nil
+	return storage.FederatedStateOutcome{
+		Status:           storage.FederatedStateApplied,
+		Message:          &updated,
+		PreviousAckState: prevAckState,
+	}, nil
 }
 
 func (s *BboltStore) ApplyFederatedRevoke(input storage.ApplyFederatedRevokeInput) (storage.FederatedStateOutcome, error) {

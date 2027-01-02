@@ -87,6 +87,13 @@ type FederationTransport interface {
 	Status() FederationStatus
 }
 
+// idempotentMessagePublisher is optionally implemented by FederationTransport backends
+// that can atomically deduplicate outbound outbox publishes and report whether a new
+// outbox entry was enqueued.
+type idempotentMessagePublisher interface {
+	PublishMessageIdempotent(ctx context.Context, msg OutboundFederatedMessage) (bool, error)
+}
+
 // IngestFederatedMessageParams carries a validated inbound federated message to BrokerService.
 type IngestFederatedMessageParams struct {
 	OriginNode        core.NodeId
@@ -339,12 +346,16 @@ func (s *BrokerService) ApplyFederatedAck(
 		return storage.FederatedStateOutcome{}, wrapError(err)
 	}
 	if res.Status == storage.FederatedStateApplied && res.Message != nil {
+		prevAckState := res.PreviousAckState
+		if prevAckState == "" {
+			prevAckState = core.AckStateUnacked
+		}
 		ackEnv, ackErr := s.eventBuilder.AckUpdated(eventlog.AckUpdatedInput{
 			MessageID:        res.Message.ID.Int64(),
 			FromSession:      res.Message.FromSession.String(),
 			ToSession:        res.Message.ToSession.String(),
 			ThreadID:         cloneStrPtr(res.Message.ThreadID),
-			PreviousAckState: string(core.AckStateUnacked),
+			PreviousAckState: string(prevAckState),
 			AckState:         string(res.Message.AckState),
 			Note:             cloneStrPtr(res.Message.AckNote),
 		})
@@ -522,8 +533,8 @@ func (s *BrokerService) sendFederatedMessage(
 		replyWaiter = s.hub.RegisterReplyWaiterWithOwner(msg.FromSession, msg.ToSession, msg.ThreadID, mcpSessionID)
 	}
 
-	if !deduplicated {
-		if pubErr := fed.PublishMessage(ctx, OutboundFederatedMessage{
+	if !deduplicated || msg.Status.IsQueuedForPeer() {
+		outbound := OutboundFederatedMessage{
 			OriginNode:        originNode,
 			TargetNode:        targetNode,
 			EnvelopeID:        effectiveEnvID,
@@ -536,29 +547,40 @@ func (s *BrokerService) sendFederatedMessage(
 			RequireAck:        msg.RequireAck,
 			AckTimeoutSeconds: cloneUint64Ptr(msg.AckTimeoutSeconds),
 			CreatedAt:         msg.CreatedAt,
-		}); pubErr != nil {
+		}
+		var enqueued bool
+		var pubErr error
+		if idemFed, ok := fed.(idempotentMessagePublisher); ok {
+			enqueued, pubErr = idemFed.PublishMessageIdempotent(ctx, outbound)
+		} else {
+			pubErr = fed.PublishMessage(ctx, outbound)
+			enqueued = pubErr == nil
+		}
+		if pubErr != nil {
 			if replyWaiter != nil {
 				replyWaiter.Close()
 			}
 			return query.CommandEnvelope[SendMessageResponse]{}, wrapError(pubErr)
 		}
 
-		var viaStr *string
-		if viaNode != nil {
-			v := viaNode.String()
-			viaStr = &v
+		if enqueued {
+			var viaStr *string
+			if viaNode != nil {
+				v := viaNode.String()
+				viaStr = &v
+			}
+			enqEnv, enqErr := s.eventBuilder.FederationEnqueued(eventlog.FederationEnqueuedInput{
+				OriginNode:      originNode.String(),
+				TargetNode:      targetNode.String(),
+				ViaNode:         viaStr,
+				FromSession:     msg.FromSession.String(),
+				ToSession:       msg.ToSession.String(),
+				RemoteMessageID: effectiveEnvID.String(),
+				ThreadID:        cloneStrPtr(msg.ThreadID),
+				Body:            msg.Body,
+			})
+			s.emitEnvelope(ctx, enqEnv, enqErr)
 		}
-		enqEnv, enqErr := s.eventBuilder.FederationEnqueued(eventlog.FederationEnqueuedInput{
-			OriginNode:      originNode.String(),
-			TargetNode:      targetNode.String(),
-			ViaNode:         viaStr,
-			FromSession:     msg.FromSession.String(),
-			ToSession:       msg.ToSession.String(),
-			RemoteMessageID: effectiveEnvID.String(),
-			ThreadID:        cloneStrPtr(msg.ThreadID),
-			Body:            msg.Body,
-		})
-		s.emitEnvelope(ctx, enqEnv, enqErr)
 	}
 
 	sentEnv, sentErr := s.eventBuilder.MessageSent(eventlog.MessageSentInput{

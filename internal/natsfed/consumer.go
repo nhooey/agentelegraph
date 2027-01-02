@@ -31,13 +31,28 @@ func (e *Engine) runRemoteConsumer(
 	streamName string,
 	consumerName string,
 	filterSubject string,
-	sampleAck bool,
 ) {
 	remoteJS, err := jetstream.NewWithDomain(e.nc, sourcePeer.NodeID.String())
 	if err != nil {
 		e.logger.Warn("failed to construct remote JetStream domain client", "peer", sourcePeer.NodeID.String(), "error", err)
 		return
 	}
+
+	var bound bool
+	setConnected := func(up bool) {
+		if up == bound {
+			return
+		}
+		bound = up
+		if m := e.metrics[sourcePeer.NodeID]; m != nil {
+			if up {
+				m.connectedConsumers.Add(1)
+			} else {
+				m.connectedConsumers.Add(-1)
+			}
+		}
+	}
+	defer setConnected(false)
 
 	backoff := consumerRetryInitialBackoff
 	for {
@@ -47,21 +62,17 @@ func (e *Engine) runRemoteConsumer(
 
 		bindCtx, cancelBind := context.WithTimeout(ctx, consumerBindTimeout)
 		cfg := jetstream.ConsumerConfig{
-			Durable:       consumerName,
-			FilterSubject: filterSubject,
-			AckPolicy:     jetstream.AckExplicitPolicy,
-			DeliverPolicy: jetstream.DeliverAllPolicy,
-			AckWait:       10 * time.Second,
-		}
-		if sampleAck {
-			cfg.SampleFrequency = "100%"
+			Durable:         consumerName,
+			FilterSubject:   filterSubject,
+			AckPolicy:       jetstream.AckExplicitPolicy,
+			DeliverPolicy:   jetstream.DeliverAllPolicy,
+			AckWait:         10 * time.Second,
+			SampleFrequency: "100%",
 		}
 		cons, err := remoteJS.CreateOrUpdateConsumer(bindCtx, streamName, cfg)
 		cancelBind()
 		if err != nil {
-			if m := e.metrics[sourcePeer.NodeID]; m != nil {
-				m.connected.Store(false)
-			}
+			setConnected(false)
 			select {
 			case <-ctx.Done():
 				return
@@ -72,15 +83,11 @@ func (e *Engine) runRemoteConsumer(
 		}
 
 		backoff = consumerRetryInitialBackoff
-		if m := e.metrics[sourcePeer.NodeID]; m != nil {
-			m.connected.Store(true)
-		}
+		setConnected(true)
 
 		e.consumeLoop(ctx, sourcePeer, cons)
 
-		if m := e.metrics[sourcePeer.NodeID]; m != nil {
-			m.connected.Store(false)
-		}
+		setConnected(false)
 		select {
 		case <-ctx.Done():
 			return
@@ -244,8 +251,12 @@ func (e *Engine) handleLocalDestinationEnvelope(ctx context.Context, env Validat
 		_, err = svc.ApplyFederatedDeliveryReceipt(ctx, storage.ApplyFederatedDeliveryReceiptInput{
 			OriginNode:  e.localNode,
 			EnvelopeID:  origEnvID,
+			RemoteNode:  env.OriginNode,
 			DeliveredAt: deliveredAt,
 		})
+		if core.HasErrorCode(err, core.ErrCodeUnauthorizedSession) {
+			return permanentReject("spoofed_origin_node", "%v", err)
+		}
 		return err
 
 	case KindAck:
@@ -276,11 +287,15 @@ func (e *Engine) handleLocalDestinationEnvelope(ctx context.Context, env Validat
 		_, err = svc.ApplyFederatedAck(ctx, storage.ApplyFederatedAckInput{
 			OriginNode:  e.localNode,
 			EnvelopeID:  origEnvID,
+			RemoteNode:  env.OriginNode,
 			AckStatus:   ackStatus,
 			AckNote:     ap.Note,
 			UpdatedAt:   updatedAt,
 			DeliveredAt: deliveredAt,
 		})
+		if core.HasErrorCode(err, core.ErrCodeUnauthorizedSession) {
+			return permanentReject("spoofed_origin_node", "%v", err)
+		}
 		return err
 
 	case KindRevoke:
@@ -324,13 +339,6 @@ func (e *Engine) terminateRejected(
 		"detail", detail,
 	)
 
-	if m := e.metrics[sourcePeer.NodeID]; m != nil {
-		m.deadLettered.Add(1)
-		if reasonCode == "spoofed_origin_node" || reasonCode == "forged_subject" || reasonCode == "unroutable_target" || reasonCode == "relay_self_loop" {
-			m.peerRejected.Add(1)
-		}
-	}
-
 	if svc := e.brokerService(); svc != nil {
 		if reasonCode == "spoofed_origin_node" || reasonCode == "forged_subject" || reasonCode == "unroutable_target" || reasonCode == "relay_self_loop" {
 			svc.EmitFederationPeerRejected(ctx, eventlog.FederationPeerRejectedData{
@@ -367,6 +375,13 @@ func (e *Engine) terminateRejected(
 				})
 			}
 		}
+	}
+
+	if m := e.metrics[sourcePeer.NodeID]; m != nil {
+		if reasonCode == "spoofed_origin_node" || reasonCode == "forged_subject" || reasonCode == "unroutable_target" || reasonCode == "relay_self_loop" {
+			m.peerRejected.Add(1)
+		}
+		m.deadLettered.Add(1)
 	}
 
 	// Permanent rejection: Term() immediately with zero retry loops.

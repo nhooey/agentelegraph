@@ -21,6 +21,7 @@ import (
 type fedEnvelopeKey struct {
 	originNode core.NodeId
 	envelopeID core.EnvelopeId
+	remoteNode core.NodeId
 }
 
 var (
