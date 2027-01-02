@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Claude Code PostToolUse systemMessage envelope",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["systemMessage"],
+  "properties": {
+    "systemMessage": {
+      "type": "string",
+      "minLength": 1
+    }
+  }
+}

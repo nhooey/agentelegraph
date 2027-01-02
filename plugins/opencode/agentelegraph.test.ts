@@ -4,16 +4,24 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 
-import {
+import AgentelegraphDefaultPlugin, {
   AgentelegraphPlugin,
+  AgentelegraphV2Plugin,
   extractWaitEnvelope,
   formatCallerAwarenessFooter,
+  hasControlCharacter,
+  normalizeSafeMetadataValue,
   planMuxTitleCommands,
   renderInboundForToast,
   resolveBrokerBaseUrl,
   resolveBrokerUrl,
   resolveStateFilePath,
 } from "./agentelegraph.ts";
+import type {
+  OpenCodeV2ToolAfterEvent,
+  OpenCodeV2ToolBeforeEvent,
+  PluginEvent,
+} from "./agentelegraph/types.ts";
 
 interface RecordedFetch {
   url: string;
@@ -1239,5 +1247,310 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
     );
     assert.equal(repoOut.args.session_id, "agentelegraph");
     assert.deepEqual(repoMock.updatedTitles, ["agentelegraph"]);
+  });
+
+  it("rejects ASCII C0, DEL, and C1 control characters in metadata values using code points", () => {
+    assert.equal(hasControlCharacter("clean-pane-%42"), false);
+    assert.equal(hasControlCharacter("utf8-label-🤖"), false);
+    assert.equal(hasControlCharacter("null\u0000byte"), true);
+    assert.equal(hasControlCharacter("esc\u001bseq"), true);
+    assert.equal(hasControlCharacter("del\u007fchar"), true);
+    assert.equal(hasControlCharacter("csi\u009bseq"), true);
+
+    assert.equal(normalizeSafeMetadataValue("  %42  "), "%42");
+    assert.equal(normalizeSafeMetadataValue("pane\n42"), undefined);
+    assert.equal(normalizeSafeMetadataValue("pane\u000042"), undefined);
+    assert.equal(normalizeSafeMetadataValue("pane\u007f42"), undefined);
+    assert.equal(normalizeSafeMetadataValue("pane\u009b42"), undefined);
+  });
+
+  it("exports an OpenCode V2 default plugin ({ id, setup }) wiring tool hooks, event stream, and teardown", async () => {
+    process.env.AGENTELEGRAPH_URL = "http://127.0.0.1:7337/mcp";
+    process.env.AGENTELEGRAPH_LAUNCH_NAME = "oc-v2-worker";
+    process.env.AGENTELEGRAPH_LAUNCH_MODE = "on-demand";
+    process.env.AGENTELEGRAPH__PLUGINS__MULTIPLEXER__SYNC_TITLE = "false";
+
+    assert.equal(AgentelegraphDefaultPlugin, AgentelegraphV2Plugin);
+    assert.equal(AgentelegraphDefaultPlugin.id, "agentelegraph");
+
+    let currentTitle = "";
+    const updatedTitles: string[] = [];
+    const promptCalls: Array<{ sessionID: string; text: string }> = [];
+    let beforeCallback: ((event: OpenCodeV2ToolBeforeEvent) => Promise<void> | void) | undefined;
+    let afterCallback: ((event: OpenCodeV2ToolAfterEvent) => Promise<void> | void) | undefined;
+
+    let titleUpdatedResolve: (() => void) | undefined;
+    const titleUpdated = new Promise<void>((resolve) => {
+      titleUpdatedResolve = resolve;
+    });
+    let streamClosed = false;
+
+    globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          session: { session_id: body.session_id },
+          session_secret: "sec-v2-123",
+          mode: "on-demand",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof fetch;
+
+    const queuedEvents: PluginEvent[] = [
+      { type: "session.created", sessionID: "oc-v2-1" },
+    ];
+    let notifyEvent: (() => void) | undefined;
+    const pushEvent = (ev: PluginEvent) => {
+      queuedEvents.push(ev);
+      const notify = notifyEvent;
+      notifyEvent = undefined;
+      notify?.();
+    };
+
+    const eventStream: AsyncIterable<PluginEvent> = {
+      [Symbol.asyncIterator]() {
+        return {
+          async next() {
+            while (queuedEvents.length === 0 && !streamClosed) {
+              await new Promise<void>((resolve) => {
+                notifyEvent = resolve;
+              });
+            }
+            if (streamClosed) {
+              return { done: true as const, value: undefined };
+            }
+            const nextVal = queuedEvents.shift();
+            if (!nextVal) {
+              return { done: true as const, value: undefined };
+            }
+            return { done: false as const, value: nextVal };
+          },
+          async return() {
+            streamClosed = true;
+            notifyEvent?.();
+            return { done: true as const, value: undefined };
+          },
+        };
+      },
+    };
+
+    const cleanup = await AgentelegraphDefaultPlugin.setup({
+      location: { directory: "/work/agentelegraph" },
+      session: {
+        async get({ sessionID }) {
+          return { id: sessionID, title: currentTitle };
+        },
+        async update({ title }) {
+          if (title !== undefined) {
+            currentTitle = title;
+            updatedTitles.push(title);
+            titleUpdatedResolve?.();
+          }
+        },
+        async prompt(params) {
+          promptCalls.push(params);
+        },
+      },
+      tool: {
+        hook(name: string, cb: unknown) {
+          if (name === "execute.before") {
+            beforeCallback = cb as (event: OpenCodeV2ToolBeforeEvent) => Promise<void> | void;
+          } else if (name === "execute.after") {
+            afterCallback = cb as (event: OpenCodeV2ToolAfterEvent) => Promise<void> | void;
+          }
+        },
+      },
+      event: {
+        subscribe() {
+          return eventStream;
+        },
+      },
+    });
+
+    assert.ok(beforeCallback, "expected execute.before hook registration");
+    assert.ok(afterCallback, "expected execute.after hook registration");
+
+    await titleUpdated;
+    assert.deepEqual(updatedTitles, ["oc-v2-worker"]);
+
+    // Unrelated tools are short-circuited without cloning or mutating event.input.
+    const originalBashInput = { command: "ls -la" };
+    const bashEvent: OpenCodeV2ToolBeforeEvent = {
+      tool: "bash",
+      input: originalBashInput,
+      sessionID: "oc-v2-1",
+      id: "call-bash-1",
+    };
+    await beforeCallback(bashEvent);
+    assert.strictEqual(bashEvent.input, originalBashInput);
+
+    // execute.before mutates event.input with cached identity + secret.
+    const sendEvent: OpenCodeV2ToolBeforeEvent = {
+      tool: "agentelegraph_send",
+      input: { to_session: "peer-a", body: "hello" },
+      sessionID: "oc-v2-1",
+      id: "call-v2-send",
+    };
+    await beforeCallback(sendEvent);
+    assert.equal(sendEvent.input.from_session, "oc-v2-worker");
+    assert.equal(sendEvent.input.session_secret, "sec-v2-123");
+
+    // execute.before throws on session-name parity mismatch (OpenCode V2 fail_closed block).
+    await assert.rejects(
+      () =>
+        beforeCallback!({
+          tool: "agentelegraph_register",
+          input: { session_id: "wrong-name" },
+          sessionID: "oc-v2-1",
+          id: "call-v2-bad-reg",
+        }),
+      /must match OpenCode session title/,
+    );
+
+    // execute.after unwraps V2 { output: { output: "..." } } envelopes and ignores error status.
+    await afterCallback({
+      tool: "agentelegraph_register",
+      input: {},
+      status: "completed",
+      result: {
+        output: {
+          output: JSON.stringify({
+            session: { session_id: "oc-v2-worker" },
+            session_secret: "sec-v2-rotated",
+            mode: "on-demand",
+          }),
+        },
+      },
+      sessionID: "oc-v2-1",
+      id: "call-v2-after",
+    });
+
+    // Error on a tracked wait call cleans up pendingWaitContext without leaking or clobbering credentials.
+    await beforeCallback({
+      tool: "agentelegraph_wait",
+      input: {},
+      sessionID: "oc-v2-1",
+      id: "call-v2-wait-err",
+    });
+    await afterCallback({
+      tool: "agentelegraph_wait",
+      input: {},
+      status: "error",
+      error: "boom",
+      sessionID: "oc-v2-1",
+      id: "call-v2-wait-err",
+    });
+
+    const sendAfterEvent: OpenCodeV2ToolBeforeEvent = {
+      tool: "agentelegraph_send",
+      input: { to_session: "peer-a", body: "hello again" },
+      sessionID: "oc-v2-1",
+      id: "call-v2-send-2",
+    };
+    await beforeCallback(sendAfterEvent);
+    assert.equal(sendAfterEvent.input.session_secret, "sec-v2-rotated");
+
+    // session.deleted removes cached disk credentials and in-memory state.
+    const stateFile = resolveStateFilePath("oc-v2-1");
+    assert.ok(stateFile);
+    assert.equal(statSync(stateFile).mode & 0o777, 0o600);
+    pushEvent({ type: "session.deleted", sessionID: "oc-v2-1" });
+    await new Promise<void>((resolve) => {
+      const check = () => {
+        try {
+          statSync(stateFile);
+          setTimeout(check, 5);
+        } catch {
+          resolve();
+        }
+      };
+      check();
+    });
+
+    const afterDeleteSend: OpenCodeV2ToolBeforeEvent = {
+      tool: "agentelegraph_send",
+      input: { to_session: "peer-a", body: "after delete" },
+      sessionID: "oc-v2-1",
+      id: "call-v2-send-3",
+    };
+    await beforeCallback(afterDeleteSend);
+    assert.equal(afterDeleteSend.input.session_secret, undefined);
+
+    // Teardown closes the event subscription stream cleanly.
+    assert.equal(typeof cleanup, "function");
+    cleanup?.();
+    assert.equal(streamClosed, true);
+    assert.deepEqual(promptCalls, []);
+  });
+
+  it("prevents post-teardown listener leaks when cleanup runs while V2 pre-registration is in flight", async () => {
+    process.env.AGENTELEGRAPH_URL = "http://127.0.0.1:7337/mcp";
+    process.env.AGENTELEGRAPH_LAUNCH_NAME = "oc-v2-listen-teardown";
+    process.env.AGENTELEGRAPH_LAUNCH_MODE = "listen";
+    process.env.AGENTELEGRAPH__PLUGINS__MULTIPLEXER__SYNC_TITLE = "false";
+
+    let fetchStartedResolve: (() => void) | undefined;
+    const fetchStarted = new Promise<void>((resolve) => {
+      fetchStartedResolve = resolve;
+    });
+    let releaseRegister: (() => void) | undefined;
+    const registerGate = new Promise<void>((resolve) => {
+      releaseRegister = resolve;
+    });
+
+    let mcpInitializeCalls = 0;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/sessions/register")) {
+        fetchStartedResolve?.();
+        await registerGate;
+        return new Response(
+          JSON.stringify({
+            session: { session_id: "oc-v2-listen-teardown" },
+            session_secret: "sec-test",
+            mode: "listen",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      mcpInitializeCalls += 1;
+      return new Response("unexpected listener start", { status: 500 });
+    }) as typeof fetch;
+
+    let streamClosed = false;
+    const cleanup = await AgentelegraphDefaultPlugin.setup({
+      location: { directory: "/work/agentelegraph" },
+      session: {
+        async get({ sessionID }) {
+          return { id: sessionID, title: "" };
+        },
+        async update() {
+          return undefined;
+        },
+      },
+      tool: {
+        hook() {
+          return undefined;
+        },
+      },
+      event: {
+        async *subscribe() {
+          try {
+            yield { type: "session.created", sessionID: "oc-v2-td" };
+          } finally {
+            streamClosed = true;
+          }
+        },
+      },
+    });
+
+    await fetchStarted;
+    cleanup?.();
+    releaseRegister?.();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    assert.equal(streamClosed, true);
+    assert.equal(mcpInitializeCalls, 0, "listener must not start after plugin teardown");
   });
 });

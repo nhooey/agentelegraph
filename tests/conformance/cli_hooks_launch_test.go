@@ -145,6 +145,16 @@ func TestHarnessHooksAndLatency(t *testing.T) {
 	agyPostInput := `{"tool_name":"mcp_agentelegraph_broker_register","tool_input":{"session_id":"agy-peer"},"tool_response":{"session_id":"agy-peer","session_secret":"hook-test-secret-002"}}`
 	agyEmptyInput := `{}`
 
+	codexSessionInput := `{"session_id":"codex-sess-1","cwd":"/tmp/ws","transcript_path":"` + rolloutPath + `"}`
+	codexPromptInput := `{"session_id":"codex-sess-1","cwd":"/tmp/ws","prompt":"hello"}`
+	codexPreInput := `{"session_id":"codex-sess-1","cwd":"/tmp/ws","transcript_path":"` + rolloutPath + `","tool_name":"mcp__agentelegraph__register","tool_input":{"vendor":"codex","workspace":"/tmp/ws","session_id":"codex-peer"}}`
+	codexPostInput := `{"session_id":"codex-sess-1","cwd":"/tmp/ws","transcript_path":"` + rolloutPath + `","tool_name":"mcp__agentelegraph__register","tool_input":{"session_id":"codex-peer"},"tool_response":{"session_id":"codex-peer","session_secret":"hook-test-secret-003"}}`
+
+	grokSessionInput := `{"sessionId":"grok-sess-1","cwd":"/tmp/ws"}`
+	grokPromptInput := `{"sessionId":"grok-sess-1","cwd":"/tmp/ws","prompt":"hello"}`
+	grokPreInput := `{"sessionId":"grok-sess-1","cwd":"/tmp/ws","toolName":"agentelegraph__send","toolInput":{"to_session":"peer","body":"hi"}}`
+	grokPostInput := `{"sessionId":"grok-sess-1","cwd":"/tmp/ws","toolName":"agentelegraph__register","toolInput":{"session_id":"grok-peer"},"toolResult":{"session":{"session_id":"grok-peer"},"session_secret":"hook-test-secret-004"}}`
+
 	cases := []struct {
 		name       string
 		args       []string
@@ -163,6 +173,14 @@ func TestHarnessHooksAndLatency(t *testing.T) {
 		{name: "antigravity-post-invocation", args: []string{"hook", "antigravity-post-invocation"}, stdin: agyEmptyInput, expectJSON: true},
 		{name: "antigravity-stop", args: []string{"hook", "antigravity-stop"}, stdin: agyEmptyInput, expectJSON: true},
 		{name: "codex-check-session", args: []string{"hook", "codex-check-session", "--rollout", rolloutPath, "--session-id", "codex-peer"}},
+		{name: "codex-session-start", args: []string{"hook", "codex-session-start"}, stdin: codexSessionInput, expectJSON: true},
+		{name: "codex-prompt-submit", args: []string{"hook", "codex-prompt-submit"}, stdin: codexPromptInput},
+		{name: "codex-pre-tool-use", args: []string{"hook", "codex-pre-tool-use"}, stdin: codexPreInput, expectJSON: true},
+		{name: "codex-post-tool-use", args: []string{"hook", "codex-post-tool-use"}, stdin: codexPostInput},
+		{name: "grok-session-start", args: []string{"hook", "grok-session-start"}, stdin: grokSessionInput},
+		{name: "grok-prompt-submit", args: []string{"hook", "grok-prompt-submit"}, stdin: grokPromptInput},
+		{name: "grok-pre-tool-use", args: []string{"hook", "grok-pre-tool-use"}, stdin: grokPreInput},
+		{name: "grok-post-tool-use", args: []string{"hook", "grok-post-tool-use"}, stdin: grokPostInput},
 	}
 
 	for _, tc := range cases {

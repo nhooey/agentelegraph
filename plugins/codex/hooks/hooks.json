@@ -1,0 +1,50 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agentelegraph hook codex-session-start",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agentelegraph hook codex-prompt-submit",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "^mcp__.*agentelegraph.*__(register|wait|send|revoke|ack|query)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agentelegraph hook codex-pre-tool-use",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^mcp__.*agentelegraph.*__(register|wait)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agentelegraph hook codex-post-tool-use",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

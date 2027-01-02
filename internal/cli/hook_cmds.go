@@ -44,9 +44,57 @@ func tryFastHookDispatch(args []string) (bool, error) {
 		return true, runGrokPreToolUse(os.Stdin, os.Stdout)
 	case "grok-post-tool-use", "grok-post-register":
 		return true, runGrokPostToolUse(os.Stdin)
+	case "codex-pre-tool-use":
+		return true, runCodexPreToolUse(os.Stdin, os.Stdout)
+	case "codex-post-tool-use":
+		return true, runCodexPostToolUse(os.Stdin)
 	default:
 		return false, nil
 	}
+}
+
+func runCodexPreToolUse(in io.Reader, out io.Writer) error {
+	if hooks.IsHooksDisabledFromEnv() {
+		return writeJSONLine(out, hooks.AllowDecision().ToCodexPreToolUseJSON())
+	}
+	input, err := readAllStdin(in)
+	if err != nil {
+		return err
+	}
+	env := hooks.CodexHookEnv{
+		LaunchMode:  client.ReadNonEmptyEnv(client.EnvLaunchMode),
+		LaunchName:  client.ReadNonEmptyEnv(client.EnvLaunchName),
+		StateDir:    client.DefaultHarnessStateDir(harness.HarnessCodex),
+		MuxMetadata: hooks.CollectMuxPaneMetadataFromEnv(),
+	}
+	dec, err := hooks.EvaluateCodexPreToolUse(input, env)
+	if err != nil {
+		return fmt.Errorf("hook error: %w", err)
+	}
+	if payload := dec.ToHookJSON(harness.HarnessCodex); payload != nil {
+		return writeJSONLine(out, payload)
+	}
+	return nil
+}
+
+func runCodexPostToolUse(in io.Reader) error {
+	if hooks.IsHooksDisabledFromEnv() {
+		return nil
+	}
+	input, err := readAllStdin(in)
+	if err != nil {
+		return err
+	}
+	env := hooks.CodexHookEnv{
+		LaunchMode:  client.ReadNonEmptyEnv(client.EnvLaunchMode),
+		LaunchName:  client.ReadNonEmptyEnv(client.EnvLaunchName),
+		StateDir:    client.DefaultHarnessStateDir(harness.HarnessCodex),
+		MuxMetadata: hooks.CollectMuxPaneMetadataFromEnv(),
+	}
+	if outcome := hooks.EvaluateCodexPostToolUse(input, env); outcome != nil {
+		hooks.SyncMuxTitleFromEnv(outcome.RegisteredSessionID)
+	}
+	return nil
 }
 
 func runGrokPreToolUse(in io.Reader, out io.Writer) error {
@@ -222,6 +270,10 @@ func newHookCmd() *cobra.Command {
 		newHookAgyPostInvocationCmd(),
 		newHookAgyStopCmd(),
 		newHookCodexCheckSessionCmd(),
+		newHookCodexSessionStartCmd(),
+		newHookCodexPromptSubmitCmd(),
+		newHookCodexPreToolUseCmd(),
+		newHookCodexPostToolUseCmd(),
 		newHookGrokSessionStartCmd(),
 		newHookGrokPromptSubmitCmd(),
 		newHookGrokPreToolUseCmd(),
@@ -565,6 +617,80 @@ func newHookCodexCheckSessionCmd() *cobra.Command {
 	_ = cmd.MarkFlagRequired("rollout")
 	_ = cmd.MarkFlagRequired("session-id")
 	return cmd
+}
+
+func newHookCodexSessionStartCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "codex-session-start",
+		Short: "Pre-register session over loopback HTTP and emit session context on Codex SessionStart",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if hooks.IsHooksDisabledFromEnv() {
+				return nil
+			}
+			input, err := readAllStdin(cmd.InOrStdin())
+			if err != nil {
+				return err
+			}
+			env := hooks.CodexHookEnvFromEnv()
+			outcome := hooks.HandleCodexSessionStart(cmd.Context(), input, env)
+			if outcome.MuxTitle != "" {
+				hooks.SyncMuxTitleFromEnv(outcome.MuxTitle)
+			}
+			if outcome.HookOutput != nil {
+				return writeJSONLine(cmd.OutOrStdout(), outcome.HookOutput)
+			}
+			return nil
+		},
+	}
+}
+
+func newHookCodexPromptSubmitCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "codex-prompt-submit",
+		Short: "Pre-register `/agentelegraph register` prompt and record timing on Codex UserPromptSubmit",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if hooks.IsHooksDisabledFromEnv() {
+				return nil
+			}
+			input, err := readAllStdin(cmd.InOrStdin())
+			if err != nil {
+				return err
+			}
+			env := hooks.CodexHookEnvFromEnv()
+			outcome := hooks.HandleCodexPromptSubmit(cmd.Context(), input, hooks.DefaultRegisterTimingDir(), env, hooks.NowUnixMs())
+			if outcome.MuxTitle != "" {
+				hooks.SyncMuxTitleFromEnv(outcome.MuxTitle)
+			}
+			if outcome.HookOutput != nil {
+				return writeJSONLine(cmd.OutOrStdout(), outcome.HookOutput)
+			}
+			return nil
+		},
+	}
+}
+
+func newHookCodexPreToolUseCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "codex-pre-tool-use",
+		Short: "Enforce Codex rollout title parity and patch missing MCP tool inputs",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runCodexPreToolUse(cmd.InOrStdin(), cmd.OutOrStdout())
+		},
+	}
+}
+
+func newHookCodexPostToolUseCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "codex-post-tool-use",
+		Short: "Cache session_secret to 0o600 Codex credentials after register or wait",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runCodexPostToolUse(cmd.InOrStdin())
+		},
+	}
 }
 
 func newHookGrokSessionStartCmd() *cobra.Command {

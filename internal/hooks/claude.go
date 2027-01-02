@@ -4,10 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
-	"os"
 	"strings"
 
 	"github.com/nhooey/agentelegraph/internal/broker"
@@ -62,33 +59,7 @@ type claudeSessionStartPayload struct {
 }
 
 func buildClaudePreRegisteredHookOutput(hookEventName string, reg *broker.RegisterResponse, workspace string) map[string]any {
-	peers := make([]map[string]any, 0, len(reg.ActivePeers))
-	for _, peer := range reg.ActivePeers {
-		peers = append(peers, map[string]any{
-			"session_id": peer.SessionID.String(),
-			"vendor":     peer.Vendor.String(),
-			"mode":       string(peer.Mode),
-		})
-	}
-	ctxObj := map[string]any{
-		"vendor":         "claude-code",
-		"session_id":     reg.Session.SessionID.String(),
-		"mode":           string(reg.Mode),
-		"workspace":      workspace,
-		"pre_registered": true,
-		"unread_count":   reg.UnreadCount,
-		"active_peers":   peers,
-	}
-	summary, err := json.Marshal(ctxObj)
-	if err != nil {
-		return nil
-	}
-	return map[string]any{
-		"hookSpecificOutput": map[string]any{
-			"hookEventName":     hookEventName,
-			"additionalContext": "agentelegraph session context: " + string(summary),
-		},
-	}
+	return buildPreRegisteredContextHookOutput("claude-code", hookEventName, reg, workspace)
 }
 
 // HandleClaudeSessionStart handles a Claude Code SessionStart JSON payload.
@@ -168,16 +139,7 @@ func EvaluateClaudeSessionStart(rawJSON string, env ClaudeHookEnv) map[string]an
 	if workspace != "" {
 		ctxObj["workspace"] = workspace
 	}
-	summary, err := json.Marshal(ctxObj)
-	if err != nil {
-		return nil
-	}
-	return map[string]any{
-		"hookSpecificOutput": map[string]any{
-			"hookEventName":     "SessionStart",
-			"additionalContext": "agentelegraph session context: " + string(summary),
-		},
-	}
+	return buildAdditionalContextHookOutput("SessionStart", ctxObj)
 }
 
 // ClaudePromptSubmitOutcome holds the outcome of handling Claude UserPromptSubmit.
@@ -430,59 +392,10 @@ func EvaluateClaudePostWaitForMessage(rawJSON string, fmtCfg display.DisplayForm
 	return map[string]any{"systemMessage": *formatted}
 }
 
-var transcriptTailWindows = []int64{65_536, 262_144, 1_048_576}
-
-const transcriptHeadFallbackWindow int64 = 65_536
-
 // ReadClaudeTranscriptTitle reads the most recent custom-title entry from a Claude Code JSONL transcript
 // using bounded tail reads with a bounded head fallback for large transcripts.
 func ReadClaudeTranscriptTitle(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = f.Close() }()
-
-	info, err := f.Stat()
-	if err != nil {
-		return "", err
-	}
-	fileLen := info.Size()
-	if fileLen == 0 {
-		return "", nil
-	}
-
-	for _, window := range transcriptTailWindows {
-		offset := max(fileLen-window, 0)
-		if _, err := f.Seek(offset, io.SeekStart); err != nil {
-			return "", err
-		}
-		buf := make([]byte, min(window, fileLen-offset))
-		n, err := io.ReadFull(f, buf)
-		if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
-			return "", err
-		}
-		if title := ExtractLatestCustomTitleFromBytes(buf[:n], offset == 0); title != "" {
-			return title, nil
-		}
-		if offset == 0 {
-			return "", nil
-		}
-	}
-
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return "", err
-	}
-	headBuf := make([]byte, min(transcriptHeadFallbackWindow, fileLen))
-	n, err := io.ReadFull(f, headBuf)
-	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
-		return "", err
-	}
-	head := headBuf[:n]
-	if lastNL := bytes.LastIndexByte(head, '\n'); lastNL >= 0 {
-		head = head[:lastNL]
-	}
-	return ExtractLatestCustomTitleFromBytes(head, true), nil
+	return readBoundedJSONLTitle(path, ExtractLatestCustomTitleFromBytes)
 }
 
 // ExtractLatestCustomTitle extracts the most recent custom-title entry from a Claude JSONL string.

@@ -1,6 +1,6 @@
-// Package hooks implements all 12 fast-path harness hooks across Claude Code,
-// Antigravity, and Codex with exact protojson/Claude JSON envelopes, XDG 0o600
-// credential caching, and Antigravity display queue draining.
+// Package hooks implements fast-path harness lifecycle hooks across Antigravity,
+// Claude Code, Codex, and Grok Build with agent-harness-specs aligned wire envelopes,
+// XDG 0o600 credential caching, and Antigravity display queue draining.
 package hooks
 
 import (
@@ -149,9 +149,19 @@ func (d HookDecision) ToHookJSON(h harness.Harness) map[string]any {
 		return d.ToPreToolUseJSON()
 	case harness.PreToolUseHookSchemaAntigravity:
 		return d.ToAntigravityPreToolUseJSON()
+	case harness.PreToolUseHookSchemaCodex:
+		return d.ToCodexPreToolUseJSON()
 	default:
 		return nil
 	}
+}
+
+// ToCodexPreToolUseJSON serializes a PreToolUse decision in Codex's codex_hook_specific envelope.
+func (d HookDecision) ToCodexPreToolUseJSON() map[string]any {
+	if d.Kind == DecisionAllow {
+		return map[string]any{"continue": true}
+	}
+	return d.ToPreToolUseJSON()
 }
 
 // ToPreToolUseJSON serializes a deny or updated-input allow decision as the Claude Code PreToolUse JSON envelope.

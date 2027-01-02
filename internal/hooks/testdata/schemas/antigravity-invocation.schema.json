@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Antigravity SessionStart / PreInvocation / PostInvocation protojson response envelope",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "terminationBehavior": {
+      "enum": ["terminate", "force_continue"]
+    },
+    "injectSteps": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["systemMessage"],
+        "properties": {
+          "systemMessage": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["systemMessage"],
+            "properties": {
+              "systemMessage": {
+                "type": "string"
+              },
+              "metadata": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["user_markdown"],
+                "properties": {
+                  "user_markdown": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

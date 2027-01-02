@@ -1,9 +1,14 @@
 package hooks
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"maps"
+	"os"
 	"strings"
 
 	"github.com/nhooey/agentelegraph/internal/broker"
@@ -12,6 +17,92 @@ import (
 	"github.com/nhooey/agentelegraph/internal/core/display"
 	"github.com/nhooey/agentelegraph/internal/core/harness"
 )
+
+var transcriptTailWindows = []int64{65_536, 262_144, 1_048_576}
+
+const transcriptHeadFallbackWindow int64 = 65_536
+
+func buildAdditionalContextHookOutput(hookEventName string, ctxObj map[string]any) map[string]any {
+	summary, err := json.Marshal(ctxObj)
+	if err != nil {
+		return nil
+	}
+	return map[string]any{
+		"hookSpecificOutput": map[string]any{
+			"hookEventName":     hookEventName,
+			"additionalContext": "agentelegraph session context: " + string(summary),
+		},
+	}
+}
+
+func buildPreRegisteredContextHookOutput(vendor, hookEventName string, reg *broker.RegisterResponse, workspace string) map[string]any {
+	peers := make([]map[string]any, 0, len(reg.ActivePeers))
+	for _, peer := range reg.ActivePeers {
+		peers = append(peers, map[string]any{
+			"session_id": peer.SessionID.String(),
+			"vendor":     peer.Vendor.String(),
+			"mode":       string(peer.Mode),
+		})
+	}
+	return buildAdditionalContextHookOutput(hookEventName, map[string]any{
+		"vendor":         vendor,
+		"session_id":     reg.Session.SessionID.String(),
+		"mode":           string(reg.Mode),
+		"workspace":      workspace,
+		"pre_registered": true,
+		"unread_count":   reg.UnreadCount,
+		"active_peers":   peers,
+	})
+}
+
+func readBoundedJSONLTitle(path string, extract func([]byte, bool) string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	fileLen := info.Size()
+	if fileLen == 0 {
+		return "", nil
+	}
+
+	for _, window := range transcriptTailWindows {
+		offset := max(fileLen-window, 0)
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			return "", err
+		}
+		buf := make([]byte, min(window, fileLen-offset))
+		n, err := io.ReadFull(f, buf)
+		if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
+			return "", err
+		}
+		if title := extract(buf[:n], offset == 0); title != "" {
+			return title, nil
+		}
+		if offset == 0 {
+			return "", nil
+		}
+	}
+
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return "", err
+	}
+	headBuf := make([]byte, min(transcriptHeadFallbackWindow, fileLen))
+	n, err := io.ReadFull(f, headBuf)
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
+		return "", err
+	}
+	head := headBuf[:n]
+	if lastNL := bytes.LastIndexByte(head, '\n'); lastNL >= 0 {
+		head = head[:lastNL]
+	}
+	return extract(head, true), nil
+}
 
 // HookRuntimeEnv holds environment inputs shared by lifecycle hook handlers across harnesses.
 type HookRuntimeEnv struct {
@@ -371,7 +462,18 @@ func EvaluateStandardPostRegister(
 		workspace, _ = nonEmptyStringField(input.ToolInput, "workspace")
 	}
 
-	if env.StateDir != "" {
+	_, hasSessionObj := envelope["session"]
+	isWait := IsWaitToolName(input.ToolName)
+	isRegister := IsRegisterToolName(input.ToolName) || (!isWait && hasSessionObj)
+
+	shouldPersist := true
+	if (isWait || !isRegister) && existingCached != nil {
+		if existingSID, ok := client.NonEmptyTrimmedPtr(existingCached.SessionID); ok && existingSID != registeredID {
+			shouldPersist = false
+		}
+	}
+
+	if shouldPersist && env.StateDir != "" {
 		if nativeID, ok := client.NonEmptyTrimmed(input.NativeSessionID); ok {
 			_, _ = client.SaveCredentialInDir(env.StateDir, h, nativeID, client.CredentialUpdate{
 				SessionID:     registeredID,
@@ -383,8 +485,6 @@ func EvaluateStandardPostRegister(
 		}
 	}
 
-	_, hasSessionObj := envelope["session"]
-	isRegister := IsRegisterToolName(input.ToolName) || hasSessionObj
 	echoRendered, hasEcho := envelope["echo_rendered"].(bool)
 
 	var parts []string

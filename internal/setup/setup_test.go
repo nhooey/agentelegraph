@@ -147,7 +147,7 @@ func TestHooksConfigQuotesSpecialBinaryPath(t *testing.T) {
 	home := t.TempDir()
 	bin := `/opt/my "dir"/bin/agentelegraph`
 	files, err := PlanSetup(SetupPlanInput{
-		Clients:   []ClientKind{ClientAgy, ClientClaude},
+		Clients:   []ClientKind{ClientAgy, ClientClaude, ClientCodex},
 		HomeDir:   home,
 		BinPath:   bin,
 		BrokerURL: "http://127.0.0.1:7337/mcp",
@@ -169,8 +169,8 @@ func TestHooksConfigQuotesSpecialBinaryPath(t *testing.T) {
 			}
 		}
 	}
-	if found != 2 {
-		t.Fatalf("expected 2 hooks.json files, got %d", found)
+	if found != 3 {
+		t.Fatalf("expected 3 hooks.json files, got %d", found)
 	}
 }
 
@@ -373,6 +373,75 @@ func TestOpenCodeSetupPlansAndWritesPluginHelpers(t *testing.T) {
 		}
 		if string(gotBytes) != f.Contents {
 			t.Fatalf("applied %s contents mismatch", f.Path)
+		}
+	}
+}
+
+func TestCodexSetupPlansAgentPluginsV1ManifestMCPAndHooks(t *testing.T) {
+	home := t.TempDir()
+	bin := "/opt/local/bin/agentelegraph"
+
+	files, err := PlanSetup(SetupPlanInput{
+		Clients:   []ClientKind{ClientCodex},
+		HomeDir:   home,
+		BinPath:   bin,
+		BrokerURL: "http://127.0.0.1:7337/mcp",
+		Transport: MCPTransportStdioProxy,
+	}, map[string]string{})
+	if err != nil {
+		t.Fatalf("PlanSetup codex: %v", err)
+	}
+
+	bySuffix := map[string]string{}
+	for _, f := range files {
+		rel, relErr := filepath.Rel(filepath.Join(home, ".codex", "plugins", "agentelegraph"), f.Path)
+		if relErr != nil {
+			t.Fatalf("rel path %s: %v", f.Path, relErr)
+		}
+		bySuffix[filepath.ToSlash(rel)] = f.Contents
+	}
+
+	var manifest map[string]any
+	if err := json.Unmarshal([]byte(bySuffix["plugin.json"]), &manifest); err != nil {
+		t.Fatalf("unmarshal codex plugin.json: %v", err)
+	}
+	if manifest["$schema"] != "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json" || manifest["name"] != "agentelegraph" {
+		t.Fatalf("unexpected codex plugin.json: %#v", manifest)
+	}
+
+	var mcpDoc map[string]any
+	if err := json.Unmarshal([]byte(bySuffix["mcp.json"]), &mcpDoc); err != nil {
+		t.Fatalf("unmarshal codex mcp.json: %v", err)
+	}
+	entry := mcpDoc["mcpServers"].(map[string]any)["agentelegraph"].(map[string]any)
+	if entry["type"] != "stdio" || entry["command"] != bin {
+		t.Fatalf("unexpected codex mcp.json entry: %#v", entry)
+	}
+
+	if !strings.Contains(bySuffix["hooks/hooks.json"], bin+" hook codex-pre-tool-use") {
+		t.Fatalf("expected rewritten hook command in codex hooks/hooks.json:\n%s", bySuffix["hooks/hooks.json"])
+	}
+
+	httpFiles, err := PlanSetup(SetupPlanInput{
+		Clients:   []ClientKind{ClientCodex},
+		HomeDir:   home,
+		BinPath:   bin,
+		BrokerURL: "http://127.0.0.1:8444/mcp",
+		Transport: MCPTransportDirectHTTP,
+	}, map[string]string{})
+	if err != nil {
+		t.Fatalf("PlanSetup codex direct-http: %v", err)
+	}
+	for _, f := range httpFiles {
+		if filepath.Base(f.Path) == "mcp.json" {
+			var doc map[string]any
+			if err := json.Unmarshal([]byte(f.Contents), &doc); err != nil {
+				t.Fatalf("unmarshal direct-http codex mcp.json: %v", err)
+			}
+			srv := doc["mcpServers"].(map[string]any)["agentelegraph"].(map[string]any)
+			if srv["type"] != "streamable-http" || srv["url"] != "http://127.0.0.1:8444/mcp" {
+				t.Fatalf("unexpected direct-http codex mcp.json entry: %#v", srv)
+			}
 		}
 	}
 }
