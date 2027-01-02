@@ -12,7 +12,7 @@ import (
 
 	"github.com/nhooey/agentelegraph/internal/client"
 	"github.com/nhooey/agentelegraph/internal/hooks"
-	"github.com/nhooey/agentelegraph/internal/launch"
+	"github.com/nhooey/agentelegraph/internal/mux"
 )
 
 type sessionTitleActionKind int
@@ -85,7 +85,7 @@ func newSessionTitleCmd() *cobra.Command {
 			}
 
 			if out.Updated && out.Title != nil && *out.Title != "" {
-				launch.SyncMuxTitleFromEnv(*out.Title)
+				mux.SyncTitleFromEnv(*out.Title)
 			}
 
 			if jsonOut {

@@ -1,8 +1,9 @@
 package cli
 
 import (
+	"cmp"
 	"fmt"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -205,12 +206,7 @@ func projectActivitySnapshot(rows []query.MessageQueryRow, aq query.ActivityQuer
 				IdleMs:         idle,
 			})
 		}
-		sort.Slice(snap.Conversations, func(i, j int) bool {
-			if snap.Conversations[i].LastActivityAt.Int64() != snap.Conversations[j].LastActivityAt.Int64() {
-				return snap.Conversations[i].LastActivityAt.Int64() > snap.Conversations[j].LastActivityAt.Int64()
-			}
-			return snap.Conversations[i].FromSession.String() < snap.Conversations[j].FromSession.String()
-		})
+		slices.SortFunc(snap.Conversations, query.CompareConversationActivityRows)
 		if len(snap.Conversations) > limit {
 			snap.Conversations = snap.Conversations[:limit]
 		}
@@ -259,11 +255,11 @@ func projectActivitySnapshot(rows []query.MessageQueryRow, aq query.ActivityQuer
 			RecipientStatus:  recip,
 		})
 	}
-	sort.Slice(snap.WaitingRequests, func(i, j int) bool {
-		if snap.WaitingRequests[i].WaitingMs != snap.WaitingRequests[j].WaitingMs {
-			return snap.WaitingRequests[i].WaitingMs > snap.WaitingRequests[j].WaitingMs
+	slices.SortFunc(snap.WaitingRequests, func(a, b query.WaitingRequestRow) int {
+		if c := cmp.Compare(b.WaitingMs, a.WaitingMs); c != 0 {
+			return c
 		}
-		return snap.WaitingRequests[i].MessageID.Int64() < snap.WaitingRequests[j].MessageID.Int64()
+		return cmp.Compare(a.MessageID.Int64(), b.MessageID.Int64())
 	})
 	if len(snap.WaitingRequests) > limit {
 		snap.WaitingRequests = snap.WaitingRequests[:limit]
