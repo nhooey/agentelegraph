@@ -25,6 +25,15 @@ import (
 // RunPtyLaunchWithOptions can exercise --conversation fallback end-to-end.
 var _ = flag.String("conversation", "", "test helper conversation flag")
 
+func launchFixturePath(t *testing.T, name string) string {
+	t.Helper()
+	path, err := filepath.Abs(filepath.Join("..", "..", "tests", "fixtures", "launch", name))
+	if err != nil {
+		t.Fatalf("resolve launch fixture %s: %v", name, err)
+	}
+	return path
+}
+
 func TestPtyHelperProcess(t *testing.T) {
 	mode := os.Getenv("AGENTELEGRAPH_PTY_TEST_HELPER")
 	if mode == "" {
@@ -126,27 +135,7 @@ func TestRunPtyLaunchExitBannerCancelsWaiterAndPropagatesExitCode(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	// Local hermetic mock agy script simulating inline noise + ANSI exit banner + hang until releaseFile.
-	scriptPath := filepath.Join(tmpDir, "mock_agy.sh")
-	script := `#!/bin/sh
-set -eu
-printf 'Assistant quoted: Resume with -c (or command below): inline\n'
-printf '\033[2K\033[38;5;245mResume with -c '
-printf '(or command below):\033[0m\n'
-printf 'agy --conversation=conv-hang-1\n'
-i=0
-while [ ! -f "$MOCK_RELEASE_FILE" ]; do
-  i=$((i + 1))
-  if [ "$i" -ge 150 ]; then
-    exit 99
-  fi
-  sleep 0.02
-done
-exit 7
-`
-	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	scriptPath := launchFixturePath(t, "pty_exit_banner_hang.sh")
 
 	var outBuf bytes.Buffer
 	spec := LaunchSpec{
@@ -213,20 +202,7 @@ func TestRunPtyLaunchPromptInjectionAfterMCPReady(t *testing.T) {
 		listedCount.Store(4)
 	}()
 
-	// Mock agy TUI emitting "? for shortcuts" then reading the injected prompt line.
-	scriptPath := filepath.Join(tmpDir, "mock_agy_prompt.sh")
-	script := `#!/bin/sh
-set -eu
-printf '\033[2m? for shortcuts\033[0m\n'
-if IFS= read -r line; then
-  printf '%s\n' "$line" > "$MOCK_OUT_FILE"
-  exit 0
-fi
-exit 42
-`
-	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	scriptPath := launchFixturePath(t, "pty_prompt_ready.sh")
 
 	var outBuf bytes.Buffer
 	code, err := RunPtyLaunchWithOptions(

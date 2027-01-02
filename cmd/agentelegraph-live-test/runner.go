@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"go.yaml.in/yaml/v3"
 
 	"github.com/nhooey/agentelegraph/internal/client"
 	"github.com/nhooey/agentelegraph/internal/core/harness"
@@ -246,9 +247,19 @@ func runTestInDir(ctx context.Context, cfg *liveTestConfig, root string, logOut 
 	mcpURL := baseURL + "/mcp"
 	nonce := "relay-" + uuid.NewString()[:8]
 
+	agents := cfg.agents
+	sessionSecrets := make(map[string]string, len(agents))
+	for _, h := range agents {
+		sessionSecrets[testSessionID(h)] = "live-sec-" + uuid.NewString()
+	}
+	brokerConfigPath, err := writeLiveTestBrokerConfig(root, dbPath, sessionSecrets)
+	if err != nil {
+		return BenchmarkReport{}, fmt.Errorf("write broker config: %w", err)
+	}
+
 	_, _ = fmt.Fprintf(logOut, "Starting agentelegraph broker at %s (db: %s)\n", mcpURL, dbPath)
 	brokerStart := time.Now()
-	brokerCmd, err := spawnBroker(ctx, cfg.brokerBin, port, dbPath, logsDir)
+	brokerCmd, err := spawnBroker(ctx, cfg.brokerBin, port, dbPath, brokerConfigPath, logsDir)
 	if err != nil {
 		return BenchmarkReport{}, fmt.Errorf("spawn broker: %w", err)
 	}
@@ -269,7 +280,6 @@ func runTestInDir(ctx context.Context, cfg *liveTestConfig, root string, logOut 
 	}
 	brokerStartupMs := uint64(time.Since(brokerStart).Milliseconds())
 
-	agents := cfg.agents
 	relayPeers := agents[1:]
 	initiator := agents[0]
 	waitSecs := uint64(30)
@@ -292,7 +302,7 @@ func runTestInDir(ctx context.Context, cfg *liveTestConfig, root string, logOut 
 		if idx+1 < len(relayPeers) {
 			nextAgent = relayPeers[idx+1]
 		}
-		prompt := buildRelayPrompt(agent, nextAgent, root, waitSecs)
+		prompt := buildRelayPrompt(agent, nextAgent, sessionSecrets[testSessionID(agent)], root, waitSecs)
 		spawned, err := spawnAgent(agentCtx, agent, root, logsDir, mcpURL, prompt, cfg.timeoutSeconds, cfg.testContinue, false)
 		if err != nil {
 			return BenchmarkReport{}, fmt.Errorf("spawn relay %s: %w", agent, err)
@@ -320,7 +330,7 @@ func runTestInDir(ctx context.Context, cfg *liveTestConfig, root string, logOut 
 
 	// 3. Spawn initiator.
 	firstTarget := relayPeers[0]
-	initPrompt := buildInitiatorPrompt(initiator, firstTarget, agents, nonce, root, waitSecs)
+	initPrompt := buildInitiatorPrompt(initiator, firstTarget, agents, sessionSecrets[testSessionID(initiator)], nonce, root, waitSecs)
 	_, _ = fmt.Fprintf(logOut, "Launching initiator %s -> %s (nonce: %s)\n", testSessionID(initiator), testSessionID(firstTarget), nonce)
 	initSpawned, err := spawnAgent(agentCtx, initiator, root, logsDir, mcpURL, initPrompt, cfg.timeoutSeconds, cfg.testContinue, false)
 	if err != nil {
@@ -350,7 +360,7 @@ func runTestInDir(ctx context.Context, cfg *liveTestConfig, root string, logOut 
 		return BenchmarkReport{}, fmt.Errorf("one or more agent CLIs exited non-zero: %s", strings.Join(failedAgents, ", "))
 	}
 
-	sessions, messages, err := readBrokerTelemetry(ctx, brokerClient)
+	sessions, messages, err := readBrokerTelemetry(ctx, brokerClient, sessionSecrets)
 	if err != nil {
 		return BenchmarkReport{}, fmt.Errorf("read broker telemetry: %w", err)
 	}
@@ -358,7 +368,7 @@ func runTestInDir(ctx context.Context, cfg *liveTestConfig, root string, logOut 
 	// 4. Optionally benchmark --continue resume.
 	var continueRows []ContinueResumeBenchmark
 	if cfg.testContinue {
-		continueRows, err = runContinueResumePhase(ctx, agents, root, logsDir, brokerClient, mcpURL, nonce, cfg.timeoutSeconds, logOut)
+		continueRows, err = runContinueResumePhase(ctx, agents, sessionSecrets, root, logsDir, brokerClient, mcpURL, nonce, cfg.timeoutSeconds, logOut)
 		if err != nil {
 			return BenchmarkReport{}, err
 		}
@@ -380,7 +390,48 @@ func runTestInDir(ctx context.Context, cfg *liveTestConfig, root string, logOut 
 	})
 }
 
-func spawnBroker(ctx context.Context, brokerBin string, port uint16, dbPath, logsDir string) (*exec.Cmd, error) {
+func writeLiveTestBrokerConfig(root, dbPath string, sessionSecrets map[string]string) (string, error) {
+	secretsDir := filepath.Join(root, "secrets")
+	if err := os.MkdirAll(secretsDir, 0o700); err != nil {
+		return "", err
+	}
+	sids := make([]string, 0, len(sessionSecrets))
+	for sid := range sessionSecrets {
+		sids = append(sids, sid)
+	}
+	sort.Strings(sids)
+
+	identities := make(map[string]map[string]any, len(sids))
+	for _, sid := range sids {
+		secretPath := filepath.Join(secretsDir, sid+".secret")
+		if err := os.WriteFile(secretPath, []byte(sessionSecrets[sid]+"\n"), 0o600); err != nil {
+			return "", err
+		}
+		identities[sid] = map[string]any{
+			"secret_file":    secretPath,
+			"allow_takeover": true,
+		}
+	}
+	doc := map[string]any{
+		"storage": map[string]any{
+			"bbolt_path": dbPath,
+		},
+		"sessions": map[string]any{
+			"identities": identities,
+		},
+	}
+	encoded, err := yaml.Marshal(doc)
+	if err != nil {
+		return "", err
+	}
+	cfgPath := filepath.Join(root, "broker.yaml")
+	if err := os.WriteFile(cfgPath, encoded, 0o600); err != nil {
+		return "", err
+	}
+	return cfgPath, nil
+}
+
+func spawnBroker(ctx context.Context, brokerBin string, port uint16, dbPath, brokerConfigPath, logsDir string) (*exec.Cmd, error) {
 	stdoutFile, err := os.Create(filepath.Join(logsDir, "broker.stdout.log"))
 	if err != nil {
 		return nil, err
@@ -392,6 +443,7 @@ func spawnBroker(ctx context.Context, brokerBin string, port uint16, dbPath, log
 	}
 	cmd := exec.CommandContext(ctx, brokerBin,
 		"serve",
+		"--config", brokerConfigPath,
 		"--host", "127.0.0.1",
 		"--port", strconv.Itoa(int(port)),
 		"--log-level", "info",
@@ -463,13 +515,34 @@ func waitForSessions(
 	}
 }
 
-func readBrokerTelemetry(ctx context.Context, brokerClient *client.BrokerClient) ([]StoredSessionRow, []StoredMessageRow, error) {
+func storedMessageRowFromQuery(m query.MessageQueryRow) StoredMessageRow {
+	body := ""
+	if m.Body != nil {
+		body = *m.Body
+	}
+	var delivered *int64
+	if m.DeliveredAt != nil {
+		v := m.DeliveredAt.Int64()
+		delivered = &v
+	}
+	return StoredMessageRow{
+		ID:            m.ID.Int64(),
+		FromSession:   m.FromSession.String(),
+		ToSession:     m.ToSession.String(),
+		Body:          body,
+		DeliveryState: string(m.State),
+		CreatedAtMs:   m.CreatedAt.Int64(),
+		DeliveredAtMs: delivered,
+	}
+}
+
+func readBrokerSessions(ctx context.Context, brokerClient *client.BrokerClient) ([]StoredSessionRow, error) {
 	sessResp, err := brokerClient.Query(ctx, query.Query{View: query.QueryViewSessions})
 	if err != nil {
-		return nil, nil, fmt.Errorf("query sessions: %w", err)
+		return nil, fmt.Errorf("query sessions: %w", err)
 	}
 	if !sessResp.IsSuccess() || sessResp.Data == nil {
-		return nil, nil, fmt.Errorf("query sessions returned HTTP %d", sessResp.StatusCode)
+		return nil, fmt.Errorf("query sessions returned HTTP %d", sessResp.StatusCode)
 	}
 	sessions := make([]StoredSessionRow, 0, len(sessResp.Data.Data.Sessions))
 	for _, s := range sessResp.Data.Data.Sessions {
@@ -481,43 +554,77 @@ func readBrokerTelemetry(ctx context.Context, brokerClient *client.BrokerClient)
 		})
 	}
 	sort.Slice(sessions, func(i, j int) bool { return sessions[i].SessionID < sessions[j].SessionID })
+	return sessions, nil
+}
 
-	incBody := true
+func readBrokerTelemetry(
+	ctx context.Context,
+	brokerClient *client.BrokerClient,
+	sessionSecrets map[string]string,
+) ([]StoredSessionRow, []StoredMessageRow, error) {
+	sessions, err := readBrokerSessions(ctx, brokerClient)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	limit := query.MaxQueryLimit
 	sortOrder := query.QuerySortIDAsc
-	msgResp, err := brokerClient.Query(ctx, query.Query{
+	noBody := false
+	metaResp, err := brokerClient.Query(ctx, query.Query{
 		View:        query.QueryViewMessages,
-		IncludeBody: &incBody,
+		IncludeBody: &noBody,
 		Limit:       &limit,
 		Sort:        &sortOrder,
 	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("query messages: %w", err)
+		return nil, nil, fmt.Errorf("query messages metadata: %w", err)
 	}
-	if !msgResp.IsSuccess() || msgResp.Data == nil {
-		return nil, nil, fmt.Errorf("query messages returned HTTP %d", msgResp.StatusCode)
+	if !metaResp.IsSuccess() || metaResp.Data == nil {
+		return nil, nil, fmt.Errorf("query messages metadata returned HTTP %d", metaResp.StatusCode)
 	}
-	messages := make([]StoredMessageRow, 0, len(msgResp.Data.Data.Messages))
-	for _, m := range msgResp.Data.Data.Messages {
-		body := ""
-		if m.Body != nil {
-			body = *m.Body
+
+	byID := make(map[int64]StoredMessageRow, len(metaResp.Data.Data.Messages))
+	for _, m := range metaResp.Data.Data.Messages {
+		row := storedMessageRowFromQuery(m)
+		byID[row.ID] = row
+	}
+
+	sids := make([]string, 0, len(sessionSecrets))
+	for sid, secret := range sessionSecrets {
+		if strings.TrimSpace(sid) != "" && strings.TrimSpace(secret) != "" {
+			sids = append(sids, sid)
 		}
-		var delivered *int64
-		if m.DeliveredAt != nil {
-			v := m.DeliveredAt.Int64()
-			delivered = &v
-		}
-		messages = append(messages, StoredMessageRow{
-			ID:            m.ID.Int64(),
-			FromSession:   m.FromSession.String(),
-			ToSession:     m.ToSession.String(),
-			Body:          body,
-			DeliveryState: string(m.State),
-			CreatedAtMs:   m.CreatedAt.Int64(),
-			DeliveredAtMs: delivered,
-		})
 	}
+	sort.Strings(sids)
+
+	incBody := true
+	for _, sid := range sids {
+		msgResp, err := brokerClient.QueryWithAuth(ctx, query.Query{
+			View:        query.QueryViewMessages,
+			IncludeBody: &incBody,
+			Limit:       &limit,
+			Sort:        &sortOrder,
+		}, sid, sessionSecrets[sid])
+		if err != nil {
+			return nil, nil, fmt.Errorf("query messages for session %q: %w", sid, err)
+		}
+		if !msgResp.IsSuccess() || msgResp.Data == nil {
+			return nil, nil, fmt.Errorf("query messages for session %q returned HTTP %d", sid, msgResp.StatusCode)
+		}
+		for _, m := range msgResp.Data.Data.Messages {
+			row := storedMessageRowFromQuery(m)
+			if existing, exists := byID[row.ID]; exists && row.Body == "" {
+				row.Body = existing.Body
+			}
+			byID[row.ID] = row
+		}
+	}
+
+	messages := make([]StoredMessageRow, 0, len(byID))
+	for _, row := range byID {
+		messages = append(messages, row)
+	}
+	sort.Slice(messages, func(i, j int) bool { return messages[i].ID < messages[j].ID })
 	return sessions, messages, nil
 }
 
@@ -638,6 +745,7 @@ func collectAgent(h harness.Harness, role AgentRole, sp spawnedAgent, logsDir st
 func runContinueResumePhase(
 	ctx context.Context,
 	agents []harness.Harness,
+	sessionSecrets map[string]string,
 	root, logsDir string,
 	brokerClient *client.BrokerClient,
 	mcpURL, nonce string,
@@ -662,7 +770,7 @@ func runContinueResumePhase(
 		}
 
 		contNonce := fmt.Sprintf("%s-cont-%s", nonce, adapter.BinaryName)
-		prompt := buildContinuePrompt(h, root, contNonce)
+		prompt := buildContinuePrompt(h, sessionSecrets[sid], root, contNonce)
 		_, _ = fmt.Fprintf(logOut, "  [continue:%-8s] resuming session %s via --continue\n", adapter.BinaryName, sid)
 
 		contCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSeconds+30)*time.Second)
@@ -680,7 +788,7 @@ func runContinueResumePhase(
 			exitCode = &c
 		}
 
-		postSessions, _, err := readBrokerTelemetry(ctx, brokerClient)
+		postSessions, err := readBrokerSessions(ctx, brokerClient)
 		if err != nil {
 			return nil, err
 		}

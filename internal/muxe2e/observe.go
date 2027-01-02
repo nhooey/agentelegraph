@@ -16,6 +16,7 @@ import (
 
 	"github.com/nhooey/agentelegraph/internal/client"
 	"github.com/nhooey/agentelegraph/internal/core"
+	"github.com/nhooey/agentelegraph/internal/core/harness"
 	"github.com/nhooey/agentelegraph/internal/core/query"
 	"github.com/nhooey/agentelegraph/internal/protocol"
 )
@@ -165,6 +166,27 @@ func ReadBrokerPort(runDir string) (uint16, bool) {
 	return uint16(v), true
 }
 
+// BrokerAdminTokenPath returns the path to the per-run broker admin token file.
+func BrokerAdminTokenPath(runDir string) string {
+	return filepath.Join(runDir, "broker.admin.token")
+}
+
+// ReadBrokerAdminToken reads the per-run broker admin token from `<runDir>/broker.admin.token`.
+func ReadBrokerAdminToken(runDir string) (string, bool) {
+	if runDir == "" {
+		return "", false
+	}
+	raw, err := os.ReadFile(BrokerAdminTokenPath(runDir))
+	if err != nil {
+		return "", false
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return "", false
+	}
+	return trimmed, true
+}
+
 // QueryActiveSessions fetches active sessions from the running broker via HTTP POST /query.
 func QueryActiveSessions(ctx context.Context, c *client.BrokerClient) ([]query.SessionQueryRow, error) {
 	resp, err := c.Query(ctx, query.Query{View: query.QueryViewSessions})
@@ -197,49 +219,143 @@ func QueryMessagesMetadata(ctx context.Context, c *client.BrokerClient) ([]query
 	return resp.Data.Data.Messages, nil
 }
 
-func loadMockPeerSecret(runDir, sessionID string) (string, bool) {
+type peerCredential struct {
+	SessionID     string
+	SessionSecret string
+}
+
+func loadPeerSecret(runDir, sessionID string) (string, bool) {
 	if runDir == "" || sessionID == "" {
 		return "", false
 	}
-	matches, err := filepath.Glob(filepath.Join(runDir, "config", "mock-state-*.json"))
-	if err != nil {
-		return "", false
-	}
-	for _, path := range matches {
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			continue
+	if matches, err := filepath.Glob(filepath.Join(runDir, "config", "mock-state-*.json")); err == nil {
+		sort.Strings(matches)
+		for _, path := range matches {
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				continue
+			}
+			var saved mockPeerStateFile
+			if json.Unmarshal(raw, &saved) == nil && saved.SessionID == sessionID && saved.SessionSecret != "" {
+				return saved.SessionSecret, true
+			}
 		}
-		var saved mockPeerStateFile
-		if json.Unmarshal(raw, &saved) == nil && saved.SessionID == sessionID && saved.SessionSecret != "" {
-			return saved.SessionSecret, true
+	}
+	if xdgDirs, err := filepath.Glob(filepath.Join(runDir, "xdg-state-*")); err == nil {
+		sort.Strings(xdgDirs)
+		for _, xdgDir := range xdgDirs {
+			if rec, ok := client.FindCredentialBySessionID(filepath.Join(xdgDir, "agentelegraph"), sessionID, nil); ok {
+				if sec, hasSec := client.NonEmptyTrimmedPtr(rec.SessionSecret); hasSec {
+					return sec, true
+				}
+			}
 		}
 	}
 	return "", false
 }
 
-// QueryMessages fetches messages from the running broker via HTTP POST /query,
-// authenticating with the peer's mock state secret to include bodies when available.
-func QueryMessages(ctx context.Context, c *client.BrokerClient, runDir, sessionID string) ([]query.MessageQueryRow, error) {
+func loadAllPeerCredentials(runDir string) []peerCredential {
+	if runDir == "" {
+		return nil
+	}
+	type stampedCred struct {
+		secret    string
+		updatedMs int64
+	}
+	bySession := map[string]stampedCred{}
+	record := func(sid, secret string, updatedMs int64) {
+		sid = strings.TrimSpace(sid)
+		secret = strings.TrimSpace(secret)
+		if sid == "" || secret == "" {
+			return
+		}
+		if prev, exists := bySession[sid]; !exists || updatedMs >= prev.updatedMs {
+			bySession[sid] = stampedCred{secret: secret, updatedMs: updatedMs}
+		}
+	}
+
+	if matches, err := filepath.Glob(filepath.Join(runDir, "config", "mock-state-*.json")); err == nil {
+		sort.Strings(matches)
+		for _, path := range matches {
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				continue
+			}
+			var saved mockPeerStateFile
+			if json.Unmarshal(raw, &saved) == nil {
+				record(saved.SessionID, saved.SessionSecret, 0)
+			}
+		}
+	}
+	if xdgDirs, err := filepath.Glob(filepath.Join(runDir, "xdg-state-*")); err == nil {
+		sort.Strings(xdgDirs)
+		adapters := harness.All()
+		for _, xdgDir := range xdgDirs {
+			stateRoot := filepath.Join(xdgDir, "agentelegraph")
+			for _, adapter := range adapters {
+				dir := client.HarnessStateDir(stateRoot, adapter.Harness)
+				for _, entry := range client.ScanLockedJSONDir[client.SessionCredentialRecord](dir) {
+					sid, hasID := client.NonEmptyTrimmedPtr(entry.Value.SessionID)
+					sec, hasSec := client.NonEmptyTrimmedPtr(entry.Value.SessionSecret)
+					if !hasID || !hasSec {
+						continue
+					}
+					ts := entry.Value.UpdatedAtMs
+					if ts <= 0 && !entry.Mtime.IsZero() {
+						ts = entry.Mtime.UnixMilli()
+					}
+					record(sid, sec, ts)
+				}
+			}
+		}
+	}
+
+	out := make([]peerCredential, 0, len(bySession))
+	for sid, cred := range bySession {
+		out = append(out, peerCredential{
+			SessionID:     sid,
+			SessionSecret: cred.secret,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].SessionID < out[j].SessionID })
+	return out
+}
+
+func messageBodyMatches(body *string, substring string) bool {
+	if substring == "" {
+		return true
+	}
+	return body != nil && strings.Contains(*body, substring)
+}
+
+func queryMessagesForParticipants(ctx context.Context, c *client.BrokerClient, runDir string, sessionIDs ...string) ([]query.MessageQueryRow, error) {
 	limit := query.MaxQueryLimit
 	sortOrder := query.QuerySortIDAsc
-	if secret, ok := loadMockPeerSecret(runDir, sessionID); ok {
-		incBody := true
-		resp, err := c.QueryWithAuth(ctx, query.Query{
-			View:        query.QueryViewMessages,
-			IncludeBody: &incBody,
-			Limit:       &limit,
-			Sort:        &sortOrder,
-		}, sessionID, secret)
-		if err != nil {
-			return nil, fmt.Errorf("POST /query (messages) failed: %w", err)
+	for _, sid := range sessionIDs {
+		if secret, ok := loadPeerSecret(runDir, sid); ok {
+			incBody := true
+			resp, err := c.QueryWithAuth(ctx, query.Query{
+				View:        query.QueryViewMessages,
+				IncludeBody: &incBody,
+				Limit:       &limit,
+				Sort:        &sortOrder,
+			}, sid, secret)
+			if err != nil {
+				return nil, fmt.Errorf("POST /query (messages) failed: %w", err)
+			}
+			if !resp.IsSuccess() || resp.Data == nil {
+				return nil, fmt.Errorf("POST /query (messages) returned HTTP %d", resp.StatusCode)
+			}
+			return resp.Data.Data.Messages, nil
 		}
-		if !resp.IsSuccess() || resp.Data == nil {
-			return nil, fmt.Errorf("POST /query (messages) returned HTTP %d", resp.StatusCode)
-		}
-		return resp.Data.Data.Messages, nil
 	}
 	return QueryMessagesMetadata(ctx, c)
+}
+
+// QueryMessages fetches messages from the running broker via HTTP POST /query,
+// authenticating with stored peer credentials to include bodies when available.
+func QueryMessages(ctx context.Context, c *client.BrokerClient, runDir, sessionID string) ([]query.MessageQueryRow, error) {
+	return queryMessagesForParticipants(ctx, c, runDir, sessionID)
 }
 
 // SessionIsRegistered reports whether sessionID is present in sessions.
@@ -263,12 +379,13 @@ func SessionIsListening(sessions []query.SessionQueryRow, sessionID string) bool
 }
 
 // CountMatchingMessages counts messages matching from/to/state/substring via HTTP POST /query.
+// When bodySubstring is non-empty, messages with nil bodies never match.
 func CountMatchingMessages(
 	ctx context.Context,
 	c *client.BrokerClient,
 	runDir, fromSession, toSession, deliveryState, bodySubstring string,
 ) (int, error) {
-	msgs, err := QueryMessages(ctx, c, runDir, fromSession)
+	msgs, err := queryMessagesForParticipants(ctx, c, runDir, fromSession, toSession)
 	if err != nil {
 		return 0, err
 	}
@@ -280,7 +397,7 @@ func CountMatchingMessages(
 		if string(m.State) != deliveryState {
 			continue
 		}
-		if bodySubstring != "" && m.Body != nil && !strings.Contains(*m.Body, bodySubstring) {
+		if !messageBodyMatches(m.Body, bodySubstring) {
 			continue
 		}
 		count++
@@ -295,7 +412,7 @@ func ExtractRoundTripTimings(
 	c *client.BrokerClient,
 	runDir, senderSID, receiverSID, pingSubstr, pongSubstr string,
 ) (pingDeliveryMs, pongDeliveryMs, turnAroundMs *int64) {
-	msgs, err := QueryMessages(ctx, c, runDir, senderSID)
+	msgs, err := queryMessagesForParticipants(ctx, c, runDir, senderSID, receiverSID)
 	if err != nil {
 		return nil, nil, nil
 	}
@@ -305,10 +422,10 @@ func ExtractRoundTripTimings(
 		if m.State != core.DeliveryStateDelivered || m.DeliveredAt == nil {
 			continue
 		}
-		if pingMsg == nil && m.FromSession.String() == senderSID && m.ToSession.String() == receiverSID && (m.Body == nil || strings.Contains(*m.Body, pingSubstr)) {
+		if pingMsg == nil && m.FromSession.String() == senderSID && m.ToSession.String() == receiverSID && messageBodyMatches(m.Body, pingSubstr) {
 			pingMsg = m
 		}
-		if pongMsg == nil && m.FromSession.String() == receiverSID && m.ToSession.String() == senderSID && (m.Body == nil || strings.Contains(*m.Body, pongSubstr)) {
+		if pongMsg == nil && m.FromSession.String() == receiverSID && m.ToSession.String() == senderSID && messageBodyMatches(m.Body, pongSubstr) {
 			pongMsg = m
 		}
 		if pingMsg != nil && pongMsg != nil {

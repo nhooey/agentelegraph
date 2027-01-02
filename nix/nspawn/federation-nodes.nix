@@ -55,8 +55,6 @@ let
 
       environment.systemPackages = [
         pkgs.curl
-        pkgs.jq
-        pkgs.python3
       ];
 
       # Pre-create the runtime secret directory owned by the broker service user so the

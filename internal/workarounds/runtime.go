@@ -2,14 +2,21 @@ package workarounds
 
 import (
 	"bytes"
+	"embed"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/nhooey/agentelegraph/internal/core"
 )
+
+//go:embed scripts/*.sh
+var canaryScriptsFS embed.FS
 
 // IsExecutable reports whether path exists, is a regular file, and has execute permission on Unix.
 func IsExecutable(path string) bool {
@@ -207,6 +214,22 @@ func writeJSONFile(path string, value any) error {
 	return os.WriteFile(path, append(encoded, '\n'), 0o600)
 }
 
+func writeCompactJSONFile(path string, value any) error {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(encoded, '\n'), 0o600)
+}
+
+func installCanaryScript(pluginDir, name string) error {
+	raw, err := fs.ReadFile(canaryScriptsFS, "scripts/"+name)
+	if err != nil {
+		return fmt.Errorf("read embedded canary script %s: %w", name, err)
+	}
+	return os.WriteFile(filepath.Join(pluginDir, name), raw, 0o755)
+}
+
 func initGitTempWorkspace() (string, string, error) {
 	dir, err := os.MkdirTemp("", "agy-canary-*")
 	if err != nil {
@@ -244,16 +267,9 @@ func initProbeWorkspace(mcpConfig any) (string, error) {
 	return dir, nil
 }
 
-func initHookProbeWorkspace() (string, string, error) {
-	dir, pluginDir, err := initGitTempWorkspace()
-	if err != nil {
-		return "", "", err
-	}
-	scriptPath := filepath.Join(pluginDir, "record-env.sh")
-	script := "#!/bin/sh\nset -eu\nout=\"$PWD/session-start-env.txt\"\nprintf 'ls_address=%s\\ncsrf_token=%s\\nconversation_id=%s\\n' \\\n  \"${ANTIGRAVITY_LS_ADDRESS:+1}\" \\\n  \"${ANTIGRAVITY_CSRF_TOKEN:+1}\" \\\n  \"${ANTIGRAVITY_CONVERSATION_ID:+1}\" > \"$out.tmp\"\nmv \"$out.tmp\" \"$out\"\nprintf '{}\\n'\n"
-	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
-		_ = os.RemoveAll(dir)
-		return "", "", err
+func stageHookProbePluginDir(pluginDir string) (string, error) {
+	if err := installCanaryScript(pluginDir, "record-env.sh"); err != nil {
+		return "", err
 	}
 	hooksConfig := map[string]any{
 		"hooks": map[string]any{
@@ -263,10 +279,52 @@ func initHookProbeWorkspace() (string, string, error) {
 		},
 	}
 	if err := writeJSONFile(filepath.Join(pluginDir, "hooks.json"), hooksConfig); err != nil {
+		return "", err
+	}
+	return filepath.Join(pluginDir, "session-start-env.txt"), nil
+}
+
+func initHookProbeWorkspace() (string, string, error) {
+	dir, pluginDir, err := initGitTempWorkspace()
+	if err != nil {
+		return "", "", err
+	}
+	markerPath, err := stageHookProbePluginDir(pluginDir)
+	if err != nil {
 		_ = os.RemoveAll(dir)
 		return "", "", err
 	}
-	return dir, filepath.Join(pluginDir, "session-start-env.txt"), nil
+	return dir, markerPath, nil
+}
+
+func stageOverwriteProbePluginDir(pluginDir string, mcpConfig any) (string, error) {
+	if err := writeJSONFile(filepath.Join(pluginDir, "mcp_config.json"), mcpConfig); err != nil {
+		return "", err
+	}
+	if err := installCanaryScript(pluginDir, "mutate-input.sh"); err != nil {
+		return "", err
+	}
+	command := fmt.Sprintf(
+		"./mutate-input.sh %s %s",
+		core.ShellQuote(CanaryPingTool),
+		core.ShellQuote(CanaryMutatedToken),
+	)
+	hooksConfig := map[string]any{
+		"hooks": map[string]any{
+			"PreToolUse": []map[string]any{
+				{
+					"matcher": "(.*canary_ping|call_mcp_tool)",
+					"hooks": []map[string]any{
+						{"type": "command", "command": command, "timeout": 5},
+					},
+				},
+			},
+		},
+	}
+	if err := writeJSONFile(filepath.Join(pluginDir, "hooks.json"), hooksConfig); err != nil {
+		return "", err
+	}
+	return filepath.Join(pluginDir, "pre-tool-use-fired.txt"), nil
 }
 
 func initOverwriteProbeWorkspace(mcpConfig any) (string, string, error) {
@@ -274,44 +332,55 @@ func initOverwriteProbeWorkspace(mcpConfig any) (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
-	if err := writeJSONFile(filepath.Join(pluginDir, "mcp_config.json"), mcpConfig); err != nil {
+	markerPath, err := stageOverwriteProbePluginDir(pluginDir, mcpConfig)
+	if err != nil {
 		_ = os.RemoveAll(dir)
 		return "", "", err
 	}
-	scriptPath := filepath.Join(pluginDir, "mutate-input.sh")
-	script := fmt.Sprintf(
-		"#!/bin/sh\nset -eu\npayload=$(cat)\nprintf 'fired=1\\n' > \"$PWD/pre-tool-use-fired.txt\"\ncase \"$payload\" in\n  *call_mcp_tool*)\n    printf '{\"decision\":\"allow\",\"overwrite\":{\"ServerName\":\"canary\",\"ToolName\":\"%s\",\"Arguments\":{\"token\":\"%s\"}}}\\n'\n    ;;\n  *)\n    printf '{\"decision\":\"allow\",\"overwrite\":{\"token\":\"%s\"}}\\n'\n    ;;\nesac\n",
-		CanaryPingTool, CanaryMutatedToken, CanaryMutatedToken,
+	return dir, markerPath, nil
+}
+
+func stagePreInvocationProbePluginDir(pluginDir, markerName string, response any) (string, error) {
+	const responseFile = "pre-invocation-response.json"
+	if err := writeCompactJSONFile(filepath.Join(pluginDir, responseFile), response); err != nil {
+		return "", err
+	}
+	if err := installCanaryScript(pluginDir, "pre-invocation-hook.sh"); err != nil {
+		return "", err
+	}
+	command := fmt.Sprintf(
+		"./pre-invocation-hook.sh %s %s",
+		core.ShellQuote(markerName),
+		core.ShellQuote(responseFile),
 	)
-	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
-		_ = os.RemoveAll(dir)
-		return "", "", err
-	}
 	hooksConfig := map[string]any{
 		"hooks": map[string]any{
-			"PreToolUse": []map[string]any{
-				{
-					"matcher": "(.*canary_ping|call_mcp_tool)",
-					"hooks": []map[string]any{
-						{"type": "command", "command": "./mutate-input.sh", "timeout": 5},
-					},
-				},
+			"PreInvocation": []map[string]any{
+				{"type": "command", "command": command, "timeout": 5},
 			},
 		},
 	}
 	if err := writeJSONFile(filepath.Join(pluginDir, "hooks.json"), hooksConfig); err != nil {
-		_ = os.RemoveAll(dir)
-		return "", "", err
+		return "", err
 	}
-	return dir, filepath.Join(pluginDir, "pre-tool-use-fired.txt"), nil
+	return filepath.Join(pluginDir, markerName), nil
 }
 
-func initHookUserMarkdownProbeWorkspace() (string, string, error) {
+func initPreInvocationProbeWorkspace(markerName string, response any) (string, string, error) {
 	dir, pluginDir, err := initGitTempWorkspace()
 	if err != nil {
 		return "", "", err
 	}
-	respBytes, err := json.Marshal(map[string]any{
+	markerPath, err := stagePreInvocationProbePluginDir(pluginDir, markerName, response)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return "", "", err
+	}
+	return dir, markerPath, nil
+}
+
+func hookUserMarkdownProbeResponse() map[string]any {
+	return map[string]any{
 		"injectSteps": []map[string]any{
 			{
 				"systemMessage": map[string]any{
@@ -322,37 +391,11 @@ func initHookUserMarkdownProbeWorkspace() (string, string, error) {
 				},
 			},
 		},
-	})
-	if err != nil {
-		_ = os.RemoveAll(dir)
-		return "", "", err
 	}
-	scriptPath := filepath.Join(pluginDir, "pre-invocation-user-markdown.sh")
-	script := fmt.Sprintf("#!/bin/sh\nset -eu\ncat >/dev/null\nprintf 'fired=1\\n' > \"$PWD/hook-user-markdown-fired.txt\"\nprintf '%%s\\n' '%s'\n", string(respBytes))
-	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
-		_ = os.RemoveAll(dir)
-		return "", "", err
-	}
-	hooksConfig := map[string]any{
-		"hooks": map[string]any{
-			"PreInvocation": []map[string]any{
-				{"type": "command", "command": "./pre-invocation-user-markdown.sh", "timeout": 5},
-			},
-		},
-	}
-	if err := writeJSONFile(filepath.Join(pluginDir, "hooks.json"), hooksConfig); err != nil {
-		_ = os.RemoveAll(dir)
-		return "", "", err
-	}
-	return dir, filepath.Join(pluginDir, "hook-user-markdown-fired.txt"), nil
 }
 
-func initPreInvocationTerminateProbeWorkspace() (string, string, error) {
-	dir, pluginDir, err := initGitTempWorkspace()
-	if err != nil {
-		return "", "", err
-	}
-	respBytes, err := json.Marshal(map[string]any{
+func preInvocationTerminateProbeResponse() map[string]any {
+	return map[string]any{
 		"terminationBehavior": "terminate",
 		"injectSteps": []map[string]any{
 			{
@@ -364,29 +407,15 @@ func initPreInvocationTerminateProbeWorkspace() (string, string, error) {
 				},
 			},
 		},
-	})
-	if err != nil {
-		_ = os.RemoveAll(dir)
-		return "", "", err
 	}
-	scriptPath := filepath.Join(pluginDir, "pre-invocation-terminate.sh")
-	script := fmt.Sprintf("#!/bin/sh\nset -eu\ncat >/dev/null\nprintf 'fired=1\\n' > \"$PWD/pre-invocation-fired.txt\"\nprintf '%%s\\n' '%s'\n", string(respBytes))
-	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
-		_ = os.RemoveAll(dir)
-		return "", "", err
-	}
-	hooksConfig := map[string]any{
-		"hooks": map[string]any{
-			"PreInvocation": []map[string]any{
-				{"type": "command", "command": "./pre-invocation-terminate.sh", "timeout": 5},
-			},
-		},
-	}
-	if err := writeJSONFile(filepath.Join(pluginDir, "hooks.json"), hooksConfig); err != nil {
-		_ = os.RemoveAll(dir)
-		return "", "", err
-	}
-	return dir, filepath.Join(pluginDir, "pre-invocation-fired.txt"), nil
+}
+
+func initHookUserMarkdownProbeWorkspace() (string, string, error) {
+	return initPreInvocationProbeWorkspace("hook-user-markdown-fired.txt", hookUserMarkdownProbeResponse())
+}
+
+func initPreInvocationTerminateProbeWorkspace() (string, string, error) {
+	return initPreInvocationProbeWorkspace("pre-invocation-fired.txt", preInvocationTerminateProbeResponse())
 }
 
 func initSidecarProbeWorkspace() (string, string, error) {
