@@ -1,6 +1,7 @@
 package config_test
 
 import (
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -134,7 +135,7 @@ storage:
     rules:
       - match_session: "ephemeral-*"
         when_age: "2d"
-      - match_thread: "ci/{build,test}-*"
+      - match_thread: "ci/build-*"
         when_count: 500
         when_size_bytes: 1048576
 `
@@ -227,13 +228,13 @@ func TestStorageArchiveInvalidConfigFailFast(t *testing.T) {
 			yaml: "storage:\n  archive:\n    compact_min_reclaim_ratio: 1.2\n",
 		},
 		{
-			name:       "invalid match_session glob pattern",
-			yaml:       "storage:\n  archive:\n    rules:\n      - match_session: \"[unclosed\"\n        when_age: \"2d\"\n",
+			name:       "blank match_session glob pattern",
+			yaml:       "storage:\n  archive:\n    rules:\n      - match_session: \"   \"\n        when_age: \"2d\"\n",
 			wantSubstr: "match_session",
 		},
 		{
-			name:       "invalid match_thread glob pattern",
-			yaml:       "storage:\n  archive:\n    rules:\n      - match_thread: \"{broken\"\n        when_age: \"2d\"\n",
+			name:       "blank match_thread glob pattern",
+			yaml:       "storage:\n  archive:\n    rules:\n      - match_thread: \"   \"\n        when_age: \"2d\"\n",
 			wantSubstr: "match_thread",
 		},
 		{
@@ -300,5 +301,18 @@ func TestValidateConfigDirectRejectsInvalidArchivePolicy(t *testing.T) {
 	badOrder.Storage.Archive.MaxAge = "5d"
 	if err := config.ValidateConfig(badOrder); err == nil {
 		t.Fatalf("expected ValidateConfig to reject min_age > max_age")
+	}
+
+	overBytes := eff.Config
+	overBytes.Storage.Archive.MaxActiveBytes = math.MaxInt64 + 1
+	if err := config.ValidateConfig(overBytes); err == nil {
+		t.Fatalf("expected ValidateConfig to reject max_active_bytes > MaxInt64")
+	}
+
+	overRuleCount := uint64(math.MaxInt64 + 1)
+	overRule := eff.Config
+	overRule.Storage.Archive.Rules = []config.ArchiveRetentionRuleConfig{{WhenCount: &overRuleCount}}
+	if err := config.ValidateConfig(overRule); err == nil {
+		t.Fatalf("expected ValidateConfig to reject rule when_count > MaxInt64")
 	}
 }

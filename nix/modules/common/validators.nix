@@ -1,11 +1,8 @@
 { lib }:
 let
   inherit (lib)
-    concatLists
     hasInfix
     hasPrefix
-    isDerivation
-    mapAttrsToList
     removePrefix
     toIntBase10
     ;
@@ -141,32 +138,10 @@ let
     );
 
   isStorePathStr = value: hasPrefix builtins.storeDir (toString value);
-
-  isExternalPlugin = value: builtins.isAttrs value && (value._isExternalPlugin or false);
-
-  collectExternalPlugins =
-    path: value:
-    if isExternalPlugin value then
-      [
-        {
-          inherit path;
-          plugin = value;
-        }
-      ]
-    else if builtins.isAttrs value && !isDerivation value then
-      concatLists (
-        mapAttrsToList (
-          name: child: if hasPrefix "_" name then [ ] else collectExternalPlugins (path ++ [ name ]) child
-        ) value
-      )
-    else
-      [ ];
 in
 {
   inherit
-    collectExternalPlugins
     hasNoWhitespaceOrControl
-    isExternalPlugin
     isNonEmptyStr
     isPositiveRetentionDuration
     isStorePathStr

@@ -5,16 +5,12 @@
 let
   inherit (lib)
     concatLists
-    concatMap
-    concatStringsSep
-    getExe
     imap0
     mapAttrsToList
     optional
     ;
 
   inherit (validators)
-    collectExternalPlugins
     hasNoWhitespaceOrControl
     isNonEmptyStr
     isPositiveRetentionDuration
@@ -27,41 +23,6 @@ let
     isValidRetentionDuration
     isValidStreamName
     ;
-
-  mkExternalPluginAssertions =
-    path: plugin:
-    let
-      optionPath = concatStringsSep "." path;
-      kind = plugin.kind or "external";
-      expectedCommand = if plugin.package != null then getExe plugin.package else "";
-      hasExternalFields =
-        plugin.package != null
-        || plugin.command != null
-        || plugin.args != [ ]
-        || plugin.env != { }
-        || plugin.timeoutMs != null
-        || plugin.startup != null
-        || plugin.restartPolicy != null;
-    in
-    if kind == "external" then
-      [
-        {
-          assertion = isNonEmptyStr plugin.command;
-          message = "${optionPath} must set either `package` or a non-empty `command`.";
-        }
-        {
-          assertion =
-            plugin.package == null || !isNonEmptyStr plugin.command || plugin.command == expectedCommand;
-          message = "${optionPath} sets both `package` and a conflicting `command` (${toString plugin.command} != ${expectedCommand}); set either `package` or `command`.";
-        }
-      ]
-    else
-      [
-        {
-          assertion = !hasExternalFields;
-          message = "${optionPath} has `kind = \"${kind}\"` and must not set external-plugin fields (`package`, `command`, `args`, `env`, `timeoutMs`, `startup`, or `restartPolicy`).";
-        }
-      ];
 
   mkSecretSourceAssertions =
     {
@@ -206,18 +167,14 @@ let
         message = "${optionPath} key must not equal local `services.agentelegraph.node.id`.";
       }
       {
-        assertion = isValidPeerUrl peer.url;
-        message = "${optionPath}.url must be a valid http:// or https:// base URL with a non-empty host and no embedded credentials, query string, or fragment.";
+        assertion = isValidLeafUrl peer.leafUrl;
+        message = "${optionPath}.leafUrl must be a valid nats://host:port or tls://host:port URL without embedded credentials, path, query string, or fragment.";
       }
       {
         assertion = peer.trustedRelay || peer.relayForNodes == [ ];
         message = "${optionPath}.relayForNodes is only allowed when `trustedRelay = true`.";
       }
     ]
-    ++ optional ((peer.leafUrl or null) != null) {
-      assertion = isValidLeafUrl peer.leafUrl;
-      message = "${optionPath}.leafUrl must be a valid nats://host:port or tls://host:port URL without embedded credentials, path, query string, or fragment.";
-    }
     ++ mkSecretSourceAssertions {
       inherit optionPath;
       envField = "secretEnv";
@@ -430,10 +387,7 @@ let
 
   mkAssertions =
     cfg:
-    concatMap (entry: mkExternalPluginAssertions entry.path entry.plugin) (
-      collectExternalPlugins [ "services" "agentelegraph" "plugins" ] (cfg.plugins or { })
-    )
-    ++ concatLists (mapAttrsToList mkIdentityAssertions (cfg.sessions.identities or { }))
+    concatLists (mapAttrsToList mkIdentityAssertions (cfg.sessions.identities or { }))
     ++ mkServerAssertions (cfg.server or { })
     ++ mkMessagesAssertions (cfg.messages or { })
     ++ mkPolicyAssertions (cfg.policy or { })
@@ -446,7 +400,6 @@ in
   inherit
     mkAssertions
     mkEventLogAssertions
-    mkExternalPluginAssertions
     mkFederationPeerAssertions
     mkIdentityAssertions
     mkMessagesAssertions

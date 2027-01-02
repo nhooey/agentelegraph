@@ -8,10 +8,9 @@ let
 
   yamlFormat = pkgs.formats.yaml { };
 
-  dummyPlugin = pkgs.writeShellScriptBin "agentelegraph-mux-demo" "exit 0";
-
   userOverrideFile = yamlFormat.generate "agentelegraph-user-override.yaml" {
-    plugins.multiplexer.plugins.demo.timeout_ms = 4000;
+    multiplexer.fallback = "none";
+    display.rule_max_width = 100;
   };
 
   assertionOption = lib.mkOption {
@@ -147,7 +146,7 @@ let
       defaultRelay = "relay";
       peers = {
         relay = {
-          url = "https://relay.tailnet.ts.net:7337";
+          leafUrl = "tls://relay.tailnet.ts.net:7422";
           secretEnv = "RELAY_PEER_SECRET";
           trustedRelay = true;
           relayForNodes = [
@@ -156,31 +155,19 @@ let
           ];
         };
         laptop-2 = {
-          url = "http://[::1]:7338";
+          leafUrl = "nats://[::1]:7422";
           secretFile = "/run/agentelegraph-secrets/laptop-2.secret";
           via = "relay";
         };
         workstation-a = {
-          url = "https://workstation.example.internal/agentelegraph";
+          leafUrl = "nats://workstation.example.internal:7422";
           secretEnv = "WORKSTATION_SECRET";
         };
       };
     };
-    plugins.multiplexer = {
+    multiplexer = {
       syncTitle = false;
-      order = [
-        "demo"
-        "tmux"
-      ];
-      plugins.demo = {
-        package = dummyPlugin;
-        args = [ "--stdio" ];
-        env.DEMO_FLAG = "1";
-        timeoutMs = 2500;
-        startup = "lazy";
-        restartPolicy = "never";
-        options.customCamel = true;
-      };
+      fallback = "osc2";
     };
     sessions = {
       ttlSeconds = 600;
@@ -238,11 +225,11 @@ let
       mode = "relay";
       peers = {
         laptop-1 = {
-          url = "http://10.99.0.11:7337";
+          leafUrl = "nats://10.99.0.11:7422";
           secretFile = "/run/agentelegraph-secrets/laptop-1.secret";
         };
         laptop-2 = {
-          url = "http://10.99.0.12:7337";
+          leafUrl = "nats://10.99.0.12:7422";
           secretFile = "/run/agentelegraph-secrets/laptop-2.secret";
         };
       };
@@ -252,7 +239,6 @@ in
 {
   inherit
     yamlFormat
-    dummyPlugin
     userOverrideFile
     assertionOption
     indexOf

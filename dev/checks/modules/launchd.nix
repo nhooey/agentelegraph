@@ -6,7 +6,6 @@
 let
   inherit (pkgs) lib;
   inherit (harness)
-    dummyPlugin
     indexOf
     evalWith
     fullStructuredServiceConfig
@@ -38,15 +37,6 @@ let
   relayEval = evalWith module stubOption [
     {
       services.agentelegraph = relayServiceConfig;
-    }
-  ];
-
-  explicitCommandEval = evalWith module stubOption [
-    {
-      services.agentelegraph = {
-        enable = true;
-        plugins.multiplexer.plugins.custom.command = "custom-mux";
-      };
     }
   ];
 
@@ -103,9 +93,6 @@ let
   goStorageSystemConfigIdx = indexOf "--system-config" goStorageArgs;
   goStorageSystemConfigArg = builtins.elemAt goStorageArgs (goStorageSystemConfigIdx + 1);
 
-  resolvedDemoCommand =
-    fullEval.config.services.agentelegraph.plugins.multiplexer.plugins.demo.command;
-
   serialized = builtins.toJSON baseEval.config.launchd;
 in
 assert lib.assertMsg (builtins.elem resolvedPackage basePackages)
@@ -117,11 +104,8 @@ assert lib.assertMsg (
   indexOf "--system-config" baseArgs == null
 ) "${name} must omit --system-config when structured config sections are empty";
 assert lib.assertMsg (
-  resolvedDemoCommand == lib.getExe dummyPlugin
-) "${name} must auto-resolve external plugin command via lib.getExe when package is set";
-assert lib.assertMsg (
-  builtins.elem resolvedPackage fullPackages && builtins.elem dummyPlugin fullPackages
-) "${name} must include both services.agentelegraph.package and declared plugin packages";
+  fullPackages == [ resolvedPackage ]
+) "${name} must include services.agentelegraph.package in its packages list";
 assert lib.assertMsg (builtins.all (a: a.assertion) fullEval.config.assertions)
   "${name} valid full config (including server, node, and peer federation) must satisfy all assertions";
 assert lib.assertMsg (builtins.all (
@@ -137,12 +121,6 @@ assert lib.assertMsg (builtins.hasContext configArg)
 assert lib.assertMsg (builtins.hasContext relaySystemConfigArg)
   "${name} relay --system-config argument must preserve Nix string context";
 assert lib.assertMsg (builtins.all (a: a.assertion)
-  explicitCommandEval.config.assertions
-) "${name} explicit command without package must satisfy all assertions";
-assert lib.assertMsg (
-  getPackages explicitCommandEval.config == [ resolvedPackage ]
-) "${name} explicit command without package must not add extra packages";
-assert lib.assertMsg (builtins.all (a: a.assertion)
   goStorageEval.config.assertions
 ) "${name} valid storage and storage.archive config must satisfy all assertions";
 assert lib.assertMsg (
@@ -156,10 +134,8 @@ pkgs.runCommand "check-${name}" { } ''
   grep --quiet -- "--port" "$out"
 
   grep --quiet "sync_title: false" ${lib.escapeShellArg systemConfigArg}
-  grep --quiet "timeout_ms: 2500" ${lib.escapeShellArg systemConfigArg}
-  grep --quiet "restart_policy: never" ${lib.escapeShellArg systemConfigArg}
-  grep --quiet "kind: external" ${lib.escapeShellArg systemConfigArg}
-  grep --quiet "customCamel: true" ${lib.escapeShellArg systemConfigArg}
+  grep --quiet "fallback: osc2" ${lib.escapeShellArg systemConfigArg}
+  grep --quiet "leaf_url: tls://relay.tailnet.ts.net:7422" ${lib.escapeShellArg systemConfigArg}
   grep --quiet "secret_env: HANK_SECRET" ${lib.escapeShellArg systemConfigArg}
   grep --quiet "secret_file: /run/secrets/agnes" ${lib.escapeShellArg systemConfigArg}
   grep --quiet "wake_command:" ${lib.escapeShellArg systemConfigArg}
@@ -177,9 +153,9 @@ pkgs.runCommand "check-${name}" { } ''
   grep --quiet "trusted_relay: true" ${lib.escapeShellArg systemConfigArg}
   grep --quiet "relay_for_nodes:" ${lib.escapeShellArg systemConfigArg}
   grep --quiet "secret_file: /run/agentelegraph-secrets/laptop-2.secret" ${lib.escapeShellArg systemConfigArg}
+  ! grep --quiet "^plugins:" ${lib.escapeShellArg systemConfigArg}
   ! grep --quiet "syncTitle" ${lib.escapeShellArg systemConfigArg}
-  ! grep --quiet "timeoutMs" ${lib.escapeShellArg systemConfigArg}
-  ! grep --quiet "restartPolicy" ${lib.escapeShellArg systemConfigArg}
+  ! grep --quiet "leafUrl" ${lib.escapeShellArg systemConfigArg}
   ! grep --quiet "secretEnv" ${lib.escapeShellArg systemConfigArg}
   ! grep --quiet "secretFile" ${lib.escapeShellArg systemConfigArg}
   ! grep --quiet "wakeCommand" ${lib.escapeShellArg systemConfigArg}
@@ -187,7 +163,6 @@ pkgs.runCommand "check-${name}" { } ''
   ! grep --quiet "defaultRelay" ${lib.escapeShellArg systemConfigArg}
   ! grep --quiet "trustedRelay" ${lib.escapeShellArg systemConfigArg}
   ! grep --quiet "relayForNodes" ${lib.escapeShellArg systemConfigArg}
-  ! grep --quiet "_isExternalPlugin" ${lib.escapeShellArg systemConfigArg}
   ! grep --quiet "^storage:" ${lib.escapeShellArg systemConfigArg}
 
   grep --quiet "bbolt_path: /var/lib/agentelegraph/broker.bbolt" ${lib.escapeShellArg goStorageSystemConfigArg}
@@ -234,8 +209,8 @@ pkgs.runCommand "check-${name}" { } ''
       --system-config ${lib.escapeShellArg systemConfigArg} \
       --config ${lib.escapeShellArg configArg}
   )"
-  printf '%s\n' "$merged_yaml" | grep --quiet "timeout_ms: 4000"
+  printf '%s\n' "$merged_yaml" | grep --quiet "fallback: none"
+  printf '%s\n' "$merged_yaml" | grep --quiet "rule_max_width: 100"
   printf '%s\n' "$merged_yaml" | grep --quiet "id: laptop-1"
   printf '%s\n' "$merged_yaml" | grep --quiet "default_relay: relay"
-  printf '%s\n' "$merged_yaml" | grep --quiet ${lib.escapeShellArg (lib.getExe dummyPlugin)}
 ''

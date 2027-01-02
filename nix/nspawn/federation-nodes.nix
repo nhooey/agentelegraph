@@ -92,12 +92,10 @@ in
         mode = "relay";
         peers = {
           laptop1 = {
-            url = "http://laptop1:${toString federationPort}";
             leafUrl = "nats://laptop1:${toString natsLeafPort}";
             secretFile = "${secretsDir}/laptop1.secret";
           };
           laptop2 = {
-            url = "http://laptop2:${toString federationPort}";
             leafUrl = "nats://laptop2:${toString natsLeafPort}";
             secretFile = "${secretsDir}/laptop2.secret";
           };
@@ -114,14 +112,12 @@ in
         defaultRelay = "relay";
         peers = {
           relay = {
-            url = "http://relay:${toString federationPort}";
             leafUrl = "nats://relay:${toString natsLeafPort}";
             secretFile = "${secretsDir}/relay.secret";
             trustedRelay = true;
             relayForNodes = [ "laptop2" ];
           };
           laptop2 = {
-            url = "http://laptop2:${toString federationPort}";
             leafUrl = "nats://laptop2:${toString natsLeafPort}";
             secretFile = "${secretsDir}/laptop2.secret";
             via = "relay";
@@ -141,14 +137,12 @@ in
           defaultRelay = "relay";
           peers = {
             relay = {
-              url = "http://relay:${toString federationPort}";
               leafUrl = "nats://relay:${toString natsLeafPort}";
               secretFile = "${secretsDir}/relay.secret";
               trustedRelay = true;
               relayForNodes = [ "laptop1" ];
             };
             laptop1 = {
-              url = "http://laptop1:${toString federationPort}";
               leafUrl = "nats://laptop1:${toString natsLeafPort}";
               secretFile = "${secretsDir}/laptop1.secret";
               via = "relay";

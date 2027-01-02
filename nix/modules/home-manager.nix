@@ -18,7 +18,7 @@ in
   config = lib.mkIf cfg.enable {
     assertions = common.mkAssertions cfg;
 
-    home.packages = [ cfg.package ] ++ common.mkPluginPackages cfg;
+    home.packages = [ cfg.package ];
 
     launchd.agents.agentelegraph = {
       enable = true;

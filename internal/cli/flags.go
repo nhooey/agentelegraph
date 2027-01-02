@@ -20,17 +20,14 @@ import (
 
 // ServeOverrides holds top-level and `serve` / `config` configuration override flags.
 type ServeOverrides struct {
-	SystemConfig   string
-	Config         string
-	Host           string
-	Port           uint16
-	PortSet        bool
-	MCPPath        string
-	StorageBackend string
-	TTLSeconds     uint64
-	TTLSet         bool
-	LogLevel       string
-	flags          *pflag.FlagSet
+	SystemConfig string
+	Config       string
+	Host         string
+	Port         uint16
+	MCPPath      string
+	TTLSeconds   uint64
+	LogLevel     string
+	flags        *pflag.FlagSet
 }
 
 // AddFlags binds ServeOverrides onto fs.
@@ -41,7 +38,6 @@ func (s *ServeOverrides) AddFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&s.Host, "host", "", "Loopback host address to bind (overrides server.host)")
 	fs.Uint16Var(&s.Port, "port", 0, "TCP port to bind (overrides server.port)")
 	fs.StringVar(&s.MCPPath, "mcp-path", "", "HTTP mount path for the Streamable HTTP MCP endpoint")
-	fs.StringVar(&s.StorageBackend, "storage-backend", "", "Storage backend alias to activate")
 	fs.Uint64Var(&s.TTLSeconds, "ttl-seconds", 0, "Session TTL in seconds")
 	fs.StringVar(&s.LogLevel, "log-level", "", "Log level filter (overrides logging.level)")
 }
@@ -59,7 +55,6 @@ func (s *ServeOverrides) ProvidedFlags() []string {
 		"host",
 		"port",
 		"mcp-path",
-		"storage-backend",
 		"ttl-seconds",
 		"log-level",
 	} {
@@ -81,7 +76,7 @@ func (s *ServeOverrides) ToFlagOverrides() config.FlagOverrides {
 		v := s.Host
 		out.Host = &v
 	}
-	if s.flagChanged("port") || s.PortSet {
+	if s.flagChanged("port") {
 		v := s.Port
 		out.Port = &v
 	}
@@ -89,11 +84,7 @@ func (s *ServeOverrides) ToFlagOverrides() config.FlagOverrides {
 		v := s.MCPPath
 		out.MCPPath = &v
 	}
-	if s.flagChanged("storage-backend") || s.StorageBackend != "" {
-		v := s.StorageBackend
-		out.StorageBackend = &v
-	}
-	if s.flagChanged("ttl-seconds") || s.TTLSet {
+	if s.flagChanged("ttl-seconds") {
 		v := s.TTLSeconds
 		out.TTLSeconds = &v
 	}
@@ -102,6 +93,15 @@ func (s *ServeOverrides) ToFlagOverrides() config.FlagOverrides {
 		out.LogLevel = &v
 	}
 	return out
+}
+
+// ConfigPathPtr returns a pointer to Config if explicitly set or non-empty.
+func (s *ServeOverrides) ConfigPathPtr() *string {
+	if !s.flagChanged("config") && strings.TrimSpace(s.Config) == "" {
+		return nil
+	}
+	p := s.Config
+	return &p
 }
 
 // BrokerEndpointArgs holds shared broker endpoint flags (`--system-config`, `--config`, `--host`, `--port`).
@@ -122,27 +122,31 @@ func (b *BrokerEndpointArgs) AddFlags(fs *pflag.FlagSet) {
 	fs.Uint16Var(&b.Port, "port", 0, "TCP port of the running broker (overrides server.port)")
 }
 
+func (b *BrokerEndpointArgs) flagChanged(name string) bool {
+	return b.flags != nil && b.flags.Changed(name)
+}
+
 // ToFlagOverrides converts BrokerEndpointArgs into config.FlagOverrides.
 func (b *BrokerEndpointArgs) ToFlagOverrides() config.FlagOverrides {
 	var out config.FlagOverrides
-	if b.SystemConfig != "" {
+	if b.flagChanged("system-config") || b.SystemConfig != "" {
 		v := b.SystemConfig
 		out.SystemConfig = &v
 	}
-	if b.Host != "" {
+	if b.flagChanged("host") || b.Host != "" {
 		v := b.Host
 		out.Host = &v
 	}
-	if b.flags != nil && b.flags.Changed("port") {
+	if b.flagChanged("port") {
 		v := b.Port
 		out.Port = &v
 	}
 	return out
 }
 
-// ConfigPathPtr returns a pointer to Config if non-empty.
+// ConfigPathPtr returns a pointer to Config if explicitly set or non-empty.
 func (b *BrokerEndpointArgs) ConfigPathPtr() *string {
-	if strings.TrimSpace(b.Config) == "" {
+	if !b.flagChanged("config") && strings.TrimSpace(b.Config) == "" {
 		return nil
 	}
 	p := b.Config
@@ -164,7 +168,7 @@ func (b *BrokerURLArgs) AddFlags(fs *pflag.FlagSet) {
 // ToFlagOverrides converts BrokerURLArgs into config.FlagOverrides.
 func (b *BrokerURLArgs) ToFlagOverrides() config.FlagOverrides {
 	out := b.BrokerEndpointArgs.ToFlagOverrides()
-	if b.MCPPath != "" {
+	if b.flagChanged("mcp-path") || b.MCPPath != "" {
 		v := b.MCPPath
 		out.MCPPath = &v
 	}
@@ -179,23 +183,19 @@ type MessageFilterArgs struct {
 	SenderStatus   []string
 	AckState       []string
 	AckExpired     bool
-	AckExpiredSet  bool
 	MinAge         string
 	MaxAge         string
 	CreatedAfter   string
 	CreatedBefore  string
 	Sort           string
 	Limit          int
-	LimitSet       bool
 	NoBody         bool
 	IncludeArchive bool
 	NoArchive      bool
-	flags          *pflag.FlagSet
 }
 
 // AddFlags binds MessageFilterArgs onto fs.
 func (m *MessageFilterArgs) AddFlags(fs *pflag.FlagSet) {
-	m.flags = fs
 	fs.StringVar(&m.To, "to", "", "Filter messages/threads by recipient session ID or `*`/`?` glob")
 	fs.StringVar(&m.Thread, "thread", "", "Filter messages/threads by thread subject or `*`/`?` glob")
 	fs.StringSliceVar(&m.Status, "status", nil, "Filter by live liveness status (listening, idle, stale)")

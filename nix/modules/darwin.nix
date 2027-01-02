@@ -18,7 +18,7 @@ in
   config = lib.mkIf cfg.enable {
     assertions = common.mkAssertions cfg;
 
-    environment.systemPackages = [ cfg.package ] ++ common.mkPluginPackages cfg;
+    environment.systemPackages = [ cfg.package ];
 
     launchd.user.agents.agentelegraph = {
       serviceConfig = common.mkLaunchdServiceConfig cfg;

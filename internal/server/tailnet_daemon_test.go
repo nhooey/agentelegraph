@@ -244,7 +244,7 @@ func TestRunDaemonWithTailnetFederationLoopbackBridge(t *testing.T) {
 	cfg.Federation.NATS.LeafPort = 7422
 	cfg.Federation.Peers = map[string]config.FederationPeerConfig{
 		"node-b": {
-			URL:       "http://node-b.tailnet.ts.net:7337",
+			LeafURL:   "nats://node-b.tailnet.ts.net:7422",
 			SecretEnv: &peerSecretEnv,
 		},
 	}

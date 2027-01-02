@@ -321,15 +321,13 @@ func TestDirectPeerSendReplyWakeAckAndStatus(t *testing.T) {
 
 	peersA := map[string]config.FederationPeerConfig{
 		"laptop-b": {
-			URL:       fmt.Sprintf("http://127.0.0.1:%d", portB),
-			LeafURL:   strPtr(fmt.Sprintf("nats://127.0.0.1:%d", portB)),
+			LeafURL:   fmt.Sprintf("nats://127.0.0.1:%d", portB),
 			SecretEnv: strPtr("PEER_SECRET"),
 		},
 	}
 	peersB := map[string]config.FederationPeerConfig{
 		"laptop-a": {
-			URL:       fmt.Sprintf("http://127.0.0.1:%d", portA),
-			LeafURL:   strPtr(fmt.Sprintf("nats://127.0.0.1:%d", portA)),
+			LeafURL:   fmt.Sprintf("nats://127.0.0.1:%d", portA),
 			SecretEnv: strPtr("PEER_SECRET"),
 		},
 	}

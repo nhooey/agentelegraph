@@ -30,15 +30,13 @@ func TestPartitionPreHandoffRevokeAndPostHandoffRevoke(t *testing.T) {
 
 	peersA := map[string]config.FederationPeerConfig{
 		"laptop-b": {
-			URL:       fmt.Sprintf("http://127.0.0.1:%d", portB),
-			LeafURL:   strPtr(fmt.Sprintf("nats://127.0.0.1:%d", portB)),
+			LeafURL:   fmt.Sprintf("nats://127.0.0.1:%d", portB),
 			SecretEnv: strPtr("PEER_SECRET"),
 		},
 	}
 	peersB := map[string]config.FederationPeerConfig{
 		"laptop-a": {
-			URL:       fmt.Sprintf("http://127.0.0.1:%d", portA),
-			LeafURL:   strPtr(fmt.Sprintf("nats://127.0.0.1:%d", portA)),
+			LeafURL:   fmt.Sprintf("nats://127.0.0.1:%d", portA),
 			SecretEnv: strPtr("PEER_SECRET"),
 		},
 	}
@@ -158,40 +156,36 @@ func TestDisjointSleepViaRelay(t *testing.T) {
 
 	relayPeers := map[string]config.FederationPeerConfig{
 		"laptop-a": {
-			URL:       fmt.Sprintf("http://127.0.0.1:%d", portA),
-			LeafURL:   strPtr(fmt.Sprintf("nats://127.0.0.1:%d", portA)),
+			LeafURL:   fmt.Sprintf("nats://127.0.0.1:%d", portA),
 			SecretEnv: strPtr("SECRET_A"),
 		},
 		"laptop-b": {
-			URL:       fmt.Sprintf("http://127.0.0.1:%d", portB),
-			LeafURL:   strPtr(fmt.Sprintf("nats://127.0.0.1:%d", portB)),
+			LeafURL:   fmt.Sprintf("nats://127.0.0.1:%d", portB),
 			SecretEnv: strPtr("SECRET_B"),
 		},
 	}
 	peersA := map[string]config.FederationPeerConfig{
 		"relay": {
-			URL:           fmt.Sprintf("http://127.0.0.1:%d", portRelay),
-			LeafURL:       strPtr(fmt.Sprintf("nats://127.0.0.1:%d", portRelay)),
+			LeafURL:       fmt.Sprintf("nats://127.0.0.1:%d", portRelay),
 			SecretEnv:     strPtr("SECRET_A"),
 			TrustedRelay:  true,
 			RelayForNodes: []string{"laptop-b"},
 		},
 		"laptop-b": {
-			URL:       fmt.Sprintf("http://127.0.0.1:%d", portB),
+			LeafURL:   fmt.Sprintf("nats://127.0.0.1:%d", portB),
 			SecretEnv: strPtr("SECRET_A"),
 			Via:       strPtr("relay"),
 		},
 	}
 	peersB := map[string]config.FederationPeerConfig{
 		"relay": {
-			URL:           fmt.Sprintf("http://127.0.0.1:%d", portRelay),
-			LeafURL:       strPtr(fmt.Sprintf("nats://127.0.0.1:%d", portRelay)),
+			LeafURL:       fmt.Sprintf("nats://127.0.0.1:%d", portRelay),
 			SecretEnv:     strPtr("SECRET_B"),
 			TrustedRelay:  true,
 			RelayForNodes: []string{"laptop-a"},
 		},
 		"laptop-a": {
-			URL:       fmt.Sprintf("http://127.0.0.1:%d", portA),
+			LeafURL:   fmt.Sprintf("nats://127.0.0.1:%d", portA),
 			SecretEnv: strPtr("SECRET_B"),
 			Via:       strPtr("relay"),
 		},
@@ -271,8 +265,7 @@ func TestDuplicateReplayIdempotency(t *testing.T) {
 	secrets := map[string]string{"PEER_SECRET": "test-dup-token"}
 	peersB := map[string]config.FederationPeerConfig{
 		"laptop-a": {
-			URL:       "http://127.0.0.1:7337",
-			LeafURL:   strPtr("nats://127.0.0.1:7422"),
+			LeafURL:   "nats://127.0.0.1:7422",
 			SecretEnv: strPtr("PEER_SECRET"),
 		},
 	}
@@ -339,15 +332,13 @@ func TestCrashRestartRecoveryBboltAndFileStorage(t *testing.T) {
 
 	peersA := map[string]config.FederationPeerConfig{
 		"laptop-b": {
-			URL:       fmt.Sprintf("http://127.0.0.1:%d", portB),
-			LeafURL:   strPtr(fmt.Sprintf("nats://127.0.0.1:%d", portB)),
+			LeafURL:   fmt.Sprintf("nats://127.0.0.1:%d", portB),
 			SecretEnv: strPtr("PEER_SECRET"),
 		},
 	}
 	peersB := map[string]config.FederationPeerConfig{
 		"laptop-a": {
-			URL:       fmt.Sprintf("http://127.0.0.1:%d", portA),
-			LeafURL:   strPtr(fmt.Sprintf("nats://127.0.0.1:%d", portA)),
+			LeafURL:   fmt.Sprintf("nats://127.0.0.1:%d", portA),
 			SecretEnv: strPtr("PEER_SECRET"),
 		},
 	}
@@ -425,15 +416,13 @@ func TestAntiSpoofingAndSubjectACLRejection(t *testing.T) {
 
 	peersRogue := map[string]config.FederationPeerConfig{
 		"laptop-b": {
-			URL:       fmt.Sprintf("http://127.0.0.1:%d", portB),
-			LeafURL:   strPtr(fmt.Sprintf("nats://127.0.0.1:%d", portB)),
+			LeafURL:   fmt.Sprintf("nats://127.0.0.1:%d", portB),
 			SecretEnv: strPtr("ROGUE_SECRET"),
 		},
 	}
 	peersB := map[string]config.FederationPeerConfig{
 		"rogue": {
-			URL:       fmt.Sprintf("http://127.0.0.1:%d", portRogue),
-			LeafURL:   strPtr(fmt.Sprintf("nats://127.0.0.1:%d", portRogue)),
+			LeafURL:   fmt.Sprintf("nats://127.0.0.1:%d", portRogue),
 			SecretEnv: strPtr("ROGUE_SECRET"),
 		},
 	}
@@ -516,15 +505,13 @@ func TestPolicyGrantsDenialTerminatesImmediately(t *testing.T) {
 
 	peersA := map[string]config.FederationPeerConfig{
 		"laptop-b": {
-			URL:       fmt.Sprintf("http://127.0.0.1:%d", portB),
-			LeafURL:   strPtr(fmt.Sprintf("nats://127.0.0.1:%d", portB)),
+			LeafURL:   fmt.Sprintf("nats://127.0.0.1:%d", portB),
 			SecretEnv: strPtr("PEER_SECRET"),
 		},
 	}
 	peersB := map[string]config.FederationPeerConfig{
 		"laptop-a": {
-			URL:       fmt.Sprintf("http://127.0.0.1:%d", portA),
-			LeafURL:   strPtr(fmt.Sprintf("nats://127.0.0.1:%d", portA)),
+			LeafURL:   fmt.Sprintf("nats://127.0.0.1:%d", portA),
 			SecretEnv: strPtr("PEER_SECRET"),
 		},
 	}

@@ -46,31 +46,25 @@ func ValidateConfig(cfg AppConfig) error {
 	if err := validateStorageExtensions(cfg.Storage); err != nil {
 		return err
 	}
-	if cfg.Sessions.TTLSeconds == 0 {
-		return invalidValue("sessions.ttl_seconds", "0", "must be >= 1")
+	if err := validateUint64Bounds([]uint64Bound{
+		{key: "sessions.ttl_seconds", val: cfg.Sessions.TTLSeconds, min: 1, max: MaxDurationSeconds},
+		{key: "sessions.max_wait_seconds", val: cfg.Sessions.MaxWaitSeconds, max: MaxDurationSeconds},
+		{key: "messages.default_ack_timeout_seconds", val: cfg.Messages.DefaultAckTimeoutSeconds, min: 1, max: core.MaxAckTimeoutSeconds},
+		{key: "messages.default_unread_alert_after_seconds", val: cfg.Messages.DefaultUnreadAlertAfterSeconds, max: MaxDurationSeconds},
+		{key: "messages.unread_alert_poll_interval_ms", val: cfg.Messages.UnreadAlertPollIntervalMs, min: MinUnreadAlertPollIntervalMs, max: MaxDurationMillis},
+		{key: "display.outbound_unread_min_age_seconds", val: cfg.Display.OutboundUnreadMinAgeSeconds, max: MaxDurationSeconds},
+		{key: "display.outbound_unread_max_items", val: uint64(cfg.Display.OutboundUnreadMaxItems), min: 1, max: uint64(MaxInt32Count)},
+		{key: "proxy.reconnect_timeout_seconds", val: cfg.Proxy.ReconnectTimeoutSeconds, min: 1, max: MaxDurationSeconds},
+		{key: "proxy.initial_backoff_ms", val: cfg.Proxy.InitialBackoffMs, min: 1, max: MaxDurationMillis},
+		{key: "proxy.max_backoff_ms", val: cfg.Proxy.MaxBackoffMs, min: 1, max: MaxDurationMillis},
+	}); err != nil {
+		return err
 	}
 	if err := validateStaticIdentities(cfg.Sessions.Identities); err != nil {
 		return err
 	}
-	if cfg.Messages.DefaultAckTimeoutSeconds == 0 {
-		return invalidValue("messages.default_ack_timeout_seconds", "0", "must be >= 1")
-	}
-	if cfg.Messages.DefaultAckTimeoutSeconds > core.MaxAckTimeoutSeconds {
-		return invalidValue(
-			"messages.default_ack_timeout_seconds",
-			fmt.Sprintf("%d", cfg.Messages.DefaultAckTimeoutSeconds),
-			fmt.Sprintf("must be <= %d", core.MaxAckTimeoutSeconds),
-		)
-	}
 	if cfg.Messages.MaxDeliveryAttempts == 0 {
 		return invalidValue("messages.max_delivery_attempts", "0", "must be >= 1")
-	}
-	if cfg.Messages.UnreadAlertPollIntervalMs < MinUnreadAlertPollIntervalMs {
-		return invalidValue(
-			"messages.unread_alert_poll_interval_ms",
-			fmt.Sprintf("%d", cfg.Messages.UnreadAlertPollIntervalMs),
-			fmt.Sprintf("must be >= %d", MinUnreadAlertPollIntervalMs),
-		)
 	}
 	displayPrefixes := [][2]string{
 		{"display.register_prefix", cfg.Display.RegisterPrefix},
@@ -97,15 +91,6 @@ func ValidateConfig(cfg AppConfig) error {
 	if cfg.Display.RuleFallbackWidth < 20 {
 		return invalidValue("display.rule_fallback_width", fmt.Sprintf("%d", cfg.Display.RuleFallbackWidth), "must be >= 20")
 	}
-	if cfg.Display.OutboundUnreadMaxItems == 0 {
-		return invalidValue("display.outbound_unread_max_items", "0", "must be >= 1")
-	}
-	if cfg.Proxy.ReconnectTimeoutSeconds == 0 {
-		return invalidValue("proxy.reconnect_timeout_seconds", "0", "must be >= 1")
-	}
-	if cfg.Proxy.InitialBackoffMs == 0 {
-		return invalidValue("proxy.initial_backoff_ms", "0", "must be >= 1")
-	}
 	if cfg.Proxy.MaxBackoffMs < cfg.Proxy.InitialBackoffMs {
 		return invalidValue(
 			"proxy.max_backoff_ms",
@@ -113,7 +98,7 @@ func ValidateConfig(cfg AppConfig) error {
 			"must be >= proxy.initial_backoff_ms",
 		)
 	}
-	if err := validatePluginsConfig(cfg); err != nil {
+	if err := validateMultiplexerConfig(cfg.Multiplexer); err != nil {
 		return err
 	}
 	if err := validatePolicyConfig(cfg.Policy); err != nil {
@@ -162,29 +147,14 @@ func validateMCPPath(mcpPath string) error {
 
 func validateServerSecurityConfig(server ServerConfig) error {
 	for idx, host := range server.AllowedHosts {
-		key := fmt.Sprintf("server.allowed_hosts[%d]", idx)
-		trimmed := strings.TrimSpace(host)
-		if trimmed == "" {
-			return invalidValue(key, host, "must not be empty")
-		}
-		if trimmed != host {
-			return invalidValue(key, host, "must not have leading or trailing whitespace")
-		}
-		if hasWhitespaceOrControl(host) {
-			return invalidValue(key, host, "must not contain whitespace or control characters")
+		if err := validateNonEmptyToken(fmt.Sprintf("server.allowed_hosts[%d]", idx), host); err != nil {
+			return err
 		}
 	}
 	for idx, origin := range server.AllowedOrigins {
 		key := fmt.Sprintf("server.allowed_origins[%d]", idx)
-		trimmed := strings.TrimSpace(origin)
-		if trimmed == "" {
-			return invalidValue(key, origin, "must not be empty")
-		}
-		if trimmed != origin {
-			return invalidValue(key, origin, "must not have leading or trailing whitespace")
-		}
-		if hasWhitespaceOrControl(origin) {
-			return invalidValue(key, origin, "must not contain whitespace or control characters")
+		if err := validateNonEmptyToken(key, origin); err != nil {
+			return err
 		}
 		rest, hasHTTP := strings.CutPrefix(origin, "http://")
 		if !hasHTTP {
@@ -209,6 +179,22 @@ func validateServerSecurityConfig(server ServerConfig) error {
 	)
 }
 
+type secretErrTarget int
+
+const (
+	secretTargetParent secretErrTarget = iota
+	secretTargetEnv
+	secretTargetFile
+)
+
+var secretErrTargets = map[SecretSourceValidationCode]secretErrTarget{
+	SecretErrEmptyEnvVar:       secretTargetEnv,
+	SecretErrNulInEnvVar:       secretTargetEnv,
+	SecretErrInvalidEnvVarName: secretTargetEnv,
+	SecretErrEmptyFilePath:     secretTargetFile,
+	SecretErrNulInFilePath:     secretTargetFile,
+}
+
 func validateSecretSourcePair(parentKey, parentValue, envField, fileField string, required bool, envVar, filePath *string) error {
 	var err error
 	if required {
@@ -223,27 +209,24 @@ func validateSecretSourcePair(parentKey, parentValue, envField, fileField string
 	if !errors.As(err, &verr) {
 		return invalidValue(parentKey, parentValue, err.Error())
 	}
-	switch verr.Code {
-	case SecretErrMissing:
-		return invalidValue(parentKey, parentValue, fmt.Sprintf("must specify exactly one of `%s` or `%s`", envField, fileField))
-	case SecretErrConflicting:
-		quant := "at most"
-		if required {
-			quant = "only"
-		}
-		return invalidValue(parentKey, parentValue, fmt.Sprintf("must specify %s one of `%s` or `%s`, not both", quant, envField, fileField))
-	case SecretErrEmptyEnvVar:
-		return invalidValue(parentKey+"."+envField, verr.Value, "must not be empty")
-	case SecretErrNulInEnvVar:
-		return invalidValue(parentKey+"."+envField, verr.Value, "must not contain NUL bytes")
-	case SecretErrInvalidEnvVarName:
-		return invalidValue(parentKey+"."+envField, verr.Value, "must be a valid environment variable name")
-	case SecretErrEmptyFilePath:
-		return invalidValue(parentKey+"."+fileField, verr.Value, "must not be empty")
-	case SecretErrNulInFilePath:
-		return invalidValue(parentKey+"."+fileField, verr.Value, "must not contain NUL bytes")
+	switch secretErrTargets[verr.Code] {
+	case secretTargetEnv:
+		return invalidValue(parentKey+"."+envField, verr.Value, verr.Message)
+	case secretTargetFile:
+		return invalidValue(parentKey+"."+fileField, verr.Value, verr.Message)
 	default:
-		return invalidValue(parentKey, parentValue, verr.Error())
+		switch verr.Code {
+		case SecretErrMissing:
+			return invalidValue(parentKey, parentValue, fmt.Sprintf("must specify exactly one of `%s` or `%s`", envField, fileField))
+		case SecretErrConflicting:
+			quant := "at most"
+			if required {
+				quant = "only"
+			}
+			return invalidValue(parentKey, parentValue, fmt.Sprintf("must specify %s one of `%s` or `%s`, not both", quant, envField, fileField))
+		default:
+			return invalidValue(parentKey, parentValue, verr.Message)
+		}
 	}
 }
 
@@ -286,77 +269,27 @@ func validateIdentityWakeFields(prefix string, identity StaticIdentityConfig) er
 			return invalidValue(fmt.Sprintf("%s.wake_command[%d]", prefix, idx), strings.ReplaceAll(arg, "\x00", `\0`), "must not contain NUL bytes")
 		}
 	}
-	cooldown := identity.EffectiveWakeCooldownSeconds()
-	if cooldown == 0 {
-		return invalidValue(prefix+".wake_cooldown_seconds", "0", "must be >= 1")
-	}
-	if cooldown > MaxWakeCooldownSeconds {
-		return invalidValue(prefix+".wake_cooldown_seconds", fmt.Sprintf("%d", cooldown), fmt.Sprintf("must be <= %d", MaxWakeCooldownSeconds))
-	}
-	timeout := identity.EffectiveWakeTimeoutSeconds()
-	if timeout == 0 {
-		return invalidValue(prefix+".wake_timeout_seconds", "0", "must be >= 1")
-	}
-	if timeout > MaxWakeTimeoutSeconds {
-		return invalidValue(prefix+".wake_timeout_seconds", fmt.Sprintf("%d", timeout), fmt.Sprintf("must be <= %d", MaxWakeTimeoutSeconds))
+	if err := validateUint64Bounds([]uint64Bound{
+		{key: prefix + ".wake_cooldown_seconds", val: identity.EffectiveWakeCooldownSeconds(), min: 1, max: MaxWakeCooldownSeconds},
+		{key: prefix + ".wake_timeout_seconds", val: identity.EffectiveWakeTimeoutSeconds(), min: 1, max: MaxWakeTimeoutSeconds},
+	}); err != nil {
+		return err
 	}
 	if identity.WakeWorkingDir != nil {
-		dir := *identity.WakeWorkingDir
-		if strings.TrimSpace(dir) == "" {
-			return invalidValue(prefix+".wake_working_dir", dir, "must not be empty")
-		}
-		if strings.ContainsRune(dir, 0) {
-			return invalidValue(prefix+".wake_working_dir", strings.ReplaceAll(dir, "\x00", `\0`), "must not contain NUL bytes")
+		if err := validateNonEmptyPath(prefix+".wake_working_dir", *identity.WakeWorkingDir); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-func validatePluginsConfig(cfg AppConfig) error {
-	backendName := cfg.Plugins.Storage.Backend
-	if strings.TrimSpace(backendName) == "" {
-		return invalidValue("plugins.storage.backend", backendName, "must not be empty")
+func validateMultiplexerConfig(mux MultiplexerConfig) error {
+	switch mux.Fallback {
+	case MultiplexerFallbackOsc2, MultiplexerFallbackNone:
+		return nil
+	default:
+		return invalidValue("multiplexer.fallback", string(mux.Fallback), `must be "osc2" or "none"`)
 	}
-	if _, ok := cfg.Plugins.Storage.Backends[backendName]; !ok {
-		return invalidValue("plugins.storage.backend", backendName, unknownAliasReason("plugins.storage.backends", sortedKeys(cfg.Plugins.Storage.Backends)))
-	}
-	for _, alias := range sortedKeys(cfg.Plugins.Storage.Backends) {
-		backend := cfg.Plugins.Storage.Backends[alias]
-		prefix := "plugins.storage.backends." + alias
-		switch backend.Kind {
-		case "bbolt":
-			// Built-in bbolt storage backend uses storage.bbolt_path and storage.archive.
-		case "external":
-			if strings.TrimSpace(backend.Command) == "" {
-				return invalidValue(prefix+".command", backend.Command, "must not be empty")
-			}
-			if backend.TimeoutMs != nil && *backend.TimeoutMs == 0 {
-				return invalidValue(prefix+".timeout_ms", "0", "must be >= 1")
-			}
-		default:
-			return invalidValue(prefix+".kind", backend.Kind, `must be "bbolt" or "external"`)
-		}
-	}
-	for idx, alias := range cfg.Plugins.Multiplexer.Order {
-		key := fmt.Sprintf("plugins.multiplexer.order[%d]", idx)
-		if strings.TrimSpace(alias) == "" {
-			return invalidValue(key, alias, "must not be empty")
-		}
-		if _, ok := cfg.Plugins.Multiplexer.Plugins[alias]; !ok {
-			return invalidValue(key, alias, unknownAliasReason("plugins.multiplexer.plugins", sortedKeys(cfg.Plugins.Multiplexer.Plugins)))
-		}
-	}
-	for _, alias := range sortedKeys(cfg.Plugins.Multiplexer.Plugins) {
-		plugin := cfg.Plugins.Multiplexer.Plugins[alias]
-		prefix := "plugins.multiplexer.plugins." + alias
-		if strings.TrimSpace(plugin.Command) == "" {
-			return invalidValue(prefix+".command", plugin.Command, "must not be empty")
-		}
-		if plugin.TimeoutMs != nil && *plugin.TimeoutMs == 0 {
-			return invalidValue(prefix+".timeout_ms", "0", "must be >= 1")
-		}
-	}
-	return nil
 }
 
 func validatePolicyConfig(policy core.PolicyConfig) error {
@@ -409,13 +342,8 @@ func validateFederationConfig(node NodeConfig, fed FederationConfig) error {
 		if localNode != nil && *localNode == peerID {
 			return invalidValue(prefix, rawPeerID, "peer node_id must not equal local node.id")
 		}
-		if err := validatePeerURL(prefix+".url", peer.URL); err != nil {
+		if err := ValidatePeerLeafURL(prefix+".leaf_url", peer.LeafURL); err != nil {
 			return err
-		}
-		if peer.LeafURL != nil {
-			if err := validatePeerLeafURL(prefix+".leaf_url", *peer.LeafURL); err != nil {
-				return err
-			}
 		}
 		if err := validateSecretSourcePair(prefix, rawPeerID, "secret_env", "secret_file", true, peer.SecretEnv, peer.SecretFile); err != nil {
 			return err
@@ -449,14 +377,8 @@ func validateEventLogConfig(el EventLogConfig) error {
 	default:
 		return invalidValue("event_log.durability", string(el.Durability), `must be "best_effort" or "sync_file"`)
 	}
-	if strings.TrimSpace(el.Sinks.File.Path) == "" {
-		return invalidValue("event_log.sinks.file.path", el.Sinks.File.Path, "must not be empty")
-	}
-	if strings.ContainsRune(el.Sinks.File.Path, 0) {
-		return invalidValue("event_log.sinks.file.path", strings.ReplaceAll(el.Sinks.File.Path, "\x00", `\0`), "must not contain NUL bytes")
-	}
-	if el.Sinks.File.MaxSizeMB == 0 {
-		return invalidValue("event_log.sinks.file.max_size_mb", "0", "must be >= 1")
+	if err := validateNonEmptyPath("event_log.sinks.file.path", el.Sinks.File.Path); err != nil {
+		return err
 	}
 	stream := el.Sinks.NATS.Stream
 	if strings.TrimSpace(stream) == "" {
@@ -469,28 +391,21 @@ func validateEventLogConfig(el EventLogConfig) error {
 			return invalidValue("event_log.sinks.nats.stream", stream, "must contain only ASCII alphanumeric characters, '-', or '_'")
 		}
 	}
-	if el.Sinks.NATS.MaxAgeHours == 0 {
-		return invalidValue("event_log.sinks.nats.max_age_hours", "0", "must be >= 1")
-	}
-	if el.Sinks.NATS.MaxBytes == 0 {
-		return invalidValue("event_log.sinks.nats.max_bytes", "0", "must be >= 1")
-	}
-	return nil
+	return validateUint64Bounds([]uint64Bound{
+		{key: "event_log.sinks.file.max_size_mb", val: el.Sinks.File.MaxSizeMB, min: 1, max: MaxFileSinkSizeMB},
+		{key: "event_log.sinks.file.max_backups", val: uint64(el.Sinks.File.MaxBackups), max: uint64(MaxInt32Count)},
+		{key: "event_log.sinks.file.max_age_days", val: uint64(el.Sinks.File.MaxAgeDays), max: uint64(MaxFileSinkAgeDays)},
+		{key: "event_log.sinks.nats.max_age_hours", val: el.Sinks.NATS.MaxAgeHours, min: 1, max: MaxDurationHours},
+		{key: "event_log.sinks.nats.max_bytes", val: el.Sinks.NATS.MaxBytes, min: 1, max: MaxNATSStreamBytes},
+	})
 }
 
 func validateTailscaleConfig(ts TailscaleConfig) error {
-	trimmedHost := strings.TrimSpace(ts.Hostname)
-	if trimmedHost == "" {
-		return invalidValue("tailscale.hostname", ts.Hostname, "must not be empty")
+	if err := validateNonEmptyToken("tailscale.hostname", ts.Hostname); err != nil {
+		return err
 	}
-	if trimmedHost != ts.Hostname || hasWhitespaceOrControl(ts.Hostname) {
-		return invalidValue("tailscale.hostname", ts.Hostname, "must not contain whitespace or control characters")
-	}
-	if strings.TrimSpace(ts.StateDir) == "" {
-		return invalidValue("tailscale.state_dir", ts.StateDir, "must not be empty")
-	}
-	if strings.ContainsRune(ts.StateDir, 0) {
-		return invalidValue("tailscale.state_dir", strings.ReplaceAll(ts.StateDir, "\x00", `\0`), "must not contain NUL bytes")
+	if err := validateNonEmptyPath("tailscale.state_dir", ts.StateDir); err != nil {
+		return err
 	}
 	if err := validateSecretSourcePair(
 		"tailscale",
@@ -504,17 +419,13 @@ func validateTailscaleConfig(ts TailscaleConfig) error {
 		return err
 	}
 	if ts.ControlURL != nil {
-		if err := validatePeerURL("tailscale.control_url", *ts.ControlURL); err != nil {
+		if err := validateHTTPURL("tailscale.control_url", *ts.ControlURL); err != nil {
 			return err
 		}
 	}
 	if ts.GrantCapability != nil {
-		capVal := *ts.GrantCapability
-		if strings.TrimSpace(capVal) == "" {
-			return invalidValue("tailscale.grant_capability", capVal, "must not be empty")
-		}
-		if strings.TrimSpace(capVal) != capVal || hasWhitespaceOrControl(capVal) {
-			return invalidValue("tailscale.grant_capability", capVal, "must not contain whitespace or control characters")
+		if err := validateNonEmptyToken("tailscale.grant_capability", *ts.GrantCapability); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -546,7 +457,7 @@ func validateRelayAlias(fed FederationConfig, localNode *core.NodeId, ownerPeer,
 	return nil
 }
 
-func validatePeerURL(key, raw string) error {
+func validateHTTPURL(key, raw string) error {
 	if strings.TrimSpace(raw) == "" {
 		return invalidValue(key, "", "must not be empty")
 	}
@@ -573,13 +484,13 @@ func validatePeerURL(key, raw string) error {
 		return invalidValue(key, redactParsedURL(raw, parsed), "must include a non-empty host")
 	}
 	if parsed.User != nil {
-		return invalidValue(key, redactParsedURL(raw, parsed), "must not contain embedded username or password credentials (use secret_env or secret_file instead)")
+		return invalidValue(key, redactParsedURL(raw, parsed), "must not contain embedded username or password credentials")
 	}
 	if parsed.RawQuery != "" || strings.Contains(raw, "?") {
-		return invalidValue(key, redactParsedURL(raw, parsed), "base peer URL must not include a query string")
+		return invalidValue(key, redactParsedURL(raw, parsed), "URL must not include a query string")
 	}
 	if parsed.Fragment != "" || strings.Contains(raw, "#") {
-		return invalidValue(key, redactParsedURL(raw, parsed), "base peer URL must not include a fragment")
+		return invalidValue(key, redactParsedURL(raw, parsed), "URL must not include a fragment")
 	}
 	return nil
 }
@@ -588,22 +499,17 @@ func validateFederationNATSConfig(natsCfg FederationNATSConfig) error {
 	if natsCfg.LeafPort == 0 {
 		return invalidValue("federation.nats.leaf_port", "0", "must be in 1..=65535")
 	}
-	if strings.TrimSpace(natsCfg.StoreDir) == "" {
-		return invalidValue("federation.nats.store_dir", natsCfg.StoreDir, "must not be empty")
+	if err := validateNonEmptyPath("federation.nats.store_dir", natsCfg.StoreDir); err != nil {
+		return err
 	}
-	if strings.ContainsRune(natsCfg.StoreDir, 0) {
-		return invalidValue("federation.nats.store_dir", strings.ReplaceAll(natsCfg.StoreDir, "\x00", `\0`), "must not contain NUL bytes")
-	}
-	if natsCfg.MaxBytes == 0 {
-		return invalidValue("federation.nats.max_bytes", "0", "must be >= 1")
-	}
-	if natsCfg.DupWindowSeconds == 0 {
-		return invalidValue("federation.nats.dup_window_seconds", "0", "must be >= 1")
-	}
-	return nil
+	return validateUint64Bounds([]uint64Bound{
+		{key: "federation.nats.max_bytes", val: natsCfg.MaxBytes, min: 1, max: MaxNATSStreamBytes},
+		{key: "federation.nats.dup_window_seconds", val: natsCfg.DupWindowSeconds, min: 1, max: MaxDurationSeconds},
+	})
 }
 
-func validatePeerLeafURL(key, raw string) error {
+// ValidatePeerLeafURL validates a required NATS Leaf Node dial URL (`nats://host:port` or `tls://host:port`).
+func ValidatePeerLeafURL(key, raw string) error {
 	if strings.TrimSpace(raw) == "" {
 		return invalidValue(key, "", "must not be empty")
 	}
@@ -649,30 +555,54 @@ func validatePeerLeafURL(key, raw string) error {
 	return nil
 }
 
-// ResolvePeerLeafURL returns peer.LeafURL when explicitly set, or deterministically derives
-// `nats://<url-hostname>:<defaultLeafPort>` from peer.URL paired with federation.nats.leaf_port.
-func ResolvePeerLeafURL(peer FederationPeerConfig, defaultLeafPort uint16) (string, error) {
-	if peer.LeafURL != nil && strings.TrimSpace(*peer.LeafURL) != "" {
-		if err := validatePeerLeafURL("leaf_url", *peer.LeafURL); err != nil {
-			return "", err
+type uint64Bound struct {
+	key string
+	val uint64
+	min uint64
+	max uint64
+}
+
+func validateUint64Range(key string, val, minVal, maxVal uint64) error {
+	if val < minVal {
+		return invalidValue(key, strconv.FormatUint(val, 10), fmt.Sprintf("must be >= %d", minVal))
+	}
+	if maxVal > 0 && val > maxVal {
+		return invalidValue(key, strconv.FormatUint(val, 10), fmt.Sprintf("must be <= %d", maxVal))
+	}
+	return nil
+}
+
+func validateUint64Bounds(bounds []uint64Bound) error {
+	for _, b := range bounds {
+		if err := validateUint64Range(b.key, b.val, b.min, b.max); err != nil {
+			return err
 		}
-		return *peer.LeafURL, nil
 	}
-	if defaultLeafPort == 0 {
-		defaultLeafPort = DefaultFederationNATSLeafPort
+	return nil
+}
+
+func validateNonEmptyPath(key, val string) error {
+	if strings.TrimSpace(val) == "" {
+		return invalidValue(key, val, "must not be empty")
 	}
-	if err := validatePeerURL("url", peer.URL); err != nil {
-		return "", err
+	if strings.ContainsRune(val, 0) {
+		return invalidValue(key, strings.ReplaceAll(val, "\x00", `\0`), "must not contain NUL bytes")
 	}
-	parsed, err := url.Parse(peer.URL)
-	if err != nil {
-		return "", err
+	return nil
+}
+
+func validateNonEmptyToken(key, val string) error {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return invalidValue(key, val, "must not be empty")
 	}
-	hostname := parsed.Hostname()
-	if hostname == "" {
-		return "", invalidValue("url", peer.URL, "must include a non-empty hostname")
+	if trimmed != val {
+		return invalidValue(key, val, "must not have leading or trailing whitespace")
 	}
-	return "nats://" + net.JoinHostPort(hostname, strconv.Itoa(int(defaultLeafPort))), nil
+	if hasWhitespaceOrControl(val) {
+		return invalidValue(key, val, "must not contain whitespace or control characters")
+	}
+	return nil
 }
 
 func redactParsedURL(raw string, u *url.URL) string {

@@ -140,47 +140,11 @@ proxy:
   # Maximum exponential backoff delay in milliseconds between /healthz recovery polls.
   max_backoff_ms: 2000
 
-plugins:
-  # Storage backend selection and named storage backend definitions.
-  storage:
-    # Active storage backend alias selected from `plugins.storage.backends`.
-    backend: bbolt
-    # Named storage backend definitions keyed by alias.
-    backends:
-      # Built-in zero-IPC bbolt persistence backend.
-      bbolt:
-        # Storage backend kind (`bbolt` for built-in bbolt, `external` for stdio JSON-RPC plugins).
-        kind: bbolt
-        # Built-in bbolt backend options.
-        options: {}
-  # Multiplexer plugin ordering, fallback behavior, and named plugin definitions.
-  multiplexer:
-    # Synchronizes the terminal or multiplexer title with the resolved session name.
-    sync_title: true
-    # Fallback title mechanism when no configured multiplexer plugin matches (`osc2` or `none`).
-    fallback: osc2
-    # Ordered priority list of multiplexer plugin aliases tried during `detect`.
-    order: [tmux]
-    # Named multiplexer plugin definitions keyed by alias.
-    plugins:
-      # Bundled `tmux` multiplexer plugin.
-      tmux:
-        # Multiplexer plugin kind (`external` for stdio JSON-RPC plugins).
-        kind: external
-        # Executable name or path for the bundled `tmux` multiplexer plugin.
-        command: "agentelegraph-mux-tmux"
-        # Additional command-line arguments passed to the `tmux` plugin.
-        args: []
-        # Extra environment variables merged into the `tmux` plugin subprocess environment.
-        env: {}
-        # Per-invocation RPC timeout in milliseconds for one-shot `tmux` calls.
-        timeout_ms: 1000
-        # Startup policy (`eager` or `lazy`).
-        startup: lazy
-        # Restart policy (`on-failure` or `never`).
-        restart_policy: never
-        # Opaque plugin-specific options forwarded verbatim to `tmux` during `initialize`.
-        options: {}
+multiplexer:
+  # Synchronizes the terminal or multiplexer title with the resolved session name.
+  sync_title: true
+  # Fallback title mechanism when not inside tmux (`osc2` or `none`).
+  fallback: osc2
 
 policy:
   # Enables strict default-deny enforcement even when `policy.grants` is empty (`false` preserves open zero-config interactive sessions; `true` locks down all sends until explicitly granted).
@@ -195,7 +159,7 @@ node:
 federation:
   # Store-and-forward federation operating mode (`disabled`, `peer`, or `relay`).
   mode: disabled
-  # Configured remote peer definitions keyed by remote `node_id` (each with `url`, optional `leaf_url`, `secret_env` or `secret_file`, optional `via`, `trusted_relay`, and `relay_for_nodes`).
+  # Configured remote peer definitions keyed by remote `node_id` (each with required `leaf_url`, `secret_env` or `secret_file`, optional `via`, `trusted_relay`, and `relay_for_nodes`).
   peers: {}
   # Optional default relay peer alias from `federation.peers` used as fallback when a peer has no explicit `via`.
   default_relay: null

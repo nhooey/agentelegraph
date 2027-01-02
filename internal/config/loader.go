@@ -24,16 +24,18 @@ type NamedYAML struct {
 var (
 	compiledSchemaOnce sync.Once
 	compiledSchema     *jsonschema.Schema
+	compiledSchemaDoc  map[string]any
 	compiledSchemaErr  error
 )
 
-func compiledConfigSchema() (*jsonschema.Schema, error) {
+func loadConfigSchema() (*jsonschema.Schema, map[string]any, error) {
 	compiledSchemaOnce.Do(func() {
 		doc, err := parseYAMLMap(agentelegraph.SchemaYAML, "embedded config/schema.yaml")
 		if err != nil {
 			compiledSchemaErr = err
 			return
 		}
+		compiledSchemaDoc = doc
 		compiler := jsonschema.NewCompiler()
 		const schemaURL = "https://agentelegraph.local/schema.json"
 		if err := compiler.AddResource(schemaURL, doc); err != nil {
@@ -45,7 +47,7 @@ func compiledConfigSchema() (*jsonschema.Schema, error) {
 			compiledSchemaErr = &ConfigError{Reason: "failed to compile Draft 2020-12 JSON schema", Cause: compiledSchemaErr}
 		}
 	})
-	return compiledSchema, compiledSchemaErr
+	return compiledSchema, compiledSchemaDoc, compiledSchemaErr
 }
 
 // LoadShippedDefaults loads and validates the embedded shipped defaults with no overrides.
@@ -87,16 +89,17 @@ func LoadConfigLayers(
 		mergeMaps(merged, userMap)
 	}
 
-	if err := applyEnvOverrides(merged, envVars); err != nil {
+	schema, schemaDoc, err := loadConfigSchema()
+	if err != nil {
+		return EffectiveConfig{}, err
+	}
+
+	if err := applyEnvOverrides(merged, envVars, schemaDoc); err != nil {
 		return EffectiveConfig{}, err
 	}
 
 	applyFlagOverrides(merged, flags)
 
-	schema, err := compiledConfigSchema()
-	if err != nil {
-		return EffectiveConfig{}, err
-	}
 	if err := schema.Validate(merged); err != nil {
 		return EffectiveConfig{}, &ConfigError{
 			Reason: "configuration failed Draft 2020-12 schema validation",
@@ -141,7 +144,10 @@ func LoadFromEnvironment(explicitUserConfigPath *string, flags FlagOverrides) (E
 
 	sysPath := DefaultSystemConfigPath
 	sysRequired := false
-	if flags.SystemConfig != nil && strings.TrimSpace(*flags.SystemConfig) != "" {
+	if flags.SystemConfig != nil {
+		if strings.TrimSpace(*flags.SystemConfig) == "" {
+			return EffectiveConfig{}, invalidValue("--system-config", *flags.SystemConfig, "must not be empty")
+		}
 		sysPath = *flags.SystemConfig
 		sysRequired = true
 	} else if envSys, ok := envVars[SystemConfigEnvVar]; ok && strings.TrimSpace(envSys) != "" {
@@ -156,6 +162,9 @@ func LoadFromEnvironment(explicitUserConfigPath *string, flags FlagOverrides) (E
 	var userPath string
 	userRequired := false
 	if explicitUserConfigPath != nil {
+		if strings.TrimSpace(*explicitUserConfigPath) == "" {
+			return EffectiveConfig{}, invalidValue("--config", *explicitUserConfigPath, "must not be empty")
+		}
 		userPath = *explicitUserConfigPath
 		userRequired = true
 	} else {
@@ -241,7 +250,125 @@ func mergeMaps(dst, src map[string]any) {
 	}
 }
 
-func applyEnvOverrides(dst map[string]any, envVars map[string]string) error {
+type envScalarKind int
+
+const (
+	envScalarYAML envScalarKind = iota
+	envScalarString
+	envScalarNullableString
+)
+
+func derefSchemaNode(defs map[string]any, node map[string]any) map[string]any {
+	for range 8 {
+		ref, ok := node["$ref"].(string)
+		if !ok {
+			return node
+		}
+		name, ok := strings.CutPrefix(ref, "#/$defs/")
+		if !ok {
+			return node
+		}
+		target, ok := defs[name].(map[string]any)
+		if !ok {
+			return node
+		}
+		node = target
+	}
+	return node
+}
+
+func classifySchemaNodeKind(defs map[string]any, node map[string]any) envScalarKind {
+	node = derefSchemaNode(defs, node)
+	switch t := node["type"].(type) {
+	case string:
+		if t == "string" {
+			return envScalarString
+		}
+		return envScalarYAML
+	case []any:
+		hasString := false
+		hasNull := false
+		for _, elem := range t {
+			s, _ := elem.(string)
+			switch s {
+			case "string":
+				hasString = true
+			case "null":
+				hasNull = true
+			default:
+				return envScalarYAML
+			}
+		}
+		if hasString && hasNull {
+			return envScalarNullableString
+		}
+		if hasString {
+			return envScalarString
+		}
+		return envScalarYAML
+	}
+	for _, key := range []string{"oneOf", "anyOf"} {
+		branches, ok := node[key].([]any)
+		if !ok || len(branches) == 0 {
+			continue
+		}
+		hasString := false
+		hasNull := false
+		allStringOrNull := true
+		for _, rawBranch := range branches {
+			branchMap, ok := rawBranch.(map[string]any)
+			if !ok {
+				allStringOrNull = false
+				break
+			}
+			switch classifySchemaNodeKind(defs, branchMap) {
+			case envScalarString:
+				hasString = true
+			case envScalarNullableString:
+				hasString = true
+				hasNull = true
+			default:
+				if bType, _ := derefSchemaNode(defs, branchMap)["type"].(string); bType == "null" {
+					hasNull = true
+				} else {
+					allStringOrNull = false
+				}
+			}
+		}
+		if allStringOrNull && hasString {
+			if hasNull {
+				return envScalarNullableString
+			}
+			return envScalarString
+		}
+	}
+	return envScalarYAML
+}
+
+func lookupSchemaEnvKind(schemaDoc map[string]any, path []string) envScalarKind {
+	if schemaDoc == nil || len(path) == 0 {
+		return envScalarYAML
+	}
+	defs, _ := schemaDoc["$defs"].(map[string]any)
+	cur := schemaDoc
+	for _, seg := range path {
+		cur = derefSchemaNode(defs, cur)
+		if props, ok := cur["properties"].(map[string]any); ok {
+			if child, exists := props[seg].(map[string]any); exists {
+				cur = child
+				continue
+			}
+		}
+		if addl, ok := cur["additionalProperties"].(map[string]any); ok {
+			cur = addl
+			continue
+		}
+		return envScalarYAML
+	}
+	return classifySchemaNodeKind(defs, cur)
+}
+
+func applyEnvOverrides(dst map[string]any, envVars map[string]string, schemaDoc map[string]any) error {
 	if len(envVars) == 0 {
 		return nil
 	}
@@ -267,7 +394,8 @@ func applyEnvOverrides(dst map[string]any, envVars map[string]string) error {
 			}
 			lowerParts[i] = strings.ToLower(p)
 		}
-		val, err := parseEnvScalarOrYAML(envVars[envKey])
+		kind := lookupSchemaEnvKind(schemaDoc, lowerParts)
+		val, err := parseEnvScalarOrYAML(envVars[envKey], kind)
 		if err != nil {
 			return &ConfigError{
 				Key:    envKey,
@@ -281,12 +409,22 @@ func applyEnvOverrides(dst map[string]any, envVars map[string]string) error {
 	return nil
 }
 
-func parseEnvScalarOrYAML(raw string) (any, error) {
-	var v any
-	if err := yaml.Unmarshal([]byte(raw), &v); err != nil {
-		return nil, err
+func parseEnvScalarOrYAML(raw string, kind envScalarKind) (any, error) {
+	switch kind {
+	case envScalarString:
+		return raw, nil
+	case envScalarNullableString:
+		if raw == "null" || raw == "~" {
+			return nil, nil
+		}
+		return raw, nil
+	default:
+		var v any
+		if err := yaml.Unmarshal([]byte(raw), &v); err != nil {
+			return nil, err
+		}
+		return normalizeYAMLValue(v), nil
 	}
-	return normalizeYAMLValue(v), nil
 }
 
 func applyFlagOverrides(dst map[string]any, flags FlagOverrides) {
@@ -298,9 +436,6 @@ func applyFlagOverrides(dst map[string]any, flags FlagOverrides) {
 	}
 	if flags.MCPPath != nil {
 		setNestedValue(dst, []string{"server", "mcp_path"}, *flags.MCPPath)
-	}
-	if flags.StorageBackend != nil {
-		setNestedValue(dst, []string{"plugins", "storage", "backend"}, *flags.StorageBackend)
 	}
 	if flags.TTLSeconds != nil {
 		setNestedValue(dst, []string{"sessions", "ttl_seconds"}, *flags.TTLSeconds)
@@ -345,33 +480,8 @@ func decodeAppConfig(merged map[string]any) (AppConfig, error) {
 	if cfg.Federation.Peers == nil {
 		cfg.Federation.Peers = map[string]FederationPeerConfig{}
 	}
-	if cfg.Plugins.Storage.Backends == nil {
-		cfg.Plugins.Storage.Backends = map[string]StorageBackendConfig{}
-	}
-	if cfg.Plugins.Multiplexer.Plugins == nil {
-		cfg.Plugins.Multiplexer.Plugins = map[string]MultiplexerPluginConfig{}
-	}
 	if cfg.Storage.Archive.Rules == nil {
 		cfg.Storage.Archive.Rules = []ArchiveRetentionRuleConfig{}
-	}
-
-	// Hydrate StorageBackendConfig.RawOptions from merged map.
-	if pluginsMap, ok := merged["plugins"].(map[string]any); ok {
-		if storageMap, ok := pluginsMap["storage"].(map[string]any); ok {
-			if backendsMap, ok := storageMap["backends"].(map[string]any); ok {
-				for alias, rawBackend := range backendsMap {
-					bMap, ok := rawBackend.(map[string]any)
-					if !ok {
-						continue
-					}
-					backend := cfg.Plugins.Storage.Backends[alias]
-					if optMap, ok := bMap["options"].(map[string]any); ok {
-						backend.RawOptions = deepCopyMap(optMap)
-					}
-					cfg.Plugins.Storage.Backends[alias] = backend
-				}
-			}
-		}
 	}
 
 	return cfg, nil
