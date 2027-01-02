@@ -7,11 +7,17 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/nhooey/agentelegraph/internal/eventlog"
 )
@@ -508,4 +514,373 @@ func TestNATSSubjectAndNoopDispatcher(t *testing.T) {
 			t.Errorf("spec %s missing dataschema URI prefix", spec.ShortName)
 		}
 	}
+}
+
+type stallingJetStream struct {
+	jetstream.JetStream
+	ignoreCtx   bool
+	startedCh   chan struct{}
+	canceledCh  chan struct{}
+	releaseCh   chan struct{}
+	startedOnce sync.Once
+}
+
+func (s *stallingJetStream) CreateOrUpdateStream(_ context.Context, _ jetstream.StreamConfig) (jetstream.Stream, error) {
+	return nil, nil
+}
+
+func (s *stallingJetStream) Publish(ctx context.Context, _ string, _ []byte, _ ...jetstream.PublishOpt) (*jetstream.PubAck, error) {
+	s.startedOnce.Do(func() {
+		if s.startedCh != nil {
+			close(s.startedCh)
+		}
+	})
+	if s.ignoreCtx {
+		<-s.releaseCh
+		return nil, errors.New("stalled publish released")
+	}
+	select {
+	case <-ctx.Done():
+		if s.canceledCh != nil {
+			close(s.canceledCh)
+		}
+		return nil, ctx.Err()
+	case <-s.releaseCh:
+		return &jetstream.PubAck{}, nil
+	}
+}
+
+func TestFanoutDispatcherCloseDoesNotDeadlockOnStalledNATSSink(t *testing.T) {
+	builder := eventlog.NewBuilder(eventlog.BuilderOptions{NodeID: "stall-node"})
+	sampleEnv := func(id string) eventlog.Envelope {
+		t.Helper()
+		env, err := builder.SessionExited(eventlog.SessionExitedData{
+			SessionID:    id,
+			SessionEpoch: 1,
+			Reason:       "graceful",
+		})
+		if err != nil {
+			t.Fatalf("SessionExited(%s): %v", id, err)
+		}
+		return env
+	}
+
+	t.Run("best_effort_cancels_stalled_publish_within_timeout", func(t *testing.T) {
+		js := &stallingJetStream{
+			startedCh:  make(chan struct{}),
+			canceledCh: make(chan struct{}),
+			releaseCh:  make(chan struct{}),
+		}
+		t.Cleanup(func() { close(js.releaseCh) })
+
+		natsSink, err := eventlog.NewNATSSink(context.Background(), eventlog.NATSSinkOptions{JS: js})
+		if err != nil {
+			t.Fatalf("NewNATSSink: %v", err)
+		}
+		disp, err := eventlog.NewFanoutDispatcher(eventlog.FanoutOptions{
+			Durability: eventlog.DurabilityBestEffort,
+			BufferSize: 8,
+			Sinks:      []eventlog.Sink{natsSink},
+		})
+		if err != nil {
+			t.Fatalf("NewFanoutDispatcher: %v", err)
+		}
+
+		if err := disp.Dispatch(context.Background(), sampleEnv("stall-1")); err != nil {
+			t.Fatalf("Dispatch: %v", err)
+		}
+		select {
+		case <-js.startedCh:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for stalled Publish to start")
+		}
+
+		closeCtx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		closeErrCh := make(chan error, 1)
+		go func() {
+			closeErrCh <- disp.Close(closeCtx)
+		}()
+
+		select {
+		case closeErr := <-closeErrCh:
+			if !errors.Is(closeErr, context.DeadlineExceeded) {
+				t.Fatalf("Close error = %v, want context.DeadlineExceeded", closeErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("FanoutDispatcher.Close deadlocked on stalled NATSSink")
+		}
+
+		select {
+		case <-js.canceledCh:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("expected stalled NATSSink Publish context to be canceled on Close timeout")
+		}
+	})
+
+	t.Run("best_effort_completes_even_when_publish_ignores_context", func(t *testing.T) {
+		js := &stallingJetStream{
+			ignoreCtx: true,
+			startedCh: make(chan struct{}),
+			releaseCh: make(chan struct{}),
+		}
+		t.Cleanup(func() { close(js.releaseCh) })
+
+		natsSink, err := eventlog.NewNATSSink(context.Background(), eventlog.NATSSinkOptions{JS: js})
+		if err != nil {
+			t.Fatalf("NewNATSSink: %v", err)
+		}
+		disp, err := eventlog.NewFanoutDispatcher(eventlog.FanoutOptions{
+			Durability: eventlog.DurabilityBestEffort,
+			BufferSize: 8,
+			Sinks:      []eventlog.Sink{natsSink},
+		})
+		if err != nil {
+			t.Fatalf("NewFanoutDispatcher: %v", err)
+		}
+
+		if err := disp.Dispatch(context.Background(), sampleEnv("stall-2")); err != nil {
+			t.Fatalf("Dispatch: %v", err)
+		}
+		select {
+		case <-js.startedCh:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for Publish to start")
+		}
+
+		closeCtx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		closeErrCh := make(chan error, 1)
+		go func() {
+			closeErrCh <- disp.Close(closeCtx)
+		}()
+
+		select {
+		case closeErr := <-closeErrCh:
+			if !errors.Is(closeErr, context.DeadlineExceeded) {
+				t.Fatalf("Close error = %v, want context.DeadlineExceeded", closeErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("FanoutDispatcher.Close deadlocked on NATSSink.mu when Publish ignored ctx")
+		}
+	})
+
+	t.Run("direct_nats_sink_close_unblocks_inflight_write_and_sync_file_dispatcher", func(t *testing.T) {
+		js := &stallingJetStream{
+			startedCh:  make(chan struct{}),
+			canceledCh: make(chan struct{}),
+			releaseCh:  make(chan struct{}),
+		}
+		t.Cleanup(func() { close(js.releaseCh) })
+
+		natsSink, err := eventlog.NewNATSSink(context.Background(), eventlog.NATSSinkOptions{JS: js})
+		if err != nil {
+			t.Fatalf("NewNATSSink: %v", err)
+		}
+		disp, err := eventlog.NewFanoutDispatcher(eventlog.FanoutOptions{
+			Durability: eventlog.DurabilitySyncFile,
+			Sinks:      []eventlog.Sink{natsSink},
+		})
+		if err != nil {
+			t.Fatalf("NewFanoutDispatcher: %v", err)
+		}
+
+		dispatchErrCh := make(chan error, 1)
+		go func() {
+			dispatchErrCh <- disp.Dispatch(context.Background(), sampleEnv("stall-3"))
+		}()
+
+		select {
+		case <-js.startedCh:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for sync Publish to start")
+		}
+
+		if err := disp.Close(context.Background()); err != nil {
+			t.Fatalf("Close returned unexpected error: %v", err)
+		}
+
+		select {
+		case err := <-dispatchErrCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("in-flight Dispatch error = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("in-flight Dispatch did not unblock after Close")
+		}
+
+		if err := natsSink.Write(context.Background(), sampleEnv("after-close")); !errors.Is(err, eventlog.ErrSinkClosed) {
+			t.Fatalf("NATSSink.Write after Close = %v, want ErrSinkClosed", err)
+		}
+	})
+}
+
+func TestFileSinkRecoversAfterRotationReopenFailure(t *testing.T) {
+	t.Run("recovers_after_post_rename_reopen_failure", func(t *testing.T) {
+		dir := t.TempDir()
+		logPath := filepath.Join(dir, "events.ndjson")
+		baseTime := time.Date(2026, 4, 15, 10, 0, 0, 0, time.UTC)
+
+		var nowCalls atomic.Int32
+		sink, err := eventlog.NewFileSink(eventlog.FileSinkOptions{
+			Path:         logPath,
+			MaxSizeBytes: 250, // Forces rotation on second event.
+			MaxBackups:   3,
+			SyncWrite:    true,
+			Now: func() time.Time {
+				call := nowCalls.Add(1)
+				// Call #1 computes backupPath before os.Rename.
+				// Call #2 runs inside pruneBackupsLocked strictly AFTER os.Rename
+				// and BEFORE openPrivateLogFile reopens logPath. Placing a directory
+				// at logPath makes reopen fail deterministically (even as root).
+				if call == 2 {
+					_ = os.Mkdir(logPath, 0o700)
+				}
+				return baseTime.Add(time.Duration(call) * time.Second)
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewFileSink: %v", err)
+		}
+		t.Cleanup(func() { _ = sink.Close(context.Background()) })
+
+		builder := eventlog.NewBuilder(eventlog.BuilderOptions{NodeID: "recover-node"})
+		makeEnv := func(sessionID string) eventlog.Envelope {
+			t.Helper()
+			env, err := builder.SessionExited(eventlog.SessionExitedData{
+				SessionID:    sessionID,
+				SessionEpoch: 1,
+				Reason:       "graceful",
+			})
+			if err != nil {
+				t.Fatalf("SessionExited(%s): %v", sessionID, err)
+			}
+			return env
+		}
+
+		// Write #1 lands in initial active file.
+		if err := sink.Write(context.Background(), makeEnv("evt-1")); err != nil {
+			t.Fatalf("Write #1: %v", err)
+		}
+
+		// Write #2 triggers rotation, renames evt-1 to backup, and fails reopening logPath.
+		if err := sink.Write(context.Background(), makeEnv("evt-2-failed-reopen")); err == nil {
+			t.Fatalf("expected Write #2 to fail reopening obstructed logPath")
+		}
+
+		// Clear the transient obstruction at logPath.
+		if err := os.Remove(logPath); err != nil {
+			t.Fatalf("remove obstructing dir at %q: %v", logPath, err)
+		}
+
+		// Subsequent writes must recover cleanly (no permanent ENOENT brick, no nil panic).
+		if err := sink.Write(context.Background(), makeEnv("evt-3-recovered")); err != nil {
+			t.Fatalf("Write #3 after post-rename reopen recovery failed: %v", err)
+		}
+		if err := sink.Write(context.Background(), makeEnv("evt-4-next-rotation")); err != nil {
+			t.Fatalf("Write #4 triggering subsequent rotation failed: %v", err)
+		}
+		if err := sink.Close(context.Background()); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		// Verify active file and rotated backups exist with 0600 permissions and contain evt-1, evt-3, evt-4.
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("ReadDir: %v", err)
+		}
+		var combined strings.Builder
+		var sawActive bool
+		for _, entry := range entries {
+			info, infoErr := entry.Info()
+			if infoErr != nil {
+				t.Fatalf("entry.Info(%s): %v", entry.Name(), infoErr)
+			}
+			if got := info.Mode().Perm(); got != 0o600 {
+				t.Errorf("file %q perm = %04o, want 0600", entry.Name(), got)
+			}
+			if entry.Name() == "events.ndjson" {
+				sawActive = true
+			}
+			raw, readErr := os.ReadFile(filepath.Join(dir, entry.Name()))
+			if readErr != nil {
+				t.Fatalf("ReadFile(%s): %v", entry.Name(), readErr)
+			}
+			combined.Write(raw)
+		}
+		if !sawActive {
+			t.Fatalf("active events.ndjson missing after recovery")
+		}
+		allLogs := combined.String()
+		for _, want := range []string{"evt-1", "evt-3-recovered", "evt-4-next-rotation"} {
+			if !strings.Contains(allLogs, want) {
+				t.Errorf("expected persisted event %q across active/backup logs, got:\n%s", want, allLogs)
+			}
+		}
+	})
+
+	t.Run("recovers_after_pre_rename_failure_without_nil_file_panic", func(t *testing.T) {
+		dir := t.TempDir()
+		logPath := filepath.Join(dir, "events.ndjson")
+		ts := time.Date(2026, 4, 15, 11, 0, 0, 0, time.UTC)
+
+		// Pre-create a non-empty directory at the exact first backup path so os.Rename fails
+		// deterministically before rename completes (even under root sandboxes).
+		firstBackupPath := filepath.Join(dir, "events.20260415T110000.000000000Z.000001.ndjson")
+		if err := os.MkdirAll(filepath.Join(firstBackupPath, "blocker"), 0o700); err != nil {
+			t.Fatalf("create blocking backup dir: %v", err)
+		}
+
+		sink, err := eventlog.NewFileSink(eventlog.FileSinkOptions{
+			Path:         logPath,
+			MaxSizeBytes: 250,
+			MaxBackups:   3,
+			Now:          func() time.Time { return ts },
+		})
+		if err != nil {
+			t.Fatalf("NewFileSink: %v", err)
+		}
+		t.Cleanup(func() { _ = sink.Close(context.Background()) })
+
+		builder := eventlog.NewBuilder(eventlog.BuilderOptions{NodeID: "pre-rename-node"})
+		makeEnv := func(sessionID string) eventlog.Envelope {
+			t.Helper()
+			env, err := builder.SessionExited(eventlog.SessionExitedData{
+				SessionID:    sessionID,
+				SessionEpoch: 1,
+				Reason:       "graceful",
+			})
+			if err != nil {
+				t.Fatalf("SessionExited: %v", err)
+			}
+			return env
+		}
+
+		if err := sink.Write(context.Background(), makeEnv("pre-1")); err != nil {
+			t.Fatalf("Write #1: %v", err)
+		}
+		if err := sink.Write(context.Background(), makeEnv("pre-2-rename-blocked")); err == nil {
+			t.Fatalf("expected Write #2 to fail os.Rename onto non-empty dir")
+		}
+
+		if err := os.RemoveAll(firstBackupPath); err != nil {
+			t.Fatalf("remove blocking backup dir: %v", err)
+		}
+
+		// Next write must lazily reopen s.file, rotate cleanly, and persist pre-3.
+		if err := sink.Write(context.Background(), makeEnv("pre-3-recovered")); err != nil {
+			t.Fatalf("Write #3 after pre-rename recovery failed: %v", err)
+		}
+		if err := sink.Close(context.Background()); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		activeBytes, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("ReadFile(active): %v", err)
+		}
+		if !strings.Contains(string(activeBytes), "pre-3-recovered") {
+			t.Fatalf("active log missing pre-3-recovered: %s", string(activeBytes))
+		}
+	})
 }

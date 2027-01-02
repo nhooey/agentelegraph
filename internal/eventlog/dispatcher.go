@@ -72,9 +72,11 @@ type FanoutOptions struct {
 // FanoutDispatcher fans out CloudEvents 1.0 envelopes to independent zero-coupling sinks
 // under either bounded non-blocking best_effort backpressure or synchronous sync_file flushing.
 type FanoutDispatcher struct {
-	durability Durability
-	sinks      []Sink
-	onError    func(sinkName string, event Envelope, err error)
+	durability   Durability
+	sinks        []Sink
+	onError      func(sinkName string, event Envelope, err error)
+	workerCtx    context.Context
+	workerCancel context.CancelFunc
 
 	mu      sync.RWMutex
 	closed  bool
@@ -111,6 +113,7 @@ func NewFanoutDispatcher(opts FanoutOptions) (*FanoutDispatcher, error) {
 		if bufSize <= 0 {
 			bufSize = DefaultBufferSize
 		}
+		d.workerCtx, d.workerCancel = context.WithCancel(context.Background())
 		d.ch = make(chan Envelope, bufSize)
 		d.done = make(chan struct{})
 		go d.runWorker()
@@ -128,20 +131,22 @@ func (d *FanoutDispatcher) Dispatch(ctx context.Context, event Envelope) error {
 	}
 
 	d.mu.RLock()
-	defer d.mu.RUnlock()
-
 	if d.closed {
+		d.mu.RUnlock()
 		return ErrDispatcherClosed
 	}
 
 	if d.durability == DurabilitySyncFile {
+		d.mu.RUnlock()
 		return d.writeAll(ctx, event)
 	}
 
 	select {
 	case d.ch <- event:
+		d.mu.RUnlock()
 		return nil
 	default:
+		d.mu.RUnlock()
 		d.dropped.Add(1)
 		return ErrQueueFull
 	}
@@ -175,8 +180,14 @@ func (d *FanoutDispatcher) Close(ctx context.Context) error {
 		select {
 		case <-d.done:
 		case <-ctx.Done():
+			if d.workerCancel != nil {
+				d.workerCancel()
+			}
 			errs = append(errs, fmt.Errorf("eventlog dispatcher drain canceled: %w", ctx.Err()))
 		}
+	}
+	if d.workerCancel != nil {
+		d.workerCancel()
 	}
 
 	for _, sink := range d.sinks {
@@ -190,8 +201,14 @@ func (d *FanoutDispatcher) Close(ctx context.Context) error {
 func (d *FanoutDispatcher) runWorker() {
 	defer close(d.done)
 	for event := range d.ch {
+		if d.workerCtx.Err() != nil {
+			return
+		}
 		for _, sink := range d.sinks {
-			if err := sink.Write(context.Background(), event); err != nil && d.onError != nil {
+			if d.workerCtx.Err() != nil {
+				return
+			}
+			if err := sink.Write(d.workerCtx, event); err != nil && d.onError != nil {
 				d.onError(sink.Name(), event, err)
 			}
 		}

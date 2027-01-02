@@ -28,6 +28,11 @@ import (
 	"github.com/nhooey/agentelegraph/internal/tailnet"
 )
 
+const (
+	defaultSessionPruneInterval   = 60 * time.Second
+	defaultMaxDetachedMCPSessions = 1024
+)
+
 // BackgroundTask is a named, context-scoped daemon goroutine supervised by RunDaemonWithOptions.
 // Tasks start in slice order and drain in reverse (LIFO) order during graceful shutdown.
 type BackgroundTask struct {
@@ -42,6 +47,7 @@ type DaemonOptions struct {
 	Version              string
 	SSEKeepAlive         *time.Duration
 	SSEDropGraceWindow   *time.Duration
+	SessionPruneInterval *time.Duration
 	AdminToken           *core.SessionSecret
 	Clock                broker.Clock
 	WakeExecutor         broker.WakeExecutor
@@ -283,14 +289,47 @@ func RunDaemonWithOptions(ctx context.Context, cfg config.AppConfig, opts Daemon
 	}
 	svc := broker.NewBrokerService(tieredStore, brokerOpts)
 
-	// 6. Prepare supervised background tasks (AlertSweeper, optional archive.Sweeper, extras).
-	bgTasks := make([]BackgroundTask, 0, 2+len(opts.ExtraBackgroundTasks))
+	// 6. Prepare supervised background tasks (AlertSweeper, session pruner, optional archive.Sweeper, NATS federation, extras).
+	bgTasks := make([]BackgroundTask, 0, 4+len(tailnetTasks)+len(opts.ExtraBackgroundTasks))
 	bgTasks = append(bgTasks, BackgroundTask{
 		Name: "alert-sweeper",
 		Run: func(taskCtx context.Context) {
 			sweeper := svc.StartAlertSweeper(taskCtx)
 			<-taskCtx.Done()
 			sweeper.Stop()
+		},
+	})
+
+	pruneInterval := resolveSessionPruneInterval(cfg.Sessions.TTLSeconds, opts.SessionPruneInterval)
+	bgTasks = append(bgTasks, BackgroundTask{
+		Name: "session-pruner",
+		Run: func(taskCtx context.Context) {
+			ticker := time.NewTicker(pruneInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-taskCtx.Done():
+					return
+				case <-ticker.C:
+					pruned, pruneErr := svc.PruneExpired(taskCtx)
+					if pruneErr != nil {
+						if !errors.Is(pruneErr, context.Canceled) {
+							logger.Warn("session prune tick failed", "error", pruneErr)
+						}
+						continue
+					}
+					if pruned > 0 {
+						logger.Info("pruned expired sessions", "pruned", pruned)
+					}
+					if now, clkErr := svc.Clock().NowMs(); clkErr == nil {
+						if detached, detErr := svc.PruneDetachedMCPSessions(now, cfg.Sessions.TTLSeconds, defaultMaxDetachedMCPSessions); detErr != nil {
+							logger.Warn("detached MCP session prune failed", "error", detErr)
+						} else if detached > 0 {
+							logger.Debug("pruned detached MCP sessions", "pruned", detached)
+						}
+					}
+				}
+			}
 		},
 	})
 
@@ -353,6 +392,9 @@ func RunDaemonWithOptions(ctx context.Context, cfg config.AppConfig, opts Daemon
 			Run: func(taskCtx context.Context) {
 				fedEngine.Start(taskCtx, svc)
 				<-taskCtx.Done()
+				if closeErr := fedEngine.Close(context.Background()); closeErr != nil {
+					logger.Warn("failed to close embedded NATS federation engine", "error", closeErr)
+				}
 			},
 		})
 	}
@@ -380,18 +422,8 @@ func RunDaemonWithOptions(ctx context.Context, cfg config.AppConfig, opts Daemon
 		Logger:             logger,
 	})
 
-	type mountedHTTPServer struct {
-		name     string
-		listener net.Listener
-		server   *http.Server
-	}
-
-	httpServer := &http.Server{
-		Handler:           router,
-		ReadHeaderTimeout: 10 * time.Second,
-	}
 	mountedServers := []mountedHTTPServer{
-		{name: "loopback-http", listener: ln, server: httpServer},
+		newMountedHTTPServer("loopback-http", ln, router),
 	}
 
 	if tsProvider != nil {
@@ -405,14 +437,7 @@ func RunDaemonWithOptions(ctx context.Context, cfg config.AppConfig, opts Daemon
 				return fmt.Errorf("listen for tailnet HTTP on :80: %w", tsErr)
 			}
 			defer func() { _ = tsHTTPLn.Close() }()
-			mountedServers = append(mountedServers, mountedHTTPServer{
-				name:     "tailnet-http",
-				listener: tsHTTPLn,
-				server: &http.Server{
-					Handler:           tsHandler,
-					ReadHeaderTimeout: 10 * time.Second,
-				},
-			})
+			mountedServers = append(mountedServers, newMountedHTTPServer("tailnet-http", tsHTTPLn, tsHandler))
 		}
 		if cfg.Tailscale.ServeTLS {
 			tsTLSLn, tsErr := tsProvider.ListenTLS("tcp", ":443")
@@ -423,14 +448,7 @@ func RunDaemonWithOptions(ctx context.Context, cfg config.AppConfig, opts Daemon
 				return fmt.Errorf("listen for tailnet HTTPS on :443: %w", tsErr)
 			}
 			defer func() { _ = tsTLSLn.Close() }()
-			mountedServers = append(mountedServers, mountedHTTPServer{
-				name:     "tailnet-https",
-				listener: tsTLSLn,
-				server: &http.Server{
-					Handler:           tsHandler,
-					ReadHeaderTimeout: 10 * time.Second,
-				},
-			})
+			mountedServers = append(mountedServers, newMountedHTTPServer("tailnet-https", tsTLSLn, tsHandler))
 		}
 	}
 
@@ -455,40 +473,29 @@ func RunDaemonWithOptions(ctx context.Context, cfg config.AppConfig, opts Daemon
 	var serveErr error
 	select {
 	case serveErr = <-serveErrCh:
-		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 5*time.Second)
-		for _, mounted := range mountedServers {
-			_ = mounted.server.Shutdown(shutdownCtx)
-		}
-		cancelShutdown()
-		serveWG.Wait()
+		drainAndShutdownHTTPServers(
+			svc,
+			router,
+			mountedServers,
+			&serveWG,
+			logger,
+			"HTTP server exited with error; draining parked listeners",
+		)
 	case <-ctx.Done():
-		// Graceful shutdown: drain parked waiters with broker_restarting: true first.
-		drained := svc.BeginShutdown()
-		logger.Info("broker shutdown requested; draining parked listeners", "drained_waiters", drained)
-		if drained > 0 {
-			deadline := time.Now().Add(ShutdownWaiterDrainTimeout)
-			for svc.ActiveWaiterCount() > 0 && time.Now().Before(deadline) {
-				time.Sleep(5 * time.Millisecond)
-			}
-			time.Sleep(25 * time.Millisecond)
-		}
-
-		router.Close()
-		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 5*time.Second)
-		for _, mounted := range mountedServers {
-			if err := mounted.server.Shutdown(shutdownCtx); err != nil && !errors.Is(err, context.Canceled) {
-				logger.Warn("HTTP server graceful shutdown returned error", "server", mounted.name, "error", err)
-			}
-		}
-		cancelShutdown()
-		serveWG.Wait()
+		drainAndShutdownHTTPServers(
+			svc,
+			router,
+			mountedServers,
+			&serveWG,
+			logger,
+			"broker shutdown requested; draining parked listeners",
+		)
 		select {
 		case serveErr = <-serveErrCh:
 		default:
 		}
 	}
 
-	router.Close()
 	stopBackgroundTasksLIFO(runningTasks)
 
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 5*time.Second)
@@ -498,6 +505,119 @@ func RunDaemonWithOptions(ctx context.Context, cfg config.AppConfig, opts Daemon
 	}
 
 	return serveErr
+}
+
+type mountedHTTPServer struct {
+	name     string
+	listener net.Listener
+	server   *http.Server
+	newConns *httpNewConnTracker
+}
+
+func newMountedHTTPServer(name string, listener net.Listener, handler http.Handler) mountedHTTPServer {
+	tracker := newHTTPNewConnTracker()
+	srv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ConnState:         tracker.onConnState,
+	}
+	srv.RegisterOnShutdown(tracker.closeNewConns)
+	return mountedHTTPServer{
+		name:     name,
+		listener: listener,
+		newConns: tracker,
+		server:   srv,
+	}
+}
+
+// httpNewConnTracker tracks accepted TCP connections still in http.StateNew (no request
+// started yet) so graceful shutdown can immediately close them rather than waiting 5+
+// seconds for net/http's hardcoded StateNew shutdown grace (Go issue #22682).
+type httpNewConnTracker struct {
+	mu           sync.Mutex
+	shuttingDown bool
+	conns        map[net.Conn]struct{}
+}
+
+func newHTTPNewConnTracker() *httpNewConnTracker {
+	return &httpNewConnTracker{conns: make(map[net.Conn]struct{})}
+}
+
+func (t *httpNewConnTracker) onConnState(c net.Conn, state http.ConnState) {
+	t.mu.Lock()
+	switch state {
+	case http.StateNew:
+		if t.shuttingDown {
+			t.mu.Unlock()
+			_ = c.Close()
+			return
+		}
+		t.conns[c] = struct{}{}
+	default:
+		delete(t.conns, c)
+	}
+	t.mu.Unlock()
+}
+
+func (t *httpNewConnTracker) closeNewConns() {
+	t.mu.Lock()
+	t.shuttingDown = true
+	pending := make([]net.Conn, 0, len(t.conns))
+	for c := range t.conns {
+		pending = append(pending, c)
+		delete(t.conns, c)
+	}
+	t.mu.Unlock()
+
+	for _, c := range pending {
+		_ = c.Close()
+	}
+}
+
+func resolveSessionPruneInterval(ttlSeconds uint64, override *time.Duration) time.Duration {
+	if override != nil && *override > 0 {
+		return *override
+	}
+	if ttlSeconds > 0 && ttlSeconds < uint64(defaultSessionPruneInterval/time.Second)*2 {
+		half := time.Duration(ttlSeconds) * time.Second / 2
+		return max(half, time.Second)
+	}
+	return defaultSessionPruneInterval
+}
+
+func drainAndShutdownHTTPServers(
+	svc *broker.BrokerService,
+	router *Router,
+	mountedServers []mountedHTTPServer,
+	serveWG *sync.WaitGroup,
+	logger *slog.Logger,
+	reason string,
+) {
+	// Graceful shutdown: drain parked waiters with broker_restarting: true first.
+	drained := svc.BeginShutdown()
+	logger.Info(reason, "drained_waiters", drained)
+	if drained > 0 {
+		deadline := time.Now().Add(ShutdownWaiterDrainTimeout)
+		for svc.ActiveWaiterCount() > 0 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	router.Close()
+	for _, mounted := range mountedServers {
+		if mounted.newConns != nil {
+			mounted.newConns.closeNewConns()
+		}
+	}
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelShutdown()
+	for _, mounted := range mountedServers {
+		if err := mounted.server.Shutdown(shutdownCtx); err != nil && !errors.Is(err, context.Canceled) {
+			logger.Warn("HTTP server graceful shutdown returned error", "server", mounted.name, "error", err)
+		}
+	}
+	serveWG.Wait()
 }
 
 type runningBackgroundTask struct {
