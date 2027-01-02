@@ -1,32 +1,47 @@
 ---
-state: approved
+state: implemented
 needs:
   - core-broker-display-and-tailnet-hardening
   - federation-security-and-nats-outbox-reliability
   - archive-locking-crash-safety-and-tiered-query-hot-path
   - logging-archive-cli-display-overrides-and-unified-mux
 touches:
+  - docs/development.md
   - internal/core/events.go
   - internal/core/errors.go
   - internal/core/state.go
   - internal/core/state_test.go
   - internal/core/ids.go
+  - internal/core/display/alert.go
+  - internal/core/display/card.go
+  - internal/core/display/table.go
   - internal/core/query/activity.go
   - internal/core/query/eval.go
+  - internal/core/query/types.go
   - internal/core/query/query_test.go
   - internal/channels/channels.go
   - internal/channels/channels_test.go
   - internal/broker/broker_test.go
+  - internal/broker/clock.go
+  - internal/broker/errors.go
   - internal/broker/query.go
+  - internal/broker/send.go
+  - internal/cli/archive_subcmd_test.go
   - internal/protocol/http.go
   - internal/storage/store.go
   - internal/storage/memory.go
   - internal/storage/bbolt/store.go
   - internal/storage/bbolt/sessions.go
   - internal/storage/bbolt/messages.go
+  - internal/storage/tiered/reader.go
   - internal/storage/tiered/tiered.go
   - internal/eventlog/envelope.go
   - internal/eventlog/sinks_test.go
+  - internal/eventlog/file_sink_test.go
+  - internal/eventlog/stdout_sink_test.go
+  - internal/eventlog/nats_sink_test.go
+  - internal/eventlog/fanout_dispatcher_test.go
+  - internal/eventlog/replay_canary_test.go
 observed-commit: d4dd0e8
 ---
 

@@ -67,7 +67,7 @@ func buildFixtureState(t *testing.T) core.BrokerState {
 	st := core.NewBrokerState()
 	register := func(id, vendor, ws string, mode core.RegisterMode, conv *string, now int64) {
 		var err error
-		st, _, _, err = st.Register(core.RegisterInput{
+		st, _, err = st.Register(core.RegisterInput{
 			SessionID:         mustSID(t, id),
 			Vendor:            mustVendor(t, vendor),
 			Workspace:         ws,
@@ -89,7 +89,7 @@ func buildFixtureState(t *testing.T) core.BrokerState {
 	// Send 3 messages: m1 (alice->bob, threaded, delivered), m2 (alice->bob, threaded, pending),
 	// m3 (bob->alice, unthreaded, pending).
 	var err error
-	st, _, _, err = st.SendMessage(core.SendMessageInput{
+	st, _, err = st.SendMessage(core.SendMessageInput{
 		FromSession: mustSID(t, "alice"),
 		ToSession:   mustSID(t, "bob"),
 		ThreadID:    strPtr("review"),
@@ -99,10 +99,10 @@ func buildFixtureState(t *testing.T) core.BrokerState {
 	if err != nil {
 		t.Fatalf("SendMessage m1: %v", err)
 	}
-	st, _, _ = st.DrainUnread(mustSID(t, "bob"), mustTS(t, 35_000), core.DisabledRedeliveryPolicy())
+	st, _ = st.DrainUnread(mustSID(t, "bob"), mustTS(t, 35_000), core.DisabledRedeliveryPolicy())
 
 	alertAt := mustTS(t, 120_000)
-	st, _, _, err = st.SendMessage(core.SendMessageInput{
+	st, _, err = st.SendMessage(core.SendMessageInput{
 		FromSession:   mustSID(t, "alice"),
 		ToSession:     mustSID(t, "bob"),
 		ThreadID:      strPtr("review"),
@@ -114,7 +114,7 @@ func buildFixtureState(t *testing.T) core.BrokerState {
 		t.Fatalf("SendMessage m2: %v", err)
 	}
 
-	st, _, _, err = st.SendMessage(core.SendMessageInput{
+	st, _, err = st.SendMessage(core.SendMessageInput{
 		FromSession: mustSID(t, "bob"),
 		ToSession:   mustSID(t, "alice"),
 		Body:        "reply from bob",
@@ -316,7 +316,7 @@ func TestCallerAwarenessClosedLoopResolutionAndEnvelopeFlattening(t *testing.T) 
 	if marked != 1 {
 		t.Fatalf("expected 1 message marked surfaced, got %d", marked)
 	}
-	st, _, _ = st.DrainUnread(bob, mustTS(t, 75_000), core.DisabledRedeliveryPolicy())
+	st, _ = st.DrainUnread(bob, mustTS(t, 75_000), core.DisabledRedeliveryPolicy())
 
 	var resolved []query.ResolvedOutboundSummary
 	st, resolved = query.ClaimResolvedOutboundUnreads(st, alice, mustTS(t, 80_000))
@@ -416,30 +416,5 @@ func TestValidationAndAgeCutoffOverflowSafety(t *testing.T) {
 	hugeCutoff := query.AgeCutoffMs(mustTS(t, math.MaxInt64), math.MaxUint64)
 	if hugeCutoff != math.MinInt64 {
 		t.Fatalf("expected math.MinInt64 for huge age, got %d", hugeCutoff)
-	}
-}
-
-func TestEvaluateActivitySnapshot(t *testing.T) {
-	st := buildFixtureState(t)
-	now := mustTS(t, 60_000)
-	snap := query.EvaluateActivitySnapshot(st, query.DefaultActivityQuery(), now, 300, nil)
-	if len(snap.Conversations) != 3 {
-		t.Fatalf("expected 3 active conversations, got %d: %+v", len(snap.Conversations), snap.Conversations)
-	}
-	if len(snap.WaitingRequests) != 3 {
-		t.Fatalf("expected 3 waiting requests (m2, m3, m4), got %d: %+v", len(snap.WaitingRequests), snap.WaitingRequests)
-	}
-	// Waiting requests sorted by WaitingMs DESC: m2 (20_000ms), m4 (15_000ms), m3 (10_000ms).
-	if snap.WaitingRequests[0].MessageID.Int64() != 2 || snap.WaitingRequests[1].MessageID.Int64() != 4 || snap.WaitingRequests[2].MessageID.Int64() != 3 {
-		t.Fatalf("unexpected waiting requests order: %+v", snap.WaitingRequests)
-	}
-
-	waitingOnly := query.EvaluateActivitySnapshot(st, query.ActivityQuery{
-		WindowSeconds: 3600,
-		WaitingOnly:   true,
-		Limit:         10,
-	}, now, 300, nil)
-	if len(waitingOnly.Conversations) != 0 || len(waitingOnly.WaitingRequests) != 3 {
-		t.Fatalf("expected waiting_only to omit conversations, got %+v", waitingOnly)
 	}
 }

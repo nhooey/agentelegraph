@@ -860,13 +860,3 @@ func cmpInt64Asc(a, b int64) int {
 func cmpInt64Desc(a, b int64) int {
 	return cmpInt64Asc(b, a)
 }
-
-func cmpUint64Desc(a, b uint64) int {
-	if a > b {
-		return -1
-	}
-	if a < b {
-		return 1
-	}
-	return 0
-}

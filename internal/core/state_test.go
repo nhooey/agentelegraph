@@ -1,8 +1,6 @@
 package core_test
 
 import (
-	"fmt"
-	"strings"
 	"testing"
 
 	"github.com/nhooey/agentelegraph/internal/core"
@@ -46,7 +44,7 @@ func TestBrokerStateRegisterSendDrainAckRevokeAndImmutability(t *testing.T) {
 	hankSecret := mustSecret(t, "secret-hank-1")
 	agnesSecret := mustSecret(t, "secret-agnes-1")
 
-	s1, regHank, ev1, err := s0.Register(core.RegisterInput{
+	s1, regHank, err := s0.Register(core.RegisterInput{
 		SessionID:         hank,
 		Vendor:            mustVendor(t, "claude"),
 		Workspace:         "/repo/app",
@@ -60,14 +58,11 @@ func TestBrokerStateRegisterSendDrainAckRevokeAndImmutability(t *testing.T) {
 	if len(s0.Sessions) != 0 {
 		t.Fatalf("Register mutated caller BrokerState")
 	}
-	if !regHank.Created || regHank.Session.Vendor.String() != "claude-code" || len(ev1) != 1 || ev1[0].Kind != core.EventSessionRegistered {
-		t.Fatalf("unexpected register outcome: %+v, events: %+v", regHank, ev1)
-	}
-	if strings.Contains(fmt.Sprintf("%+v", ev1), "secret-hank-1") {
-		t.Fatalf("DomainEvent leaked session secret")
+	if !regHank.Created || regHank.Session.Vendor.String() != "claude-code" {
+		t.Fatalf("unexpected register outcome: %+v", regHank)
 	}
 
-	s2, _, _, err := s1.Register(core.RegisterInput{
+	s2, _, err := s1.Register(core.RegisterInput{
 		SessionID:         agnes,
 		Vendor:            mustVendor(t, "agy"),
 		Workspace:         "/repo/app",
@@ -80,7 +75,7 @@ func TestBrokerStateRegisterSendDrainAckRevokeAndImmutability(t *testing.T) {
 	}
 
 	// Unauthorized re-register of active session without secret fails.
-	if _, _, _, err := s2.Register(core.RegisterInput{
+	if _, _, err := s2.Register(core.RegisterInput{
 		SessionID:         hank,
 		Vendor:            mustVendor(t, "claude"),
 		Workspace:         "/repo/app",
@@ -95,7 +90,7 @@ func TestBrokerStateRegisterSendDrainAckRevokeAndImmutability(t *testing.T) {
 	idemKey, _ := core.ParseIdempotencyKey("req-1")
 	ackTimeout := uint64(30)
 	thread := "deploy"
-	s3, sent1, evSend, err := s2.SendMessage(core.SendMessageInput{
+	s3, sent1, err := s2.SendMessage(core.SendMessageInput{
 		FromSession:       hank,
 		ToSession:         agnes,
 		ThreadID:          &thread,
@@ -108,15 +103,15 @@ func TestBrokerStateRegisterSendDrainAckRevokeAndImmutability(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SendMessage: %v", err)
 	}
-	if sent1.Deduplicated || sent1.Message.ID.Int64() != 1 || len(evSend) != 1 || evSend[0].Kind != core.EventMessageSent {
-		t.Fatalf("unexpected SendMessage outcome: %+v, %+v", sent1, evSend)
+	if sent1.Deduplicated || sent1.Message.ID.Int64() != 1 {
+		t.Fatalf("unexpected SendMessage outcome: %+v", sent1)
 	}
 	if len(s2.Messages) != 0 {
 		t.Fatalf("SendMessage mutated caller BrokerState")
 	}
 
 	// Identical idempotent retry deduplicates cleanly.
-	s3Dup, dupOut, dupEvs, err := s3.SendMessage(core.SendMessageInput{
+	s3Dup, dupOut, err := s3.SendMessage(core.SendMessageInput{
 		FromSession:       hank,
 		ToSession:         agnes,
 		ThreadID:          &thread,
@@ -126,12 +121,12 @@ func TestBrokerStateRegisterSendDrainAckRevokeAndImmutability(t *testing.T) {
 		AckTimeoutSeconds: &ackTimeout,
 		Now:               t2,
 	})
-	if err != nil || !dupOut.Deduplicated || dupOut.Message.ID != sent1.Message.ID || len(dupEvs) != 0 {
-		t.Fatalf("expected idempotent dedup, got err=%v out=%+v evs=%+v", err, dupOut, dupEvs)
+	if err != nil || !dupOut.Deduplicated || dupOut.Message.ID != sent1.Message.ID {
+		t.Fatalf("expected idempotent dedup, got err=%v out=%+v", err, dupOut)
 	}
 
 	// Conflicting idempotency key fails.
-	if _, _, _, err := s3Dup.SendMessage(core.SendMessageInput{
+	if _, _, err := s3Dup.SendMessage(core.SendMessageInput{
 		FromSession:       hank,
 		ToSession:         agnes,
 		ThreadID:          &thread,
@@ -145,24 +140,21 @@ func TestBrokerStateRegisterSendDrainAckRevokeAndImmutability(t *testing.T) {
 	}
 
 	// DrainUnread delivers message and computes ack deadline.
-	s4, drained, evDrain := s3.DrainUnread(agnes, t3, core.DisabledRedeliveryPolicy())
+	s4, drained := s3.DrainUnread(agnes, t3, core.DisabledRedeliveryPolicy())
 	if len(drained.Delivered) != 1 || drained.Delivered[0].DeliveryAttempts != 1 || drained.Delivered[0].AckDeadlineAtMs == nil {
 		t.Fatalf("unexpected DrainUnread outcome: %+v", drained)
-	}
-	if len(evDrain) != 1 || evDrain[0].Kind != core.EventMessageDelivered {
-		t.Fatalf("unexpected DrainUnread events: %+v", evDrain)
 	}
 	if drained.Delivered[0].AckDeadlineAtMs.Int64() != t3.Int64()+30_000 {
 		t.Fatalf("unexpected ack deadline: %d", drained.Delivered[0].AckDeadlineAtMs.Int64())
 	}
 
 	// Revoking an already-delivered message fails.
-	if _, _, _, err := s4.RevokeMessage(hank, sent1.Message.ID, t3); !core.HasErrorCode(err, core.ErrCodeMessageNotRevocable) {
+	if _, _, err := s4.RevokeMessage(hank, sent1.Message.ID, t3); !core.HasErrorCode(err, core.ErrCodeMessageNotRevocable) {
 		t.Fatalf("expected MessageNotRevocable, got %v", err)
 	}
 
 	// Non-recipient cannot ack.
-	if _, _, _, err := s4.AckMessage(core.AckMessageInput{
+	if _, _, err := s4.AckMessage(core.AckMessageInput{
 		CallerSession: hank,
 		MessageID:     sent1.Message.ID,
 		Status:        core.AckStatusAccepted,
@@ -173,25 +165,25 @@ func TestBrokerStateRegisterSendDrainAckRevokeAndImmutability(t *testing.T) {
 
 	// Recipient acks accepted -> started -> finished, then further ack fails.
 	note := "working on it"
-	s5, ack1, evAck, err := s4.AckMessage(core.AckMessageInput{
+	s5, ack1, err := s4.AckMessage(core.AckMessageInput{
 		CallerSession: agnes,
 		MessageID:     sent1.Message.ID,
 		Status:        core.AckStatusStarted,
 		Note:          &note,
 		Now:           mustTS(t, 4_000),
 	})
-	if err != nil || ack1.Message.AckState != core.AckStateStarted || len(evAck) != 1 || evAck[0].Kind != core.EventAckUpdated {
-		t.Fatalf("unexpected AckMessage(started): err=%v out=%+v ev=%+v", err, ack1, evAck)
+	if err != nil || ack1.Message.AckState != core.AckStateStarted {
+		t.Fatalf("unexpected AckMessage(started): err=%v out=%+v", err, ack1)
 	}
 
 	// Opt-in redelivery MUST NOT requeue a `started` message even after deadline expires!
 	tExpired := mustTS(t, 100_000)
-	_, redrain, _ := s5.DrainUnread(agnes, tExpired, core.EnabledRedeliveryPolicy(3))
+	_, redrain := s5.DrainUnread(agnes, tExpired, core.EnabledRedeliveryPolicy(3))
 	if len(redrain.Delivered) != 0 {
 		t.Fatalf("started message must never be auto-requeued on ack timeout")
 	}
 
-	s6, ackFin, _, err := s5.AckMessage(core.AckMessageInput{
+	s6, ackFin, err := s5.AckMessage(core.AckMessageInput{
 		CallerSession: agnes,
 		MessageID:     sent1.Message.ID,
 		Status:        core.AckStatusFinished,
@@ -200,7 +192,7 @@ func TestBrokerStateRegisterSendDrainAckRevokeAndImmutability(t *testing.T) {
 	if err != nil || ackFin.Message.AckState != core.AckStateFinished || ackFin.Message.AckDeadlineAtMs != nil {
 		t.Fatalf("unexpected AckMessage(finished): err=%v out=%+v", err, ackFin)
 	}
-	if _, _, _, err := s6.AckMessage(core.AckMessageInput{
+	if _, _, err := s6.AckMessage(core.AckMessageInput{
 		CallerSession: agnes,
 		MessageID:     sent1.Message.ID,
 		Status:        core.AckStatusFailed,
@@ -210,7 +202,7 @@ func TestBrokerStateRegisterSendDrainAckRevokeAndImmutability(t *testing.T) {
 	}
 
 	// Pending message can be revoked cleanly by sender.
-	s7, sent2, _, err := s6.SendMessage(core.SendMessageInput{
+	s7, sent2, err := s6.SendMessage(core.SendMessageInput{
 		FromSession: hank,
 		ToSession:   agnes,
 		Body:        "cancel me",
@@ -219,9 +211,9 @@ func TestBrokerStateRegisterSendDrainAckRevokeAndImmutability(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SendMessage 2: %v", err)
 	}
-	s8, revOut, evRev, err := s7.RevokeMessage(hank, sent2.Message.ID, mustTS(t, 8_000))
-	if err != nil || !revOut.Message.Status.IsRevoked() || len(evRev) != 1 || evRev[0].Kind != core.EventMessageRevoked {
-		t.Fatalf("unexpected RevokeMessage: err=%v out=%+v ev=%+v", err, revOut, evRev)
+	s8, revOut, err := s7.RevokeMessage(hank, sent2.Message.ID, mustTS(t, 8_000))
+	if err != nil || !revOut.Message.Status.IsRevoked() {
+		t.Fatalf("unexpected RevokeMessage: err=%v out=%+v", err, revOut)
 	}
 	if len(s8.ListSessions(mustTS(t, 8_000), 60)) != 2 {
 		t.Fatalf("expected 2 active sessions")

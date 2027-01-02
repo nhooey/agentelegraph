@@ -3,8 +3,6 @@ package display
 import (
 	"strconv"
 	"strings"
-
-	"github.com/nhooey/agentelegraph/internal/core"
 )
 
 var sessionTableBaseColumns = []TableColumn{
@@ -26,17 +24,6 @@ type SessionRow struct {
 	UnreadCount    int
 	Workspace      string
 	ConversationID *string
-}
-
-// SessionRowFromPeer projects a core.PeerSummary into a SessionRow.
-func SessionRowFromPeer(peer core.PeerSummary) SessionRow {
-	return SessionRow{
-		SessionID:      peer.SessionID.String(),
-		Vendor:         peer.Vendor.String(),
-		UnreadCount:    peer.UnreadCount,
-		Workspace:      peer.Workspace,
-		ConversationID: peer.ConversationID,
-	}
 }
 
 // BuildSessionsTable builds a pure compact SessionsTable IR from active-session rows.
@@ -161,11 +148,6 @@ func RenderTable(table SessionsTable, fmtCfg DisplayFormat, target RenderTarget)
 // RenderPlainUTF8Table renders an uncolored Unicode UTF8_FULL box-drawn table.
 func RenderPlainUTF8Table(columns []TableColumn, rows [][]string) string {
 	return renderUTF8FullTable(columns, rows, false)
-}
-
-// FormatSessionsWithStyle builds and renders an active-sessions table.
-func FormatSessionsWithStyle(rows []SessionRow, fmtCfg DisplayFormat, target RenderTarget) string {
-	return RenderTable(BuildSessionsTable(rows, fmtCfg), fmtCfg, target)
 }
 
 // renderUTF8FullTable renders a table matching comfy-table's UTF8_FULL preset byte-for-byte:

@@ -263,16 +263,6 @@ func (s SessionSelector) Validate() error {
 	return nil
 }
 
-// IncludesStale reports whether this selector explicitly asks to include stale sessions.
-func (s SessionSelector) IncludesStale() bool {
-	for _, st := range s.Status {
-		if st == core.RecipientStatusStale {
-			return true
-		}
-	}
-	return false
-}
-
 // EffectiveExcludeSelf resolves exclude_self against the call-site default.
 func (s SessionSelector) EffectiveExcludeSelf(defaultExcludeSelf bool) bool {
 	if s.ExcludeSelf != nil {
@@ -358,21 +348,6 @@ func (s SessionSelector) matchesFields(
 		}
 	}
 	return true
-}
-
-// Matches evaluates whether peer with live status matches every non-time facet in this selector.
-func (s SessionSelector) Matches(peer core.PeerSummary, status core.RecipientStatus, callerSession *core.SessionId, defaultExcludeSelf bool) bool {
-	return s.matchesFields(peer.SessionID, peer.ConversationID, peer.Vendor, peer.Workspace, peer.Mode, status, peer.LastSeenAt, nil, callerSession, defaultExcludeSelf)
-}
-
-// MatchesAt evaluates whether peer with live status at now matches every facet including last_seen_within_seconds.
-func (s SessionSelector) MatchesAt(peer core.PeerSummary, status core.RecipientStatus, now core.TimestampMs, callerSession *core.SessionId, defaultExcludeSelf bool) bool {
-	return s.matchesFields(peer.SessionID, peer.ConversationID, peer.Vendor, peer.Workspace, peer.Mode, status, peer.LastSeenAt, &now, callerSession, defaultExcludeSelf)
-}
-
-// MatchesRow evaluates whether a pre-classified SessionQueryRow matches every facet in this selector.
-func (s SessionSelector) MatchesRow(row SessionQueryRow, now *core.TimestampMs, callerSession *core.SessionId, defaultExcludeSelf bool) bool {
-	return s.matchesFields(row.SessionID, row.ConversationID, row.Vendor, row.Workspace, row.Mode, row.Status, row.LastSeenAt, now, callerSession, defaultExcludeSelf)
 }
 
 // MessageFilter is a typed faceted filter for messages, threads, and message summaries.
@@ -610,24 +585,6 @@ type SessionQueryRow struct {
 	RegisteredAt          core.TimestampMs     `json:"registered_at"`
 	LastSeenAt            core.TimestampMs     `json:"last_seen_at"`
 	UnreadCount           int                  `json:"unread_count"`
-}
-
-// SessionQueryRowFromPeer projects a PeerSummary and live RecipientStatus into a SessionQueryRow.
-func SessionQueryRowFromPeer(peer core.PeerSummary, status core.RecipientStatus) SessionQueryRow {
-	return SessionQueryRow{
-		SessionID:             peer.SessionID,
-		Vendor:                peer.Vendor,
-		Workspace:             peer.Workspace,
-		Description:           cloneStringPtr(peer.Description),
-		ConversationID:        cloneStringPtr(peer.ConversationID),
-		Metadata:              cloneNonEmptyMap(peer.Metadata),
-		SupportsClaudeChannel: peer.SupportsClaudeChannel,
-		Mode:                  peer.Mode,
-		Status:                status,
-		RegisteredAt:          peer.RegisteredAt,
-		LastSeenAt:            peer.LastSeenAt,
-		UnreadCount:           peer.UnreadCount,
-	}
 }
 
 // MessageQueryRow is a message row returned by QueryViewMessages.

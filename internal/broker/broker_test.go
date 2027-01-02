@@ -424,9 +424,12 @@ func TestWaitReplySecondsCorrelatedDelivery(t *testing.T) {
 	alice := registerSession(t, svc, "alice", "claude", nil)
 	bob := registerSession(t, svc, "bob", "claude", nil)
 
-	// Register a LocalEventBridge push channel on alice to verify scoped reply waiter takes precedence.
-	bridge := channels.NewLocalEventBridge(4)
-	svc.PushChannels().Register(mustSessionID(t, "alice"), channels.LocalEventBridgeDriver(bridge))
+	// Register a ClaudeMcpChannel push channel on alice to verify scoped reply waiter takes precedence.
+	pushed := make(chan channels.MCPNotification, 4)
+	svc.PushChannels().Register(mustSessionID(t, "alice"), channels.ClaudeMcpChannel(channels.MCPNotifierFunc(func(_ context.Context, n channels.MCPNotification) error {
+		pushed <- n
+		return nil
+	})))
 
 	replyDone := make(chan SendMessageResponse, 1)
 	go func() {
@@ -475,10 +478,10 @@ func TestWaitReplySecondsCorrelatedDelivery(t *testing.T) {
 		t.Fatalf("timed out waiting for correlated reply")
 	}
 
-	// Scoped reply waiter took precedence so bridge must NOT have received a duplicate push.
+	// Scoped reply waiter took precedence so push channel must NOT have received a duplicate push.
 	select {
-	case ev := <-bridge.Events():
-		t.Fatalf("scoped reply should not also push to bridge, got %#v", ev)
+	case notif := <-pushed:
+		t.Fatalf("scoped reply should not also push to channel, got %#v", notif)
 	default:
 	}
 }
@@ -583,9 +586,12 @@ func TestAlertSweeperUnreadTimeoutAndAckExpiryOnFakeClock(t *testing.T) {
 	alice := registerSession(t, svc, "alice", "claude", nil)
 	bob := registerSession(t, svc, "bob", "claude", nil)
 
-	// Attach LocalEventBridge to alice to observe alert push fan-out.
-	bridge := channels.NewLocalEventBridge(8)
-	svc.PushChannels().Register(mustSessionID(t, "alice"), channels.LocalEventBridgeDriver(bridge))
+	// Attach ClaudeMcpChannel to alice to observe alert push fan-out.
+	pushed := make(chan channels.MCPNotification, 8)
+	svc.PushChannels().Register(mustSessionID(t, "alice"), channels.ClaudeMcpChannel(channels.MCPNotifierFunc(func(_ context.Context, n channels.MCPNotification) error {
+		pushed <- n
+		return nil
+	})))
 
 	// Message 1: unread timeout alert after 20s.
 	_, err := svc.Send(context.Background(), SendMessageParams{
@@ -623,7 +629,7 @@ func TestAlertSweeperUnreadTimeoutAndAckExpiryOnFakeClock(t *testing.T) {
 	// Advance fake clock by 25s (past both 15s ack lease and 20s unread timeout).
 	clk.AdvanceSecs(25)
 
-	// Start supervised background AlertSweeper and wait for both alerts to arrive on alice's bridge.
+	// Start supervised background AlertSweeper and wait for both alerts to arrive on alice's push channel.
 	sweeper := svc.StartAlertSweeper(context.Background())
 	defer sweeper.Stop()
 
@@ -631,8 +637,8 @@ func TestAlertSweeperUnreadTimeoutAndAckExpiryOnFakeClock(t *testing.T) {
 	timeout := time.After(2 * time.Second)
 	for len(receivedKinds) < 2 {
 		select {
-		case ev := <-bridge.Events():
-			if kind, ok := ev.Message.Metadata[alerts.AlertMetaKindKey]; ok {
+		case notif := <-pushed:
+			if kind, ok := notif.Params.Meta[alerts.AlertMetaKindKey].(string); ok {
 				receivedKinds[kind] = true
 			}
 		case <-timeout:

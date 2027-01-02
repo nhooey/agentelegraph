@@ -67,21 +67,6 @@ func New(opts Options) (*TieredStore, error) {
 	}, nil
 }
 
-// Active returns the underlying active BrokerStore.
-func (s *TieredStore) Active() storage.BrokerStore {
-	return s.active
-}
-
-// Archive returns the underlying manifest-pruned ArchiveReader.
-func (s *TieredStore) Archive() *ArchiveReader {
-	return s.archive
-}
-
-// IncludeInQueries reports the configured default include_in_queries setting.
-func (s *TieredStore) IncludeInQueries() bool {
-	return s.includeInQueries
-}
-
 // WithUnlockedArchiveIO returns a storage.BrokerStore backed by a shallow copy of s whose
 // archive partition reads run inside runUnlocked. Callers holding an outer lock (such as
 // BrokerService.storeMu) can pass a hook that unlocks before archive decompression and
@@ -458,14 +443,6 @@ func (s *TieredStore) MarkOutboundUnreadSurfaced(fromSession core.SessionId, mes
 
 func (s *TieredStore) ClaimResolvedOutboundUnreads(fromSession core.SessionId, now core.TimestampMs) ([]query.ResolvedOutboundSummary, error) {
 	return s.active.ClaimResolvedOutboundUnreads(fromSession, now)
-}
-
-func (s *TieredStore) ClaimDueUnreadAlerts(now core.TimestampMs, limit int) ([]core.MessageRecord, error) {
-	return s.active.ClaimDueUnreadAlerts(now, limit)
-}
-
-func (s *TieredStore) ClaimDueAckExpiryAlerts(now core.TimestampMs, limit int) ([]core.MessageRecord, error) {
-	return s.active.ClaimDueAckExpiryAlerts(now, limit)
 }
 
 func (s *TieredStore) ClaimAndEnqueueDueAlerts(kind alerts.AlertSweepKind, ctx storage.AlertSweepContext) (alerts.AlertSweepOutcome, error) {

@@ -146,11 +146,6 @@ func BuildUnreadAlertCardParts(messageID int64, threadID *string, body string, m
 	return buildFallbackUnreadAlertCard(messageID, threadID, body, metadata, fmtCfg)
 }
 
-// BuildUnreadAlertCard builds a pure DisplayCard IR from a synthetic unread-timeout alert MessageRecord.
-func BuildUnreadAlertCard(msg core.MessageRecord, fmtCfg DisplayFormat) DisplayCard {
-	return BuildUnreadAlertCardParts(msg.ID.Int64(), msg.ThreadID, msg.Body, msg.Metadata, fmtCfg)
-}
-
 func buildStructuredAckTimeoutAlertCard(meta alerts.AckTimeoutAlertMeta, threadID *string, body string, fmtCfg DisplayFormat) DisplayCard {
 	waited := FormatDurationSeconds(meta.WaitedSeconds)
 	prefix := fmt.Sprintf("%s Ack lease expired after %s:", fmtCfg.UnreadAlertPrefix, waited)

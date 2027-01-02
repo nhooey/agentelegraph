@@ -96,111 +96,69 @@ func TestChannelNotificationIncludesMethodContentAndMeta(t *testing.T) {
 	}
 }
 
-func TestAntigravityChannelNotificationUsesReservedMethod(t *testing.T) {
-	msg := sampleMessage(t, "agy-2")
-	notif := BuildMCPChannelNotification(AntigravityChannelMethod, msg, display.DefaultDisplayFormat())
-	if notif.Method != AntigravityChannelMethod {
-		t.Fatalf("expected %q, got %q", AntigravityChannelMethod, notif.Method)
-	}
-	if notif.Params.Meta["to_session"] != "agy-2" {
-		t.Fatalf("unexpected to_session: %#v", notif.Params.Meta["to_session"])
-	}
-}
-
-func TestPushRegistryLocalEventBridgeDispatchAndDisconnectCleanup(t *testing.T) {
+func TestPushRegistryClaudeMCPDispatchAndDisconnectCleanup(t *testing.T) {
 	ctx := context.Background()
 	reg := NewPushChannelRegistry(display.DefaultDisplayFormat())
-	target := mustSessionID(t, "agy-app")
-	msg := sampleMessage(t, "agy-app")
+	claudeTarget := mustSessionID(t, "claude-1")
+	msg := sampleMessage(t, "claude-1")
 
 	if got := reg.PushMessage(ctx, msg); got != NoSubscriberOutcome() {
 		t.Fatalf("expected NoSubscriber, got %#v", got)
 	}
-	if reg.HasSubscriber(target) || reg.SubscriberCount() != 0 {
+	if reg.HasSubscriber(claudeTarget) || reg.SubscriberCount() != 0 {
 		t.Fatalf("expected empty registry")
 	}
 
-	bridge := NewLocalEventBridge(4)
-	reg.Register(target, LocalEventBridgeDriver(bridge))
-	if !reg.HasSubscriber(target) || reg.SubscriberCount() != 1 {
-		t.Fatalf("expected 1 subscriber")
-	}
-	if kind, ok := reg.SubscriberDriver(target); !ok || kind != DriverLocalEventBridge {
-		t.Fatalf("unexpected driver kind: %v, %v", kind, ok)
-	}
-
-	// Unregistering a different driver kind preserves LocalEventBridge.
-	if reg.UnregisterIfKind(target, DriverClaudeMcpChannel) {
-		t.Fatalf("UnregisterIfKind with mismatched kind must return false")
-	}
-	if !reg.HasSubscriber(target) {
-		t.Fatalf("subscriber should still be present")
-	}
-
-	outcome := reg.PushMessage(ctx, msg)
-	if !outcome.IsPushed() || outcome.Driver != DriverLocalEventBridge || outcome.PushedViaClaudeChannel() {
-		t.Fatalf("unexpected outcome: %#v", outcome)
-	}
-
-	ev := <-bridge.Events()
-	if ev.Message.ID != msg.ID {
-		t.Fatalf("unexpected message ID: %v", ev.Message.ID)
-	}
-	wantContent := "📩 ❮❮❮ 🤖·agy-1  🧵·\"review-1\"  🔖·7\nReady for review"
-	if ev.FormattedContent != wantContent {
-		t.Fatalf("unexpected formatted content: %q", ev.FormattedContent)
-	}
-
-	bridge.Close()
-	if got := reg.PushMessage(ctx, msg); got != DisconnectedOutcome() {
-		t.Fatalf("expected Disconnected after bridge close, got %#v", got)
-	}
-	if reg.HasSubscriber(target) || reg.SubscriberCount() != 0 {
-		t.Fatalf("disconnected subscriber should be removed")
-	}
-}
-
-func TestPushRegistryClaudeAndAntigravityMCPDrivers(t *testing.T) {
-	ctx := context.Background()
-	reg := NewPushChannelRegistry(display.DefaultDisplayFormat())
-
 	var received []MCPNotification
-	claudeTarget := mustSessionID(t, "claude-1")
 	reg.RegisterClaudePeer(claudeTarget, MCPNotifierFunc(func(_ context.Context, n MCPNotification) error {
 		received = append(received, n)
 		return nil
 	}))
+	if !reg.HasSubscriber(claudeTarget) || reg.SubscriberCount() != 1 {
+		t.Fatalf("expected 1 subscriber")
+	}
+	if kind, ok := reg.SubscriberDriver(claudeTarget); !ok || kind != DriverClaudeMcpChannel {
+		t.Fatalf("unexpected driver kind: %v, %v", kind, ok)
+	}
 
-	outcome := reg.PushMessage(ctx, sampleMessage(t, "claude-1"))
-	if !outcome.PushedViaClaudeChannel() {
+	// Unregistering a mismatched driver kind preserves the Claude channel subscriber.
+	if reg.UnregisterIfKind(claudeTarget, PushDriverKind("other")) {
+		t.Fatalf("UnregisterIfKind with mismatched kind must return false")
+	}
+	if !reg.HasSubscriber(claudeTarget) {
+		t.Fatalf("subscriber should still be present")
+	}
+
+	outcome := reg.PushMessage(ctx, msg)
+	if !outcome.IsPushed() || !outcome.PushedViaClaudeChannel() {
 		t.Fatalf("expected PushedViaClaudeChannel, got %#v", outcome)
 	}
 	if len(received) != 1 || received[0].Method != ClaudeChannelMethod {
 		t.Fatalf("unexpected notifications: %#v", received)
 	}
-
-	agyTarget := mustSessionID(t, "agy-1")
-	reg.Register(agyTarget, AntigravityMcpChannel(MCPNotifierFunc(func(_ context.Context, n MCPNotification) error {
-		received = append(received, n)
-		return nil
-	})))
-	agyOutcome := reg.PushMessage(ctx, sampleMessage(t, "agy-1"))
-	if !agyOutcome.IsPushed() || agyOutcome.Driver != DriverAntigravityMcpChannel {
-		t.Fatalf("unexpected agy outcome: %#v", agyOutcome)
-	}
-	if len(received) != 2 || received[1].Method != AntigravityChannelMethod {
-		t.Fatalf("unexpected notifications: %#v", received)
+	wantContent := "📩 ❮❮❮ 🤖·agy-1  🧵·\"review-1\"  🔖·7\nReady for review"
+	if received[0].Params.Content != wantContent {
+		t.Fatalf("unexpected formatted content: %q", received[0].Params.Content)
 	}
 
 	// Returning an error from notifier evicts the subscriber.
 	reg.RegisterClaudePeer(claudeTarget, MCPNotifierFunc(func(context.Context, MCPNotification) error {
 		return errors.New("connection reset")
 	}))
-	if got := reg.PushMessage(ctx, sampleMessage(t, "claude-1")); got != DisconnectedOutcome() {
+	if got := reg.PushMessage(ctx, msg); got != DisconnectedOutcome() {
 		t.Fatalf("expected Disconnected on send error, got %#v", got)
 	}
-	if reg.HasSubscriber(claudeTarget) {
+	if reg.HasSubscriber(claudeTarget) || reg.SubscriberCount() != 0 {
 		t.Fatalf("failed Claude peer should be evicted")
+	}
+
+	// Nil notifier also evicts the subscriber cleanly.
+	reg.Register(claudeTarget, ClaudeMcpChannel(nil))
+	if got := reg.PushMessage(ctx, msg); got != DisconnectedOutcome() {
+		t.Fatalf("expected Disconnected on nil notifier, got %#v", got)
+	}
+	if reg.HasSubscriber(claudeTarget) {
+		t.Fatalf("nil-notifier subscriber should be evicted")
 	}
 }
 
@@ -238,14 +196,17 @@ func TestPushChannelRendersSyntheticAlertsWithAlertFormatter(t *testing.T) {
 	}
 
 	reg := NewPushChannelRegistry(defaultFmt)
-	bridge := NewLocalEventBridge(4)
-	reg.Register(mustSessionID(t, "claude-sender"), LocalEventBridgeDriver(bridge))
-	if got := reg.PushMessage(ctx, alert); got != PushedOutcome(DriverLocalEventBridge) {
+	pushed := make(chan MCPNotification, 4)
+	reg.RegisterClaudePeer(mustSessionID(t, "claude-sender"), MCPNotifierFunc(func(_ context.Context, n MCPNotification) error {
+		pushed <- n
+		return nil
+	}))
+	if got := reg.PushMessage(ctx, alert); got != PushedOutcome(DriverClaudeMcpChannel) {
 		t.Fatalf("unexpected outcome: %#v", got)
 	}
-	ev := <-bridge.Events()
-	if ev.FormattedContent != want {
-		t.Fatalf("bridge alert content mismatch:\ngot:  %q\nwant: %q", ev.FormattedContent, want)
+	ev := <-pushed
+	if ev.Params.Content != want {
+		t.Fatalf("pushed alert content mismatch:\ngot:  %q\nwant: %q", ev.Params.Content, want)
 	}
 
 	// Ack-timeout alert also uses alert formatter.
@@ -338,8 +299,11 @@ func TestPushRegistryTOCTOUSafeReplacementAndOwnerScoping(t *testing.T) {
 	}()
 
 	<-started
-	bridge2 := NewLocalEventBridge(4)
-	reg2 := reg.RegisterWithOwner(target, &liveOwner, LocalEventBridgeDriver(bridge2))
+	liveNotifs := make(chan MCPNotification, 4)
+	reg2 := reg.RegisterWithOwner(target, &liveOwner, ClaudeMcpChannel(MCPNotifierFunc(func(_ context.Context, n MCPNotification) error {
+		liveNotifs <- n
+		return nil
+	})))
 	if reg2 <= reg1 {
 		t.Fatalf("expected monotonic registration IDs: reg1=%d reg2=%d", reg1, reg2)
 	}
@@ -355,7 +319,7 @@ func TestPushRegistryTOCTOUSafeReplacementAndOwnerScoping(t *testing.T) {
 	if reg.UnregisterByMCPSession(target, oldOwner) {
 		t.Fatalf("stale owner must not evict live replacement")
 	}
-	if removed := reg.UnregisterByMCPSessionAndKind(oldOwner, DriverLocalEventBridge); len(removed) != 0 {
+	if removed := reg.UnregisterByMCPSessionAndKind(oldOwner, DriverClaudeMcpChannel); len(removed) != 0 {
 		t.Fatalf("stale owner+kind must not evict live replacement, got %v", removed)
 	}
 	if !reg.HasSubscriberForMCPSession(target, liveOwner) {
@@ -363,12 +327,12 @@ func TestPushRegistryTOCTOUSafeReplacementAndOwnerScoping(t *testing.T) {
 	}
 
 	// Live replacement still receives pushed messages.
-	if got := reg.PushMessage(ctx, msg); got != PushedOutcome(DriverLocalEventBridge) {
+	if got := reg.PushMessage(ctx, msg); got != PushedOutcome(DriverClaudeMcpChannel) {
 		t.Fatalf("expected push to live replacement, got %#v", got)
 	}
-	ev := <-bridge2.Events()
-	if ev.Message.ID != msg.ID {
-		t.Fatalf("unexpected event message ID: %v", ev.Message.ID)
+	ev := <-liveNotifs
+	if ev.Params.Meta["message_id"] != msg.ID.Int64() {
+		t.Fatalf("unexpected notification message_id: %#v", ev.Params.Meta["message_id"])
 	}
 
 	// Exact registration_id cleanly removes the entry.
@@ -377,27 +341,5 @@ func TestPushRegistryTOCTOUSafeReplacementAndOwnerScoping(t *testing.T) {
 	}
 	if reg.HasSubscriber(target) {
 		t.Fatalf("expected subscriber to be removed")
-	}
-}
-
-func TestPushRegistryStalledLocalEventBridgeDoesNotBlock(t *testing.T) {
-	ctx := context.Background()
-	reg := NewPushChannelRegistry(display.DefaultDisplayFormat())
-	target := mustSessionID(t, "stalled-bridge")
-	msg := sampleMessage(t, "stalled-bridge")
-
-	bridge := NewLocalEventBridge(1)
-	reg.Register(target, LocalEventBridgeDriver(bridge))
-
-	// First push fills the 1-slot buffer.
-	if got := reg.PushMessage(ctx, msg); got != PushedOutcome(DriverLocalEventBridge) {
-		t.Fatalf("first push failed: %#v", got)
-	}
-	// Second push while full returns immediately as NoSubscriber without blocking or evicting.
-	if got := reg.PushMessage(ctx, msg); got != NoSubscriberOutcome() {
-		t.Fatalf("expected NoSubscriber on full buffer, got %#v", got)
-	}
-	if !reg.HasSubscriber(target) {
-		t.Fatalf("full buffer must not evict live bridge subscriber")
 	}
 }

@@ -196,8 +196,6 @@ type BrokerStore interface {
 	MarkOutboundUnreadSurfaced(fromSession core.SessionId, messageIDs []core.MessageId, now core.TimestampMs) (int, error)
 	ClaimResolvedOutboundUnreads(fromSession core.SessionId, now core.TimestampMs) ([]query.ResolvedOutboundSummary, error)
 
-	ClaimDueUnreadAlerts(now core.TimestampMs, limit int) ([]core.MessageRecord, error)
-	ClaimDueAckExpiryAlerts(now core.TimestampMs, limit int) ([]core.MessageRecord, error)
 	ClaimAndEnqueueDueAlerts(kind alerts.AlertSweepKind, ctx AlertSweepContext) (alerts.AlertSweepOutcome, error)
 
 	PruneExpired(now core.TimestampMs, ttlSeconds uint64) (int, error)

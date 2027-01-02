@@ -123,20 +123,6 @@ func (t TimestampMs) SaturatingAddSecs(secs uint64) TimestampMs {
 	return TimestampMs{ms: t.ms + delta}
 }
 
-// SaturatingAddMs adds ms milliseconds, clamping at math.MaxInt64.
-func (t TimestampMs) SaturatingAddMs(ms uint64) TimestampMs {
-	var delta int64
-	if ms > math.MaxInt64 {
-		delta = math.MaxInt64
-	} else {
-		delta = int64(ms)
-	}
-	if t.ms > math.MaxInt64-delta {
-		return TimestampMs{ms: math.MaxInt64}
-	}
-	return TimestampMs{ms: t.ms + delta}
-}
-
 // MarshalJSON encodes TimestampMs as a JSON integer.
 func (t TimestampMs) MarshalJSON() ([]byte, error) {
 	return json.Marshal(t.ms)
