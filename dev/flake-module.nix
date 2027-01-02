@@ -54,6 +54,7 @@
         inherit (goBuild) checkAgyWorkaroundsApp;
         homeManagerModule = self.homeManagerModules.agentelegraph;
         darwinModule = self.darwinModules.agentelegraph;
+        nixosModule = self.nixosModules.agentelegraph;
         harnessPermissions = self.lib.harnessPermissions;
         pluginPackages = self.packages.${system};
       };

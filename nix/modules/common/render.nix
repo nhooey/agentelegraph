@@ -4,437 +4,155 @@
 }:
 let
   inherit (lib)
+    concatStrings
     foldlAttrs
+    getExe
     hasPrefix
-    mapAttrs
+    isDerivation
     optionalAttrs
+    stringToCharacters
+    toLower
+    upperChars
     ;
 
   yamlFormat = pkgs.formats.yaml { };
 
-  displayOptionKeyMap = {
-    registerPrefix = "register_prefix";
-    inboundPrefix = "inbound_prefix";
-    outboundPrefix = "outbound_prefix";
-    sessionsPrefix = "sessions_prefix";
-    unreadAlertPrefix = "unread_alert_prefix";
-    sessionEmoji = "session_emoji";
-    threadEmoji = "thread_emoji";
-    sequenceEmoji = "sequence_emoji";
-    fieldConnector = "field_connector";
-    groupSeparator = "group_separator";
-    quoteThread = "quote_thread";
-    underlineHeaders = "underline_headers";
-    underlineChar = "underline_char";
-    frameBody = "frame_body";
-    ruleMaxWidth = "rule_max_width";
-    ruleFallbackWidth = "rule_fallback_width";
-    programmaticRender = "programmatic_render";
-    outboundUnreadFooter = "outbound_unread_footer";
-    outboundUnreadMinAgeSeconds = "outbound_unread_min_age_seconds";
-    outboundUnreadMaxItems = "outbound_unread_max_items";
-    inboundUnreadFooter = "inbound_unread_footer";
-  };
+  camelToSnake =
+    name:
+    concatStrings (
+      map (ch: if builtins.elem ch upperChars then "_${toLower ch}" else ch) (stringToCharacters name)
+    );
 
-  renderMultiplexer =
-    multiplexer:
-    optionalAttrs ((multiplexer.syncTitle or null) != null) {
-      sync_title = multiplexer.syncTitle;
-    }
-    // optionalAttrs ((multiplexer.fallback or null) != null) {
-      inherit (multiplexer) fallback;
-    };
+  # Attrsets whose keys are user-chosen identifiers (session IDs, peer node IDs)
+  # rather than schema fields, so keys stay verbatim and empty entries reach
+  # `agentelegraph config check` instead of being silently dropped.
+  userMapPaths = [
+    [
+      "sessions"
+      "identities"
+    ]
+    [
+      "federation"
+      "peers"
+    ]
+  ];
 
-  renderStaticIdentity =
-    identity:
-    optionalAttrs (identity.secretEnv != null) {
-      secret_env = identity.secretEnv;
-    }
-    // optionalAttrs (identity.secretFile != null) {
-      secret_file = toString identity.secretFile;
-    }
-    // optionalAttrs (identity.description != null) {
-      inherit (identity) description;
-    }
-    // optionalAttrs (identity.allowTakeover != null) {
-      allow_takeover = identity.allowTakeover;
-    }
-    // optionalAttrs (identity.roles != [ ]) {
-      inherit (identity) roles;
-    }
-    // optionalAttrs (identity.wakeCommand != [ ]) {
-      wake_command = identity.wakeCommand;
-    }
-    // optionalAttrs (identity.wakeCooldownSeconds != null) {
-      wake_cooldown_seconds = identity.wakeCooldownSeconds;
-    }
-    // optionalAttrs (identity.wakeTimeoutSeconds != null) {
-      wake_timeout_seconds = identity.wakeTimeoutSeconds;
-    }
-    // optionalAttrs (identity.wakeWorkingDir != null) {
-      wake_working_dir = toString identity.wakeWorkingDir;
-    };
+  # Options typed as non-nullable `types.bool` with `default = false` whose
+  # shipped YAML default is already `false`.
+  isDefaultFalsePath =
+    path:
+    path == [
+      "tailscale"
+      "enabled"
+    ]
+    ||
+      path == [
+        "eventLog"
+        "enabled"
+      ]
+    || (
+      builtins.length path == 4
+      && builtins.elemAt path 0 == "federation"
+      && builtins.elemAt path 1 == "peers"
+      && builtins.elemAt path 3 == "trustedRelay"
+    );
 
-  renderSessions =
-    sessions:
-    optionalAttrs (sessions.ttlSeconds != null) {
-      ttl_seconds = sessions.ttlSeconds;
-    }
-    // optionalAttrs (sessions.maxWaitSeconds != null) {
-      max_wait_seconds = sessions.maxWaitSeconds;
-    }
-    // optionalAttrs (sessions.identities != { }) {
-      identities = mapAttrs (_: renderStaticIdentity) sessions.identities;
-    };
+  pruneListElem =
+    path: value:
+    if builtins.isPath value || isDerivation value then
+      toString value
+    else if builtins.isAttrs value then
+      pruneRecord path false value
+    else if builtins.isList value then
+      map (pruneListElem path) value
+    else
+      value;
 
-  renderMessages =
-    messages:
-    optionalAttrs (messages.defaultAckTimeoutSeconds != null) {
-      default_ack_timeout_seconds = messages.defaultAckTimeoutSeconds;
-    }
-    // optionalAttrs (messages.redeliverOnAckTimeout != null) {
-      redeliver_on_ack_timeout = messages.redeliverOnAckTimeout;
-    }
-    // optionalAttrs (messages.maxDeliveryAttempts != null) {
-      max_delivery_attempts = messages.maxDeliveryAttempts;
-    }
-    // optionalAttrs (messages.defaultUnreadAlertAfterSeconds != null) {
-      default_unread_alert_after_seconds = messages.defaultUnreadAlertAfterSeconds;
-    }
-    // optionalAttrs (messages.unreadAlertPollIntervalMs != null) {
-      unread_alert_poll_interval_ms = messages.unreadAlertPollIntervalMs;
-    };
-
-  renderPolicyGrant =
-    grant:
-    {
-      inherit (grant) from to;
-    }
-    // optionalAttrs (grant.broadcast != null) {
-      inherit (grant) broadcast;
-    };
-
-  renderPolicy =
-    policy:
-    optionalAttrs (policy.enforce != null) {
-      inherit (policy) enforce;
-    }
-    // optionalAttrs (policy.grants != [ ]) {
-      grants = map renderPolicyGrant policy.grants;
-    };
-
-  renderServer =
-    server:
-    optionalAttrs (server.allowedHosts != [ ]) {
-      allowed_hosts = server.allowedHosts;
-    }
-    // optionalAttrs (server.allowedOrigins != [ ]) {
-      allowed_origins = server.allowedOrigins;
-    }
-    // optionalAttrs (server.adminTokenEnv != null) {
-      admin_token_env = server.adminTokenEnv;
-    }
-    // optionalAttrs (server.adminTokenFile != null) {
-      admin_token_file = toString server.adminTokenFile;
-    };
-
-  renderNode =
-    node:
-    optionalAttrs (node.id != null) {
-      inherit (node) id;
-    };
-
-  renderFederationPeer =
-    peer:
-    {
-      leaf_url = peer.leafUrl;
-    }
-    // optionalAttrs (peer.secretEnv != null) {
-      secret_env = peer.secretEnv;
-    }
-    // optionalAttrs (peer.secretFile != null) {
-      secret_file = toString peer.secretFile;
-    }
-    // optionalAttrs (peer.via != null) {
-      inherit (peer) via;
-    }
-    // optionalAttrs peer.trustedRelay {
-      trusted_relay = true;
-    }
-    // optionalAttrs (peer.relayForNodes != [ ]) {
-      relay_for_nodes = peer.relayForNodes;
-    };
-
-  renderFederationNats =
-    nats:
-    optionalAttrs ((nats.leafPort or null) != null) {
-      leaf_port = nats.leafPort;
-    }
-    // optionalAttrs ((nats.storeDir or null) != null) {
-      store_dir = toString nats.storeDir;
-    }
-    // optionalAttrs ((nats.maxBytes or null) != null) {
-      max_bytes = nats.maxBytes;
-    }
-    // optionalAttrs ((nats.dupWindowSeconds or null) != null) {
-      dup_window_seconds = nats.dupWindowSeconds;
-    };
-
-  renderFederation =
-    federation:
-    let
-      renderedNats = renderFederationNats (federation.nats or { });
-    in
-    optionalAttrs (federation.mode != null) {
-      inherit (federation) mode;
-    }
-    // optionalAttrs (federation.peers != { }) {
-      peers = mapAttrs (_: renderFederationPeer) federation.peers;
-    }
-    // optionalAttrs (federation.defaultRelay != null) {
-      default_relay = federation.defaultRelay;
-    }
-    // optionalAttrs (renderedNats != { }) {
-      nats = renderedNats;
-    };
-
-  renderTailscale =
-    tailscale:
-    optionalAttrs (tailscale.enabled or false) {
-      enabled = true;
-    }
-    // optionalAttrs ((tailscale.hostname or null) != null) {
-      inherit (tailscale) hostname;
-    }
-    // optionalAttrs ((tailscale.stateDir or null) != null) {
-      state_dir = toString tailscale.stateDir;
-    }
-    // optionalAttrs ((tailscale.authKeyEnv or null) != null) {
-      auth_key_env = tailscale.authKeyEnv;
-    }
-    // optionalAttrs ((tailscale.authKeyFile or null) != null) {
-      auth_key_file = toString tailscale.authKeyFile;
-    }
-    // optionalAttrs ((tailscale.ephemeral or null) != null) {
-      inherit (tailscale) ephemeral;
-    }
-    // optionalAttrs ((tailscale.controlUrl or null) != null) {
-      control_url = tailscale.controlUrl;
-    }
-    // optionalAttrs ((tailscale.serveHttp or null) != null) {
-      serve_http = tailscale.serveHttp;
-    }
-    // optionalAttrs ((tailscale.serveTls or null) != null) {
-      serve_tls = tailscale.serveTls;
-    }
-    // optionalAttrs ((tailscale.grantCapability or null) != null) {
-      grant_capability = tailscale.grantCapability;
-    };
-
-  renderStorageArchiveRule =
-    rule:
-    optionalAttrs ((rule.matchSession or null) != null) {
-      match_session = rule.matchSession;
-    }
-    // optionalAttrs ((rule.matchThread or null) != null) {
-      match_thread = rule.matchThread;
-    }
-    // optionalAttrs ((rule.whenAge or null) != null) {
-      when_age = rule.whenAge;
-    }
-    // optionalAttrs ((rule.whenCount or null) != null) {
-      when_count = rule.whenCount;
-    }
-    // optionalAttrs ((rule.whenSizeBytes or null) != null) {
-      when_size_bytes = rule.whenSizeBytes;
-    };
-
-  renderStorageArchive =
-    archive:
-    optionalAttrs ((archive.enabled or null) != null) {
-      inherit (archive) enabled;
-    }
-    // optionalAttrs ((archive.dir or null) != null) {
-      dir = toString archive.dir;
-    }
-    // optionalAttrs ((archive.includeInQueries or null) != null) {
-      include_in_queries = archive.includeInQueries;
-    }
-    // optionalAttrs ((archive.minAge or null) != null) {
-      min_age = archive.minAge;
-    }
-    // optionalAttrs ((archive.maxAge or null) != null) {
-      max_age = archive.maxAge;
-    }
-    // optionalAttrs ((archive.maxActiveBytes or null) != null) {
-      max_active_bytes = archive.maxActiveBytes;
-    }
-    // optionalAttrs ((archive.maxActiveMessages or null) != null) {
-      max_active_messages = archive.maxActiveMessages;
-    }
-    // optionalAttrs ((archive.targetRatio or null) != null) {
-      target_ratio = archive.targetRatio;
-    }
-    // optionalAttrs ((archive.mode or null) != null) {
-      inherit (archive) mode;
-    }
-    // optionalAttrs ((archive.rules or [ ]) != [ ]) {
-      rules = map renderStorageArchiveRule archive.rules;
-    }
-    // optionalAttrs ((archive.sweepInterval or null) != null) {
-      sweep_interval = archive.sweepInterval;
-    }
-    // optionalAttrs ((archive.compactAfterArchive or null) != null) {
-      compact_after_archive = archive.compactAfterArchive;
-    }
-    // optionalAttrs ((archive.compactMinReclaimRatio or null) != null) {
-      compact_min_reclaim_ratio = archive.compactMinReclaimRatio;
-    };
-
-  renderStorage =
-    storage:
-    let
-      renderedArchive = renderStorageArchive (storage.archive or { });
-    in
-    optionalAttrs ((storage.bboltPath or null) != null) {
-      bbolt_path = toString storage.bboltPath;
-    }
-    // optionalAttrs (renderedArchive != { }) {
-      archive = renderedArchive;
-    };
-
-  renderEventLogFileSink =
-    sink:
-    optionalAttrs ((sink.enabled or null) != null) {
-      inherit (sink) enabled;
-    }
-    // optionalAttrs ((sink.path or null) != null) {
-      path = toString sink.path;
-    }
-    // optionalAttrs ((sink.maxSizeMb or null) != null) {
-      max_size_mb = sink.maxSizeMb;
-    }
-    // optionalAttrs ((sink.maxBackups or null) != null) {
-      max_backups = sink.maxBackups;
-    }
-    // optionalAttrs ((sink.maxAgeDays or null) != null) {
-      max_age_days = sink.maxAgeDays;
-    };
-
-  renderEventLogStdoutSink =
-    sink:
-    optionalAttrs ((sink.enabled or null) != null) {
-      inherit (sink) enabled;
-    };
-
-  renderEventLogNatsSink =
-    sink:
-    optionalAttrs ((sink.enabled or null) != null) {
-      inherit (sink) enabled;
-    }
-    // optionalAttrs ((sink.stream or null) != null) {
-      inherit (sink) stream;
-    }
-    // optionalAttrs ((sink.maxAgeHours or null) != null) {
-      max_age_hours = sink.maxAgeHours;
-    }
-    // optionalAttrs ((sink.maxBytes or null) != null) {
-      max_bytes = sink.maxBytes;
-    };
-
-  renderEventLog =
-    eventLog:
-    let
-      sinks = eventLog.sinks or { };
-      renderedFile = renderEventLogFileSink (sinks.file or { });
-      renderedStdout = renderEventLogStdoutSink (sinks.stdout or { });
-      renderedNats = renderEventLogNatsSink (sinks.nats or { });
-      renderedSinks =
-        optionalAttrs (renderedFile != { }) { file = renderedFile; }
-        // optionalAttrs (renderedStdout != { }) { stdout = renderedStdout; }
-        // optionalAttrs (renderedNats != { }) { nats = renderedNats; };
-    in
-    optionalAttrs (eventLog.enabled or false) {
-      enabled = true;
-    }
-    // optionalAttrs ((eventLog.includeBody or null) != null) {
-      include_body = eventLog.includeBody;
-    }
-    // optionalAttrs ((eventLog.durability or null) != null) {
-      inherit (eventLog) durability;
-    }
-    // optionalAttrs (renderedSinks != { }) {
-      sinks = renderedSinks;
-    };
-
-  renderDisplay =
-    display:
+  pruneRecord =
+    path: preserveKeys: attrs:
     foldlAttrs (
       acc: name: value:
-      if hasPrefix "_" name || value == null then
+      let
+        childPath = path ++ [ name ];
+        outKey = if preserveKeys then name else camelToSnake name;
+      in
+      if !preserveKeys && hasPrefix "_" name then
         acc
+      else if value == null then
+        acc
+      else if value == false && isDefaultFalsePath childPath then
+        acc
+      else if builtins.isPath value || isDerivation value then
+        acc // { ${outKey} = toString value; }
+      else if builtins.isList value then
+        let
+          rendered = map (pruneListElem childPath) value;
+        in
+        if rendered == [ ] then acc else acc // { ${outKey} = rendered; }
+      else if builtins.isAttrs value then
+        let
+          childIsUserMap = builtins.elem childPath userMapPaths;
+          rendered = pruneRecord childPath childIsUserMap value;
+        in
+        if rendered == { } && !preserveKeys then acc else acc // { ${outKey} = rendered; }
       else
-        acc // { ${displayOptionKeyMap.${name} or name} = value; }
-    ) { } display;
+        acc // { ${outKey} = value; }
+    ) { } attrs;
 
   mkSystemConfigAttrs =
     cfg:
     let
-      renderedServer = renderServer (cfg.server or { });
-      renderedMultiplexer = renderMultiplexer (cfg.multiplexer or { });
-      renderedSessions = renderSessions (cfg.sessions or { });
-      renderedMessages = renderMessages (cfg.messages or { });
-      renderedPolicy = renderPolicy (cfg.policy or { });
-      renderedDisplay = renderDisplay (cfg.display or { });
-      renderedNode = renderNode (cfg.node or { });
-      renderedFederation = renderFederation (cfg.federation or { });
-      renderedTailscale = renderTailscale (cfg.tailscale or { });
-      renderedEventLog = renderEventLog (cfg.eventLog or { });
-      renderedStorage = renderStorage (cfg.storage or { });
+      rawConfig = {
+        server =
+          (cfg.server or { })
+          // optionalAttrs ((cfg.host or null) != null) { inherit (cfg) host; }
+          // optionalAttrs ((cfg.port or null) != null) { inherit (cfg) port; }
+          // optionalAttrs ((cfg.mcpPath or null) != null) { inherit (cfg) mcpPath; };
+        sessions =
+          (cfg.sessions or { })
+          // optionalAttrs ((cfg.ttlSeconds or null) != null) { inherit (cfg) ttlSeconds; };
+        logging = optionalAttrs ((cfg.logLevel or null) != null) {
+          level = cfg.logLevel;
+        };
+        node = cfg.node or { };
+        federation = cfg.federation or { };
+        tailscale = cfg.tailscale or { };
+        storage = cfg.storage or { };
+        eventLog = cfg.eventLog or { };
+        multiplexer = cfg.multiplexer or { };
+        messages = cfg.messages or { };
+        policy = cfg.policy or { };
+        display = cfg.display or { };
+      };
     in
-    optionalAttrs (renderedServer != { }) { server = renderedServer; }
-    // optionalAttrs (renderedMultiplexer != { }) { multiplexer = renderedMultiplexer; }
-    // optionalAttrs (renderedSessions != { }) { sessions = renderedSessions; }
-    // optionalAttrs (renderedMessages != { }) { messages = renderedMessages; }
-    // optionalAttrs (renderedPolicy != { }) { policy = renderedPolicy; }
-    // optionalAttrs (renderedDisplay != { }) { display = renderedDisplay; }
-    // optionalAttrs (renderedNode != { }) { node = renderedNode; }
-    // optionalAttrs (renderedFederation != { }) { federation = renderedFederation; }
-    // optionalAttrs (renderedTailscale != { }) { tailscale = renderedTailscale; }
-    // optionalAttrs (renderedEventLog != { }) { event_log = renderedEventLog; }
-    // optionalAttrs (renderedStorage != { }) { storage = renderedStorage; };
+    pruneRecord [ ] false rawConfig;
 
-  mkSystemConfigFile =
+  mkRawSystemConfigFile =
     cfg:
     let
       attrs = mkSystemConfigAttrs cfg;
     in
-    if attrs == { } then null else yamlFormat.generate "agentelegraph-system-config.yaml" attrs;
+    if attrs == { } then null else yamlFormat.generate "agentelegraph-system-config-raw.yaml" attrs;
+
+  mkSystemConfigFile =
+    cfg:
+    let
+      rawFile = mkRawSystemConfigFile cfg;
+    in
+    if rawFile == null then
+      null
+    else
+      pkgs.runCommand "agentelegraph-system-config.yaml" { } ''
+        HOME="$TMPDIR" XDG_CONFIG_HOME="$TMPDIR/xdg" \
+          ${getExe cfg.package} config check --system-config ${rawFile}
+        cp ${rawFile} "$out"
+      '';
 in
 {
   inherit
-    displayOptionKeyMap
+    camelToSnake
+    mkRawSystemConfigFile
     mkSystemConfigAttrs
     mkSystemConfigFile
-    renderDisplay
-    renderEventLog
-    renderEventLogFileSink
-    renderEventLogNatsSink
-    renderEventLogStdoutSink
-    renderFederation
-    renderFederationNats
-    renderFederationPeer
-    renderMessages
-    renderMultiplexer
-    renderNode
-    renderPolicy
-    renderPolicyGrant
-    renderServer
-    renderSessions
-    renderStaticIdentity
-    renderStorage
-    renderStorageArchive
-    renderStorageArchiveRule
-    renderTailscale
     ;
 }
