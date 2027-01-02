@@ -46,6 +46,7 @@ type TieredStore struct {
 	active           storage.BrokerStore
 	archive          *ArchiveReader
 	includeInQueries bool
+	runArchiveIO     func(fn func() error) error
 }
 
 var _ storage.BrokerStore = (*TieredStore)(nil)
@@ -81,6 +82,24 @@ func (s *TieredStore) IncludeInQueries() bool {
 	return s.includeInQueries
 }
 
+// WithUnlockedArchiveIO returns a storage.BrokerStore backed by a shallow copy of s whose
+// archive partition reads run inside runUnlocked. Callers holding an outer lock (such as
+// BrokerService.storeMu) can pass a hook that unlocks before archive decompression and
+// re-locks before returning so active snapshots stay synchronized without stalling
+// concurrent broker traffic on archive I/O.
+func (s *TieredStore) WithUnlockedArchiveIO(runUnlocked func(fn func() error) error) storage.BrokerStore {
+	cp := *s
+	cp.runArchiveIO = runUnlocked
+	return &cp
+}
+
+func (s *TieredStore) execArchiveIO(fn func() error) error {
+	if s.runArchiveIO != nil {
+		return s.runArchiveIO(fn)
+	}
+	return fn()
+}
+
 func (s *TieredStore) HealthCheck() error {
 	return s.active.HealthCheck()
 }
@@ -114,44 +133,124 @@ func (s *TieredStore) ListMessages(q core.MessageHistoryQuery) ([]core.MessageRe
 // ListMessagesWithArchive merges active and archived conversation history with an optional
 // per-request includeArchive override.
 func (s *TieredStore) ListMessagesWithArchive(q core.MessageHistoryQuery, includeArchive *bool) ([]core.MessageRecord, error) {
-	if !query.ResolveIncludeArchive(includeArchive, s.includeInQueries) {
-		return s.active.ListMessages(q)
+	return s.ListMessagesByState(q, nil, includeArchive)
+}
+
+// ListMessagesByState lists conversation history scoped to q and optionally filtered to
+// delivery states. When states targets strictly live non-terminal states (pending,
+// queued_for_peer) or includeArchive resolves to false, archive decompression is bypassed
+// completely. When archive reads are needed, active state is snapshotted first and archive
+// decompression executes inside the unlocked archive I/O hook.
+func (s *TieredStore) ListMessagesByState(
+	q core.MessageHistoryQuery,
+	states []core.DeliveryState,
+	includeArchive *bool,
+) ([]core.MessageRecord, error) {
+	liveOnly := query.IsLiveOnlyDeliveryStates(states)
+	wantArchive := !liveOnly && query.ResolveIncludeArchive(includeArchive, s.includeInQueries)
+	if !wantArchive {
+		return s.listActiveMessagesByState(q, states)
 	}
+
 	snap, ok := s.active.(StateSnapshotter)
 	if !ok {
 		return nil, storage.NewUnsupportedError("tiered ListMessages requires active store implementing StateSnapshotter")
 	}
 
 	activeState := snap.State()
+
+	var result []core.MessageRecord
+	if err := s.execArchiveIO(func() error {
+		normalizedThread := core.NormalizeOptionalText(q.ThreadID)
+		limit := q.EffectiveLimit()
+		byID := make(map[core.MessageId]core.MessageRecord)
+
+		for _, msg := range activeState.Messages {
+			if q.SinceID != nil && msg.ID.Int64() <= q.SinceID.Int64() {
+				continue
+			}
+			if len(states) > 0 && !slices.Contains(states, msg.Status.State()) {
+				continue
+			}
+			if q.MatchesScopeAndFilters(msg, normalizedThread) {
+				byID[msg.ID] = msg.Clone()
+			}
+		}
+
+		var bounds query.ArchiveScanBounds
+		if q.SinceID != nil {
+			id := q.SinceID.Int64()
+			bounds.SinceID = &id
+		} else if limit > 0 && len(byID) >= limit {
+			activeIDs := make([]int64, 0, len(byID))
+			for id := range byID {
+				activeIDs = append(activeIDs, id.Int64())
+			}
+			slices.Sort(activeIDs)
+			cutoff := activeIDs[len(activeIDs)-limit]
+			bounds.SinceID = &cutoff
+		}
+
+		if err := s.archive.Scan(bounds, func(msg core.MessageRecord) error {
+			if _, exists := byID[msg.ID]; exists {
+				return nil
+			}
+			if len(states) > 0 && !slices.Contains(states, msg.Status.State()) {
+				return nil
+			}
+			if q.MatchesScopeAndFilters(msg, normalizedThread) {
+				byID[msg.ID] = msg.Clone()
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+
+		result = finalizeHistoryMatches(byID, q)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func (s *TieredStore) listActiveMessagesByState(q core.MessageHistoryQuery, states []core.DeliveryState) ([]core.MessageRecord, error) {
+	if len(states) == 0 {
+		return s.active.ListMessages(q)
+	}
+	snap, ok := s.active.(StateSnapshotter)
+	if !ok {
+		all, err := s.active.ListMessages(q)
+		if err != nil {
+			return nil, err
+		}
+		filtered := make([]core.MessageRecord, 0, len(all))
+		for _, msg := range all {
+			if slices.Contains(states, msg.Status.State()) {
+				filtered = append(filtered, msg)
+			}
+		}
+		return filtered, nil
+	}
+
+	activeState := snap.State()
 	normalizedThread := core.NormalizeOptionalText(q.ThreadID)
 	byID := make(map[core.MessageId]core.MessageRecord)
-
 	for _, msg := range activeState.Messages {
 		if q.SinceID != nil && msg.ID.Int64() <= q.SinceID.Int64() {
+			continue
+		}
+		if !slices.Contains(states, msg.Status.State()) {
 			continue
 		}
 		if q.MatchesScopeAndFilters(msg, normalizedThread) {
 			byID[msg.ID] = msg.Clone()
 		}
 	}
+	return finalizeHistoryMatches(byID, q), nil
+}
 
-	var bounds query.ArchiveScanBounds
-	if q.SinceID != nil {
-		id := q.SinceID.Int64()
-		bounds.SinceID = &id
-	}
-	if err := s.archive.Scan(bounds, func(msg core.MessageRecord) error {
-		if _, exists := byID[msg.ID]; exists {
-			return nil
-		}
-		if q.MatchesScopeAndFilters(msg, normalizedThread) {
-			byID[msg.ID] = msg.Clone()
-		}
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-
+func finalizeHistoryMatches(byID map[core.MessageId]core.MessageRecord, q core.MessageHistoryQuery) []core.MessageRecord {
 	matched := make([]core.MessageRecord, 0, len(byID))
 	for _, msg := range byID {
 		matched = append(matched, msg)
@@ -162,12 +261,12 @@ func (s *TieredStore) ListMessagesWithArchive(q core.MessageHistoryQuery, includ
 
 	limit := q.EffectiveLimit()
 	if len(matched) <= limit {
-		return matched, nil
+		return matched
 	}
 	if q.SinceID != nil {
-		return matched[:limit], nil
+		return matched[:limit]
 	}
-	return matched[len(matched)-limit:], nil
+	return matched[len(matched)-limit:]
 }
 
 // GetMessage looks up messageID in the active store first, falling back to manifest-pruned
@@ -189,8 +288,13 @@ func (s *TieredStore) GetMessageWithArchive(callerSession core.SessionId, messag
 		return core.MessageRecord{}, err
 	}
 
-	archived, found, archiveErr := s.archive.GetMessage(messageID)
-	if archiveErr != nil {
+	var archived core.MessageRecord
+	var found bool
+	if archiveErr := s.execArchiveIO(func() error {
+		var getErr error
+		archived, found, getErr = s.archive.GetMessage(messageID)
+		return getErr
+	}); archiveErr != nil {
 		return core.MessageRecord{}, archiveErr
 	}
 	if !found {
@@ -237,8 +341,13 @@ func (s *TieredStore) AckMessage(input core.AckMessageInput) (core.MessageRecord
 		return msg, err
 	}
 
-	archived, found, archiveErr := s.archive.GetMessage(input.MessageID)
-	if archiveErr != nil {
+	var archived core.MessageRecord
+	var found bool
+	if archiveErr := s.execArchiveIO(func() error {
+		var getErr error
+		archived, found, getErr = s.archive.GetMessage(input.MessageID)
+		return getErr
+	}); archiveErr != nil {
 		return core.MessageRecord{}, archiveErr
 	}
 	if !found {
@@ -268,8 +377,13 @@ func (s *TieredStore) RevokeMessage(fromSession core.SessionId, messageID core.M
 		return msg, err
 	}
 
-	archived, found, archiveErr := s.archive.GetMessage(messageID)
-	if archiveErr != nil {
+	var archived core.MessageRecord
+	var found bool
+	if archiveErr := s.execArchiveIO(func() error {
+		var getErr error
+		archived, found, getErr = s.archive.GetMessage(messageID)
+		return getErr
+	}); archiveErr != nil {
 		return core.MessageRecord{}, archiveErr
 	}
 	if !found {
@@ -312,18 +426,24 @@ func (s *TieredStore) Query(q query.Query, ctx query.StorageQueryContext) (query
 	}
 
 	merged := snap.State()
-	if err := s.archive.Scan(bounds, func(msg core.MessageRecord) error {
-		if _, exists := merged.Messages[msg.ID]; !exists {
-			merged.Messages[msg.ID] = msg
+	var resp query.QueryResponse
+	if err := s.execArchiveIO(func() error {
+		if err := s.archive.Scan(bounds, func(msg core.MessageRecord) error {
+			if _, exists := merged.Messages[msg.ID]; !exists {
+				merged.Messages[msg.ID] = msg
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		var evalErr error
+		resp, evalErr = query.Evaluate(merged, q, ctx)
+		if evalErr != nil {
+			return storage.NewDomainError(evalErr)
 		}
 		return nil
 	}); err != nil {
 		return query.QueryResponse{}, err
-	}
-
-	resp, err := query.Evaluate(merged, q, ctx)
-	if err != nil {
-		return query.QueryResponse{}, storage.NewDomainError(err)
 	}
 	return resp, nil
 }

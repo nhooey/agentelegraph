@@ -15,10 +15,25 @@ type Candidate struct {
 	SizeBytes uint64
 }
 
-// ActiveStats describes the active store footprint before an archival sweep.
+// ActiveStats describes the logical active message footprint before an archival sweep.
+// TotalBytes measures logical active payload bytes (commensurable with Candidate.SizeBytes),
+// never raw on-disk database file size with uncompacted freelist pages.
 type ActiveStats struct {
 	TotalBytes    uint64
 	TotalMessages uint64
+}
+
+// ActiveStatsFromCandidates computes logical ActiveStats directly from the full set of
+// active message candidates.
+func ActiveStatsFromCandidates(candidates []Candidate) ActiveStats {
+	var totalBytes uint64
+	for _, cand := range candidates {
+		totalBytes += cand.SizeBytes
+	}
+	return ActiveStats{
+		TotalBytes:    totalBytes,
+		TotalMessages: uint64(len(candidates)),
+	}
 }
 
 // SelectionReason describes why a candidate message was selected for archival.
@@ -60,16 +75,17 @@ type PlanResult struct {
 }
 
 // IsTerminalMessage reports whether msg is in a terminal lifecycle state safe to archive.
-// Only delivered messages with !RequireAck or a terminal AckState (finished/failed),
-// or revoked messages, are terminal. Pending, queued_for_peer, and active unacknowledged
-// require_ack leases (unacked, accepted, started) are unconditionally excluded.
+// Only revoked messages, delivered messages with a terminal AckState (finished/failed),
+// or delivered !RequireAck messages that have not entered an in-progress ack lifecycle
+// (accepted/started) are terminal. Pending, queued_for_peer, active unacknowledged
+// require_ack leases, and in-progress accepted/started acks are unconditionally excluded.
 func IsTerminalMessage(msg core.MessageRecord) bool {
 	switch msg.Status.State() {
 	case core.DeliveryStateRevoked:
 		return true
 	case core.DeliveryStateDelivered:
 		if !msg.RequireAck {
-			return true
+			return msg.AckState != core.AckStateAccepted && msg.AckState != core.AckStateStarted
 		}
 		return msg.AckState.IsTerminal()
 	default:
@@ -128,8 +144,21 @@ func (p Policy) PlanArchival(input PlanInput) PlanResult {
 		return cmp.Compare(a.Message.ID.Int64(), b.Message.ID.Int64())
 	})
 
+	logicalActive := ActiveStatsFromCandidates(input.Candidates)
 	remainingBytes := input.Active.TotalBytes
 	remainingMessages := input.Active.TotalMessages
+	switch {
+	case remainingBytes == 0 && remainingMessages == 0:
+		remainingBytes = logicalActive.TotalBytes
+		remainingMessages = logicalActive.TotalMessages
+	case remainingMessages <= logicalActive.TotalMessages:
+		// When Candidates contains the complete active message set, evaluate size
+		// watermarks against logical payload bytes rather than raw file size with freelist bloat.
+		remainingBytes = logicalActive.TotalBytes
+		remainingMessages = logicalActive.TotalMessages
+	case remainingBytes < logicalActive.TotalBytes:
+		remainingBytes = logicalActive.TotalBytes
+	}
 	var reclaimedBytes uint64
 
 	bytesWatermarkEnabled := p.MaxActiveBytes > 0

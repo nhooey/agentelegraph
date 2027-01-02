@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nhooey/agentelegraph/internal/core"
@@ -36,6 +37,7 @@ type SweepResult struct {
 	Plan              retention.PlanResult
 	ArchivedCount     int
 	DeletedCount      int
+	SkippedCount      int
 	PartitionsUpdated []PartitionManifest
 	ActiveBytesBefore int64
 	ActiveBytesAfter  int64
@@ -46,6 +48,7 @@ type SweepResult struct {
 // Sweeper orchestrates strict two-phase archival from a BboltStore into monthly
 // compressed partitions followed by optional bbolt.Compact freelist reclamation.
 type Sweeper struct {
+	mu                     sync.Mutex
 	store                  *bbolt.BboltStore
 	writer                 *Writer
 	policy                 retention.Policy
@@ -104,27 +107,17 @@ func (s *Sweeper) planSweep() (SweepResult, uint64, error) {
 
 	snapshot := s.store.State()
 	candidates := make([]retention.Candidate, 0, len(snapshot.Messages))
-	var totalPayloadBytes uint64
 	for _, msg := range snapshot.Messages {
-		sz := estimateMessageBytes(msg)
-		totalPayloadBytes += sz
 		candidates = append(candidates, retention.Candidate{
 			Message:   msg,
-			SizeBytes: sz,
+			SizeBytes: estimateMessageBytes(msg),
 		})
 	}
-
-	totalBytes := uint64(0)
-	if fileSizeBefore > 0 {
-		totalBytes = uint64(fileSizeBefore)
-	}
+	activeStats := retention.ActiveStatsFromCandidates(candidates)
 
 	plan := s.policy.PlanArchival(retention.PlanInput{
-		Now: nowMs,
-		Active: retention.ActiveStats{
-			TotalBytes:    totalBytes,
-			TotalMessages: uint64(len(snapshot.Messages)),
-		},
+		Now:        nowMs,
+		Active:     activeStats,
 		Candidates: candidates,
 	})
 
@@ -132,17 +125,20 @@ func (s *Sweeper) planSweep() (SweepResult, uint64, error) {
 		Plan:              plan,
 		ActiveBytesBefore: fileSizeBefore,
 		ActiveBytesAfter:  fileSizeBefore,
-		ReclaimRatio:      computeReclaimRatio(plan.ReclaimedBytes, totalPayloadBytes, fileSizeBefore),
+		ReclaimRatio:      computeReclaimRatio(plan.ReclaimedBytes, activeStats.TotalBytes, fileSizeBefore),
 	}
-	return result, totalPayloadBytes, nil
+	return result, activeStats.TotalBytes, nil
 }
 
 // Sweep executes one strict two-phase archival cycle:
 //   - Plan eligible terminal messages using the pure retention.Policy.
 //   - Phase 1: seal and fsync all affected monthly partitions + manifests on disk.
-//   - Phase 2: delete only the sealed MessageId keys from BboltStore atomically.
+//   - Phase 2: atomically compare-and-delete only unchanged sealed MessageId keys from BboltStore.
 //   - Phase 3: run BboltStore.Compact when enabled and reclaimed ratio meets threshold.
 func (s *Sweeper) Sweep() (SweepResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	result, totalPayloadBytes, err := s.planSweep()
 	if err != nil {
 		return SweepResult{}, err
@@ -153,10 +149,8 @@ func (s *Sweeper) Sweep() (SweepResult, error) {
 	}
 
 	selectedMsgs := make([]core.MessageRecord, len(plan.Selected))
-	selectedIDs := make([]core.MessageId, len(plan.Selected))
 	for i, sel := range plan.Selected {
 		selectedMsgs[i] = sel.Message
-		selectedIDs[i] = sel.Message.ID
 	}
 
 	// Phase 1: seal and fsync all affected monthly partitions + manifests on disk.
@@ -174,14 +168,31 @@ func (s *Sweeper) Sweep() (SweepResult, error) {
 		}
 	}
 
-	// Phase 2: delete only the sealed MessageId keys from BboltStore atomically.
-	deletedCount, err := s.store.DeleteMessages(selectedIDs)
+	// Phase 2: atomically compare-and-delete only sealed records whose active state has
+	// not changed since planning (preserving concurrent post-delivery acks or resolved
+	// outbound notifications).
+	deletedCount, skippedIDs, err := s.store.DeleteMessagesIfUnchanged(selectedMsgs)
 	if err != nil {
 		return result, err
 	}
 	result.DeletedCount = deletedCount
+	result.SkippedCount = len(skippedIDs)
 
-	reclaimRatio := computeReclaimRatio(plan.ReclaimedBytes, totalPayloadBytes, result.ActiveBytesBefore)
+	deletedBytes := plan.ReclaimedBytes
+	if len(skippedIDs) > 0 {
+		skippedSet := make(map[core.MessageId]struct{}, len(skippedIDs))
+		for _, id := range skippedIDs {
+			skippedSet[id] = struct{}{}
+		}
+		deletedBytes = 0
+		for _, sel := range plan.Selected {
+			if _, skipped := skippedSet[sel.Message.ID]; !skipped {
+				deletedBytes += sel.SizeBytes
+			}
+		}
+	}
+
+	reclaimRatio := computeReclaimRatio(deletedBytes, totalPayloadBytes, result.ActiveBytesBefore)
 	result.ReclaimRatio = reclaimRatio
 
 	// Phase 3: trigger bbolt.Compact when enabled and reclaimed ratio meets threshold.
