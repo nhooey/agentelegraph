@@ -4,19 +4,20 @@
  *
  * 1. `ctx.event.subscribe` (`session.created` / `session.deleted`): pre-registers new
  *    sessions via loopback HTTP `POST /sessions/register` when `AGENTELEGRAPH_LAUNCH_NAME`
- *    or a non-default session title is resolved, synchronizes OpenCode and multiplexer
- *    titles, persists credentials atomically (`0o600`), shows a registration toast, starts
- *    the background listener in `listen` mode, and cleans up listeners and disk state when
- *    an OpenCode session is deleted.
- * 2. `ctx.tool.hook("execute.before")`: awaits in-flight pre-registration, enforces
- *    session-name parity before `register`, derives a default session title when unset or
- *    auto-generated, preserves cached `mode`, attaches allowlisted mux metadata (`tmux_pane`),
- *    and injects cached `session_secret` across all six broker tools strictly when the
- *    caller omits or matches the cached `session_id`.
- * 3. `ctx.tool.hook("execute.after")`: caches registration and `wait` credentials, runs a
- *    background secondary MCP `wait` listener in `listen` mode with `DELETE /mcp` teardown,
- *    and displays inbound messages, synthetic broker alerts, and `caller_awareness`
- *    summaries.
+ *    or a non-default session title is resolved, synchronizes OpenCode and
+ *    multiplexer/OSC 2 titles, persists Go-parity `0o600` credentials, shows a
+ *    registration toast, starts the stateless `POST /messages/wait` listener in `listen`
+ *    mode, and cancels waiters and cleans up disk state on session deletion.
+ * 2. `ctx.tool.hook("execute.before")`: honors `AGENTELEGRAPH_DISABLE`, awaits in-flight
+ *    pre-registration, enforces session-name parity before `register`, derives a default
+ *    session title when unset or auto-generated, preserves cached `mode`, attaches
+ *    allowlisted mux metadata (`tmux_pane`), and injects cached `session_secret` across
+ *    all six broker tools strictly when the caller omits or matches the cached
+ *    `session_id`.
+ * 3. `ctx.tool.hook("execute.after")`: honors `AGENTELEGRAPH_DISABLE`, caches registration
+ *    and `wait` credentials (starting listener and title sync on auto-registering `wait`),
+ *    cleans up `pendingWaitContext` on completion or error, and displays TUI toasts when
+ *    `display.programmatic_render` is not `never`.
  */
 
 import type {
@@ -30,14 +31,44 @@ import type {
   PluginContext,
   PluginEvent,
   PluginRuntime,
+  PluginRuntimeOptions,
   WaitEnvelope,
 } from "./agentelegraph/types.ts";
 import {
+  CANCEL_WAITERS_TIMEOUT_MS,
+  LISTENER_INITIAL_RETRY_DELAY_MS,
+  LISTENER_MAX_RETRY_DELAY_MS,
+  LISTENER_POLL_TIMEOUT_SECONDS,
+  LISTENER_WAIT_FETCH_GRACE_MS,
+  MAX_PENDING_WAIT_CONTEXT,
+  PENDING_WAIT_CONTEXT_TTL_MS,
+  PLUGIN_VERSION,
+} from "./agentelegraph/types.ts";
+import {
+  classifyBrokerTool,
+  formatOsc2Sequence,
+  hasControlCharacter,
+  isPluginDisabled,
+  loadPluginConfig,
+  normalizeSafeMetadataValue,
+  parseConfigYaml,
+  planMuxTitleCommands,
+  planTitleSync,
+  resolveBrokerBaseUrl,
+  resolveBrokerUrl,
+  syncTerminalTitleBestEffort,
+} from "./agentelegraph/env.ts";
+import {
+  fnv1a64Hex,
   loadRegistrationFromDisk,
   persistRegistrationToDisk,
+  resolveStateFilePath,
+  sanitizeStateSessionFilename,
 } from "./agentelegraph/state.ts";
 import {
   appendAwarenessFooter,
+  formatCallerAwarenessFooter,
+  formatDurationSeconds,
   renderInboundForToast,
   toastTitleForMessages,
 } from "./agentelegraph/format.ts";
@@ -58,45 +89,59 @@ export type {
   OpenCodeV2ToolBeforeEvent,
   PendingOutboundSummary,
   PlannedMuxCommand,
+  PluginConfig,
+  PluginRuntimeOptions,
+  TitleSyncPlan,
   WaitEnvelope,
 } from "./agentelegraph/types.ts";
 
-import {
-  classifyBrokerTool,
+export {
+  PLUGIN_VERSION,
+  formatOsc2Sequence,
   hasControlCharacter,
+  loadPluginConfig,
   normalizeSafeMetadataValue,
+  parseConfigYaml,
   planMuxTitleCommands,
+  planTitleSync,
   resolveBrokerBaseUrl,
   resolveBrokerUrl,
-} from "./agentelegraph/env.ts";
-
-export {
-  hasControlCharacter,
-  normalizeSafeMetadataValue,
-  planMuxTitleCommands,
-  resolveBrokerBaseUrl,
-  resolveBrokerUrl,
-};
-
-export { resolveStateFilePath } from "./agentelegraph/state.ts";
-
-export { extractWaitEnvelope } from "./agentelegraph/envelopes.ts";
-
-export {
+  syncTerminalTitleBestEffort,
+  fnv1a64Hex,
+  resolveStateFilePath,
+  sanitizeStateSessionFilename,
   formatCallerAwarenessFooter,
   formatDurationSeconds,
   renderInboundForToast,
-} from "./agentelegraph/format.ts";
+};
 
-function buildPluginRuntime({ client, directory }: PluginContext): PluginRuntime {
+export { extractWaitEnvelope } from "./agentelegraph/envelopes.ts";
+
+function resolveRuntimeOptions(options?: PluginRuntimeOptions): Required<PluginRuntimeOptions> {
+  const pollTimeoutSeconds = options?.pollTimeoutSeconds ?? LISTENER_POLL_TIMEOUT_SECONDS;
+  return {
+    pollTimeoutSeconds,
+    waitFetchTimeoutMs:
+      options?.waitFetchTimeoutMs ?? pollTimeoutSeconds * 1000 + LISTENER_WAIT_FETCH_GRACE_MS,
+    fastFetchTimeoutMs: options?.fastFetchTimeoutMs ?? CANCEL_WAITERS_TIMEOUT_MS,
+    initialRetryDelayMs: options?.initialRetryDelayMs ?? LISTENER_INITIAL_RETRY_DELAY_MS,
+    maxRetryDelayMs: options?.maxRetryDelayMs ?? LISTENER_MAX_RETRY_DELAY_MS,
+    ttyPath: options?.ttyPath ?? "/dev/tty",
+  };
+}
+
+function buildPluginRuntime(
+  { client, directory }: PluginContext,
+  rawOptions?: PluginRuntimeOptions,
+): PluginRuntime {
+  const options = resolveRuntimeOptions(rawOptions);
   const registrations = new Map<string, CachedRegistration>();
   const activeListeners = new Map<string, AbortController>();
   const inFlightPreRegistrations = new Map<string, Promise<void>>();
+  const preRegisterControllers = new Map<string, AbortController>();
   const pendingWaitContext = new Map<string, PendingWaitContext>();
 
-  const getCachedRegistration = (
-    openCodeSessionId: string,
-  ): CachedRegistration | undefined => {
+  const getCachedRegistration = (openCodeSessionId: string): CachedRegistration | undefined => {
     const inMem = registrations.get(openCodeSessionId);
     if (inMem) {
       return inMem;
@@ -108,10 +153,7 @@ function buildPluginRuntime({ client, directory }: PluginContext): PluginRuntime
     return onDisk;
   };
 
-  const saveRegistration = (
-    openCodeSessionId: string,
-    reg: CachedRegistration,
-  ): void => {
+  const saveRegistration = (openCodeSessionId: string, reg: CachedRegistration): void => {
     registrations.set(openCodeSessionId, reg);
     persistRegistrationToDisk(openCodeSessionId, reg);
   };
@@ -119,7 +161,11 @@ function buildPluginRuntime({ client, directory }: PluginContext): PluginRuntime
   const showRegistrationToast = async (
     reg: CachedRegistration,
     awareness?: CallerAwareness,
+    echoRendered = false,
   ): Promise<void> => {
+    if (echoRendered || loadPluginConfig().display.programmaticRender === "never") {
+      return;
+    }
     try {
       await client.tui?.showToast?.({
         body: {
@@ -129,12 +175,15 @@ function buildPluginRuntime({ client, directory }: PluginContext): PluginRuntime
         },
       });
     } catch {
-      // Ignore TUI errors in headless mode or if the client method differs.
+      // Ignore TUI errors in headless mode.
     }
   };
 
   const showInboundToast = async (envelope: WaitEnvelope): Promise<void> => {
-    if (envelope.messages.length === 0) {
+    if (
+      envelope.messages.length === 0 ||
+      loadPluginConfig().display.programmaticRender === "never"
+    ) {
       return;
     }
     try {
@@ -146,13 +195,32 @@ function buildPluginRuntime({ client, directory }: PluginContext): PluginRuntime
         },
       });
     } catch {
-      // Ignore TUI errors in headless mode or if the client method differs.
+      // Ignore TUI errors in headless mode.
     }
+  };
+
+  const recordPendingWait = (
+    callId: string,
+    ctx: Omit<PendingWaitContext, "createdAtMs">,
+  ): void => {
+    const now = Date.now();
+    for (const [id, entry] of pendingWaitContext.entries()) {
+      if (
+        now - entry.createdAtMs > PENDING_WAIT_CONTEXT_TTL_MS ||
+        pendingWaitContext.size >= MAX_PENDING_WAIT_CONTEXT
+      ) {
+        pendingWaitContext.delete(id);
+      } else {
+        break;
+      }
+    }
+    pendingWaitContext.set(callId, { ...ctx, createdAtMs: now });
   };
 
   const { startListener, stopListener } = createListenerController({
     client,
     directory,
+    options,
     activeListeners,
     saveRegistration,
     showInboundToast,
@@ -161,9 +229,11 @@ function buildPluginRuntime({ client, directory }: PluginContext): PluginRuntime
   return {
     client,
     directory,
+    options,
     registrations,
     activeListeners,
     inFlightPreRegistrations,
+    preRegisterControllers,
     pendingWaitContext,
     getCachedRegistration,
     saveRegistration,
@@ -171,6 +241,7 @@ function buildPluginRuntime({ client, directory }: PluginContext): PluginRuntime
     showInboundToast,
     startListener,
     stopListener,
+    recordPendingWait,
   };
 }
 
@@ -183,18 +254,14 @@ function normalizeV2Session(
   if ("data" in raw && raw.data && typeof raw.data === "object") {
     return raw.data;
   }
-  if ("id" in raw && typeof raw.id === "string") {
-    return raw;
-  }
-  return undefined;
+  return "id" in raw && typeof raw.id === "string" ? raw : undefined;
 }
 
 function createV2ClientAdapter(ctx: OpenCodeV2PluginContext): OpenCodeClient {
   return {
     session: {
       async get({ path }) {
-        const res = await ctx.session.get({ sessionID: path.id });
-        return { data: normalizeV2Session(res) };
+        return { data: normalizeV2Session(await ctx.session.get({ sessionID: path.id })) };
       },
       async update({ path, body }) {
         await ctx.session.update({ sessionID: path.id, title: body.title });
@@ -218,8 +285,11 @@ function createV2ClientAdapter(ctx: OpenCodeV2PluginContext): OpenCodeClient {
   };
 }
 
-export const AgentelegraphPlugin = async (context: PluginContext) => {
-  const runtime = buildPluginRuntime(context);
+export const AgentelegraphPlugin = async (
+  context: PluginContext,
+  options?: PluginRuntimeOptions,
+) => {
+  const runtime = buildPluginRuntime(context, options);
   const preRegisterSession = createPreRegisterSession(runtime);
 
   return {
@@ -231,19 +301,18 @@ export const AgentelegraphPlugin = async (context: PluginContext) => {
 
 export const AgentelegraphV2Plugin: OpenCodeV2PluginDefinition = {
   id: "agentelegraph",
-  async setup(ctx: OpenCodeV2PluginContext) {
+  async setup(ctx: OpenCodeV2PluginContext, options?: PluginRuntimeOptions) {
     let closed = false;
-    const baseRuntime = buildPluginRuntime({
-      client: createV2ClientAdapter(ctx),
-      directory: ctx.location?.directory,
-    });
+    const baseRuntime = buildPluginRuntime(
+      { client: createV2ClientAdapter(ctx), directory: ctx.location?.directory },
+      options,
+    );
     const runtime: PluginRuntime = {
       ...baseRuntime,
       startListener(openCodeSessionId, reg) {
-        if (closed) {
-          return;
+        if (!closed) {
+          baseRuntime.startListener(openCodeSessionId, reg);
         }
-        baseRuntime.startListener(openCodeSessionId, reg);
       },
     };
     const preRegisterSession = createPreRegisterSession(runtime);
@@ -252,7 +321,7 @@ export const AgentelegraphV2Plugin: OpenCodeV2PluginDefinition = {
     const onEvent = createEventHook(runtime, preRegisterSession);
 
     await ctx.tool.hook("execute.before", async (event) => {
-      if (!classifyBrokerTool(event.tool)) {
+      if (isPluginDisabled() || !classifyBrokerTool(event.tool)) {
         return;
       }
       const args =
@@ -260,14 +329,7 @@ export const AgentelegraphV2Plugin: OpenCodeV2PluginDefinition = {
           ? { ...event.input }
           : {};
       const output = { args };
-      await toolBefore(
-        {
-          tool: event.tool,
-          sessionID: event.sessionID,
-          callID: event.id,
-        },
-        output,
-      );
+      await toolBefore({ tool: event.tool, sessionID: event.sessionID, callID: event.id }, output);
       event.input = output.args;
     });
 
@@ -275,22 +337,20 @@ export const AgentelegraphV2Plugin: OpenCodeV2PluginDefinition = {
       if (!classifyBrokerTool(event.tool)) {
         return;
       }
-      if (event.status === "error") {
+      try {
+        if (isPluginDisabled() || (event.status !== undefined && event.status !== "completed")) {
+          return;
+        }
+        await toolAfter(
+          { tool: event.tool, sessionID: event.sessionID, callID: event.id },
+          { output: event.result, error: event.error },
+        );
+      } finally {
         runtime.pendingWaitContext.delete(event.id);
-        return;
       }
-      await toolAfter(
-        {
-          tool: event.tool,
-          sessionID: event.sessionID,
-          callID: event.id,
-        },
-        { output: event.result },
-      );
     });
 
     let activeIterator: AsyncIterator<PluginEvent> | undefined;
-
     if (typeof ctx.event?.subscribe === "function") {
       void (async () => {
         let iterator: AsyncIterator<PluginEvent> | undefined;
@@ -334,6 +394,10 @@ export const AgentelegraphV2Plugin: OpenCodeV2PluginDefinition = {
 
     return () => {
       closed = true;
+      for (const controller of runtime.preRegisterControllers.values()) {
+        controller.abort();
+      }
+      runtime.preRegisterControllers.clear();
       for (const sessionId of runtime.activeListeners.keys()) {
         runtime.stopListener(sessionId);
       }

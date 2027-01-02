@@ -7,11 +7,22 @@ import type {
 } from "./types.ts";
 import { normalizeRegisterMode, parseJsonSafe } from "./env.ts";
 
+const MAX_ENVELOPE_UNWRAP_DEPTH = 6;
+const ENVELOPE_WRAPPER_KEYS = [
+  "structuredContent",
+  "structured_content",
+  "content",
+  "result",
+  "output",
+] as const;
+
 export function isStringRecord(value: unknown): value is Record<string, string> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return false;
-  }
-  return Object.values(value).every((v) => typeof v === "string");
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    Object.values(value).every((v) => typeof v === "string")
+  );
 }
 
 export function isInboundMessage(
@@ -21,14 +32,14 @@ export function isInboundMessage(
   if (typeof value !== "object" || value === null) {
     return false;
   }
-  const record = value as Record<string, unknown>;
-  if (typeof record.id !== "number" || typeof record.from_session !== "string") {
+  const rec = value as Record<string, unknown>;
+  if (typeof rec.id !== "number" || typeof rec.from_session !== "string") {
     return false;
   }
-  if (typeof record.body === "string") {
-    return true;
-  }
-  return allowMetadataOnly && (record.body === undefined || record.body === null);
+  return (
+    typeof rec.body === "string" ||
+    (allowMetadataOnly && (rec.body === undefined || rec.body === null))
+  );
 }
 
 export function extractCallerAwareness(raw: unknown): CallerAwareness | undefined {
@@ -36,11 +47,8 @@ export function extractCallerAwareness(raw: unknown): CallerAwareness | undefine
     return undefined;
   }
   const obj = raw as Record<string, unknown>;
-  const pendingOutboundRaw = Array.isArray(obj.pending_outbound)
-    ? obj.pending_outbound
-    : [];
   const pendingOutbound: PendingOutboundSummary[] = [];
-  for (const item of pendingOutboundRaw) {
+  for (const item of Array.isArray(obj.pending_outbound) ? obj.pending_outbound : []) {
     if (typeof item !== "object" || item === null) {
       continue;
     }
@@ -72,25 +80,14 @@ export function extractCallerAwareness(raw: unknown): CallerAwareness | undefine
     typeof obj.pending_inbound_count === "number" && obj.pending_inbound_count >= 0
       ? obj.pending_inbound_count
       : 0;
-  if (pendingOutboundTotal === 0 && pendingInboundCount === 0) {
-    return undefined;
-  }
-  return {
-    pending_outbound: pendingOutbound,
-    pending_outbound_total: pendingOutboundTotal,
-    pending_inbound_count: pendingInboundCount,
-  };
+  return pendingOutboundTotal === 0 && pendingInboundCount === 0
+    ? undefined
+    : {
+        pending_outbound: pendingOutbound,
+        pending_outbound_total: pendingOutboundTotal,
+        pending_inbound_count: pendingInboundCount,
+      };
 }
-
-const MAX_ENVELOPE_UNWRAP_DEPTH = 6;
-
-const ENVELOPE_WRAPPER_KEYS = [
-  "structuredContent",
-  "structured_content",
-  "content",
-  "result",
-  "output",
-] as const;
 
 export function unwrapEnvelopeMatching(
   raw: unknown,
@@ -102,19 +99,22 @@ export function unwrapEnvelopeMatching(
   }
   if (typeof raw === "string") {
     const parsed = parseJsonSafe(raw);
-    return parsed !== undefined
-      ? unwrapEnvelopeMatching(parsed, predicate, depth + 1)
-      : undefined;
+    return parsed !== undefined ? unwrapEnvelopeMatching(parsed, predicate, depth + 1) : undefined;
   }
   if (Array.isArray(raw)) {
     for (const block of raw) {
-      if (typeof block === "object" && block !== null) {
-        const text = (block as Record<string, unknown>).text;
-        if (typeof text === "string") {
-          const inner = unwrapEnvelopeMatching(text, predicate, depth + 1);
-          if (inner) {
-            return inner;
-          }
+      if (
+        typeof block === "object" &&
+        block !== null &&
+        typeof (block as Record<string, unknown>).text === "string"
+      ) {
+        const inner = unwrapEnvelopeMatching(
+          (block as Record<string, unknown>).text,
+          predicate,
+          depth + 1,
+        );
+        if (inner) {
+          return inner;
         }
       }
     }
@@ -126,9 +126,8 @@ export function unwrapEnvelopeMatching(
       return obj;
     }
     for (const key of ENVELOPE_WRAPPER_KEYS) {
-      const inner = obj[key];
-      if (inner !== undefined && inner !== null) {
-        const found = unwrapEnvelopeMatching(inner, predicate, depth + 1);
+      if (obj[key] !== undefined && obj[key] !== null) {
+        const found = unwrapEnvelopeMatching(obj[key], predicate, depth + 1);
         if (found) {
           return found;
         }
@@ -147,9 +146,8 @@ export function extractWaitEnvelope(rawOutput: unknown): WaitEnvelope | undefine
     typeof envelope.rendered === "string" && envelope.rendered.trim().length > 0
       ? envelope.rendered
       : undefined;
-  const allowMetadataOnly = rendered !== undefined;
   const messages = envelope.messages
-    .filter((item): item is InboundMessage => isInboundMessage(item, allowMetadataOnly))
+    .filter((item): item is InboundMessage => isInboundMessage(item, rendered !== undefined))
     .map((item) => {
       const rec = item as unknown as Record<string, unknown>;
       return {
@@ -160,11 +158,14 @@ export function extractWaitEnvelope(rawOutput: unknown): WaitEnvelope | undefine
         metadata: isStringRecord(rec.metadata) ? rec.metadata : undefined,
       };
     });
-  const session_secret =
+  const sessionId =
+    typeof envelope.session_id === "string" && envelope.session_id.trim().length > 0
+      ? envelope.session_id.trim()
+      : undefined;
+  const sessionSecret =
     typeof envelope.session_secret === "string" && envelope.session_secret.trim().length > 0
       ? envelope.session_secret.trim()
       : undefined;
-  const caller_awareness = extractCallerAwareness(envelope.caller_awareness);
   return {
     messages,
     rendered,
@@ -172,8 +173,9 @@ export function extractWaitEnvelope(rawOutput: unknown): WaitEnvelope | undefine
     timed_out: envelope.timed_out === true,
     cancelled: envelope.cancelled === true,
     broker_restarting: envelope.broker_restarting === true,
-    session_secret,
-    caller_awareness,
+    session_id: sessionId,
+    session_secret: sessionSecret,
+    caller_awareness: extractCallerAwareness(envelope.caller_awareness),
   };
 }
 
@@ -182,21 +184,16 @@ export function extractRegistration(rawOutput: unknown): CachedRegistration | un
     rawOutput,
     (obj) => typeof obj.session_secret === "string" && typeof obj.session === "object",
   );
-  if (!envelope) {
-    return undefined;
-  }
-  const session = envelope.session as Record<string, unknown> | null | undefined;
-  const sessionId =
-    typeof session?.session_id === "string" ? session.session_id.trim() : "";
+  const session = envelope?.session as Record<string, unknown> | null | undefined;
+  const sessionId = typeof session?.session_id === "string" ? session.session_id.trim() : "";
   const sessionSecret =
-    typeof envelope.session_secret === "string" ? envelope.session_secret.trim() : "";
+    typeof envelope?.session_secret === "string" ? envelope.session_secret.trim() : "";
   if (!sessionId || !sessionSecret) {
     return undefined;
   }
-  const mode = normalizeRegisterMode(envelope.mode) ?? "listen";
   return {
     session_id: sessionId,
     session_secret: sessionSecret,
-    mode,
+    mode: normalizeRegisterMode(envelope?.mode) ?? "listen",
   };
 }

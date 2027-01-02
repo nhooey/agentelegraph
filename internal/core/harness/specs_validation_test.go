@@ -518,9 +518,29 @@ func TestAllFiveHarnessPluginsValidateStrictlyAgainstSchemasAndSpecs(t *testing.
 		if !strings.Contains(envSrc, "hasControlCharacter") {
 			t.Errorf("plugins/opencode/agentelegraph/env.ts must define hasControlCharacter helper")
 		}
+
+		typesRaw, err := fs.ReadFile(agentelegraph.PluginsFS, "plugins/opencode/agentelegraph/types.ts")
+		if err != nil {
+			t.Fatalf("read embedded plugins/opencode/agentelegraph/types.ts: %v", err)
+		}
+		var openCodeVersion string
+		for line := range strings.SplitSeq(string(typesRaw), "\n") {
+			trimmed := strings.TrimSpace(line)
+			if rest, ok := strings.CutPrefix(trimmed, `export const PLUGIN_VERSION = "`); ok {
+				if ver, ok := strings.CutSuffix(rest, `";`); ok {
+					openCodeVersion = ver
+					break
+				}
+			}
+		}
+		if openCodeVersion == "" {
+			t.Errorf("plugins/opencode/agentelegraph/types.ts must export PLUGIN_VERSION")
+		} else {
+			versions["opencode"] = openCodeVersion
+		}
 	})
 
-	// All four JSON plugin manifests must share one identical version.
+	// All five plugin manifests/scripts must share one identical version.
 	var wantVersion string
 	for name, ver := range versions {
 		if wantVersion == "" {

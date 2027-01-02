@@ -1,3 +1,5 @@
+export const PLUGIN_VERSION = "0.7.0";
+
 export interface ToolExecuteBeforeInput {
   tool: string;
   sessionID: string;
@@ -18,6 +20,7 @@ export interface ToolExecuteAfterOutput {
   title?: string;
   output?: unknown;
   metadata?: unknown;
+  error?: unknown;
 }
 
 export interface PluginEvent {
@@ -48,7 +51,9 @@ export interface OpenCodeV2ToolAfterEvent {
 }
 
 export interface OpenCodeV2SessionDomain {
-  get(params: { sessionID: string }): Promise<OpenCodeSession | { data?: OpenCodeSession } | undefined>;
+  get(params: {
+    sessionID: string;
+  }): Promise<OpenCodeSession | { data?: OpenCodeSession } | undefined>;
   update(params: { sessionID: string; title?: string }): Promise<unknown>;
   prompt?(params: { sessionID: string; text: string }): Promise<unknown>;
   synthetic?(params: { sessionID: string; text: string }): Promise<unknown>;
@@ -72,9 +77,7 @@ export interface OpenCodeV2EventDomain {
 }
 
 export interface OpenCodeV2PluginContext {
-  readonly location?: {
-    readonly directory?: string;
-  };
+  readonly location?: { readonly directory?: string };
   readonly session: OpenCodeV2SessionDomain;
   readonly tool: OpenCodeV2ToolDomain;
   readonly event?: OpenCodeV2EventDomain;
@@ -83,7 +86,10 @@ export interface OpenCodeV2PluginContext {
 
 export interface OpenCodeV2PluginDefinition {
   readonly id: string;
-  setup(ctx: OpenCodeV2PluginContext): Promise<(() => void) | void>;
+  setup(
+    ctx: OpenCodeV2PluginContext,
+    options?: PluginRuntimeOptions,
+  ): Promise<(() => void) | void>;
 }
 
 export interface OpenCodeSession {
@@ -110,9 +116,7 @@ export interface OpenCodeClient {
     }): Promise<unknown>;
     promptAsync?(params: {
       path: { id: string };
-      body: {
-        parts: Array<{ type: "text"; text: string }>;
-      };
+      body: { parts: Array<{ type: "text"; text: string }> };
     }): Promise<unknown>;
   };
   tui?: OpenCodeTuiClient;
@@ -121,6 +125,35 @@ export interface OpenCodeClient {
 export interface PluginContext {
   client: OpenCodeClient;
   directory?: string;
+}
+
+export type RegisterMode = "listen" | "on-demand" | "send-only";
+export type BrokerToolKind = "register" | "wait" | "send" | "revoke" | "ack" | "query";
+export type ProgrammaticRenderPolicy = "auto" | "always" | "never";
+export type MultiplexerFallback = "osc2" | "none";
+
+export interface PluginConfig {
+  readonly server: {
+    readonly host: string;
+    readonly port: string;
+    readonly mcpPath: string;
+  };
+  readonly display: {
+    readonly programmaticRender: ProgrammaticRenderPolicy;
+  };
+  readonly multiplexer: {
+    readonly syncTitle: boolean;
+    readonly fallback: MultiplexerFallback;
+  };
+}
+
+export interface PluginRuntimeOptions {
+  readonly pollTimeoutSeconds?: number;
+  readonly waitFetchTimeoutMs?: number;
+  readonly fastFetchTimeoutMs?: number;
+  readonly initialRetryDelayMs?: number;
+  readonly maxRetryDelayMs?: number;
+  readonly ttyPath?: string;
 }
 
 export interface InboundMessage {
@@ -146,10 +179,6 @@ export interface CallerAwareness {
   pending_inbound_count: number;
 }
 
-export type RegisterMode = "listen" | "on-demand" | "send-only";
-
-export type BrokerToolKind = "register" | "wait" | "send" | "revoke" | "ack" | "query";
-
 export interface CachedRegistration {
   session_id: string;
   session_secret: string;
@@ -163,41 +192,9 @@ export interface WaitEnvelope {
   timed_out?: boolean;
   cancelled?: boolean;
   broker_restarting?: boolean;
+  session_id?: string;
   session_secret?: string;
   caller_awareness?: CallerAwareness;
-}
-
-export interface ListenerBackoff {
-  readonly consecutiveFailures: number;
-  readonly retryDelayMs: number;
-}
-
-export type ListenerState =
-  | {
-      readonly kind: "disconnected";
-      readonly nextRpcId: number;
-      readonly backoff: ListenerBackoff;
-    }
-  | {
-      readonly kind: "connected";
-      readonly mcpSessionId: string;
-      readonly nextRpcId: number;
-      readonly backoff: ListenerBackoff;
-    }
-  | {
-      readonly kind: "backing_off";
-      readonly nextRpcId: number;
-      readonly delayMs: number;
-      readonly backoff: ListenerBackoff;
-    }
-  | {
-      readonly kind: "stopped";
-    };
-
-export interface EnvelopeTransition {
-  readonly nextState: ListenerState;
-  readonly updatedSecret?: string;
-  readonly deliverMessages: boolean;
 }
 
 export interface PlannedMuxCommand {
@@ -205,48 +202,62 @@ export interface PlannedMuxCommand {
   readonly args: readonly string[];
 }
 
+export type TitleSyncPlan =
+  | { readonly kind: "commands"; readonly commands: PlannedMuxCommand[] }
+  | { readonly kind: "osc2"; readonly sequence: string };
+
 export interface PendingWaitContext {
   openCodeSessionId: string;
   sessionId?: string;
   mode: RegisterMode;
+  createdAtMs: number;
 }
 
 export interface PluginRuntime {
   readonly client: OpenCodeClient;
   readonly directory?: string;
+  readonly options: Required<PluginRuntimeOptions>;
   readonly registrations: Map<string, CachedRegistration>;
   readonly activeListeners: Map<string, AbortController>;
   readonly inFlightPreRegistrations: Map<string, Promise<void>>;
+  readonly preRegisterControllers: Map<string, AbortController>;
   readonly pendingWaitContext: Map<string, PendingWaitContext>;
   getCachedRegistration(openCodeSessionId: string): CachedRegistration | undefined;
   saveRegistration(openCodeSessionId: string, reg: CachedRegistration): void;
-  showRegistrationToast(reg: CachedRegistration, awareness?: CallerAwareness): Promise<void>;
+  showRegistrationToast(
+    reg: CachedRegistration,
+    awareness?: CallerAwareness,
+    echoRendered?: boolean,
+  ): Promise<void>;
   showInboundToast(envelope: WaitEnvelope): Promise<void>;
   startListener(openCodeSessionId: string, reg: CachedRegistration): void;
   stopListener(openCodeSessionId: string): void;
+  recordPendingWait(
+    callId: string,
+    ctx: Omit<PendingWaitContext, "createdAtMs">,
+  ): void;
 }
 
 export const DEFAULT_BROKER_URL = "http://127.0.0.1:7337/mcp";
+export const DEFAULT_SYSTEM_CONFIG_PATH = "/etc/agentelegraph/config.yaml";
 export const PRE_REGISTER_TIMEOUT_MS = 2_000;
-export const MCP_TEARDOWN_TIMEOUT_MS = 1_000;
+export const CANCEL_WAITERS_TIMEOUT_MS = 5_000;
 export const MUX_COMMAND_TIMEOUT_MS = 500;
 export const LISTENER_POLL_TIMEOUT_SECONDS = 60;
+export const LISTENER_WAIT_FETCH_GRACE_MS = 15_000;
 export const LISTENER_INITIAL_RETRY_DELAY_MS = 500;
 export const LISTENER_MAX_RETRY_DELAY_MS = 15_000;
-export const LISTENER_MAX_CONSECUTIVE_FAILURES = 20;
 export const MAX_SESSION_METADATA_VALUE_BYTES = 512;
 export const MAX_SESSION_METADATA_ENTRIES = 32;
+export const MAX_SANITIZED_STEM_PREFIX_LEN = 128;
+export const MAX_PENDING_WAIT_CONTEXT = 64;
+export const PENDING_WAIT_CONTEXT_TTL_MS = 3_600_000;
 export const OUTBOUND_AWARENESS_MAX_ITEMS = 3;
 
 export const BROKER_SYSTEM_SESSION_ID = "_broker";
 export const ALERT_META_KIND_KEY = "agentelegraph.kind";
 export const ALERT_KIND_UNREAD_TIMEOUT = "unread_timeout_alert";
 export const ALERT_KIND_ACK_TIMEOUT = "ack_timeout_alert";
-export const ALERT_META_ORIGINAL_MESSAGE_ID_KEY = "agentelegraph.original_message_id";
-export const ALERT_META_ORIGINAL_TO_SESSION_KEY = "agentelegraph.original_to_session";
-export const ALERT_META_RECIPIENT_STATUS_KEY = "agentelegraph.recipient_status";
-export const ALERT_META_WAITED_SECONDS_KEY = "agentelegraph.waited_seconds";
-export const ALERT_META_ACK_STATE_KEY = "agentelegraph.ack_state";
 export const DEFAULT_UNREAD_ALERT_PREFIX = "⏳ ❯";
 
 export const BROKER_TOOL_IDENTITY_FIELD: Readonly<Record<BrokerToolKind, string>> = {

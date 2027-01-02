@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - core-broker-display-and-tailnet-hardening
   - collapse-nix-modules-and-wire-shared-system-config
@@ -8,11 +8,7 @@ touches:
   - plugins/opencode/
   - dev/checks/default.nix
   - dev/checks/opencode.nix
-  - flake.nix
-  - assets.go
-  - internal/core/harness/harness.go
-  - internal/setup/
-  - internal/muxe2e/reconcile.go
+  - internal/core/harness/specs_validation_test.go
 observed-commit: d4dd0e8
 ---
 
