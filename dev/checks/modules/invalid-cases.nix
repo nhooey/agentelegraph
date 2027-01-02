@@ -1,207 +1,29 @@
 {
-  lib,
+  pkgs,
   harness,
 }:
 let
+  inherit (pkgs) lib;
   inherit (harness)
+    expectedPackage
     userOverrideFile
     evalWith
     ;
 
-  sixtyFourAs = lib.concatStrings (builtins.genList (_: "a") 64);
+  commonForHost = import ../../../nix/modules/common-options.nix {
+    inherit lib pkgs;
+    defaultPackage = expectedPackage;
+  };
 
-  # Table-driven invalid configuration cases shared across Home Manager, Darwin, and NixOS.
-  invalidConfigCases = [
-    {
-      name = "identity-both-secrets";
-      service = {
-        sessions.identities.conflict = {
-          secretEnv = "CONFLICT_SECRET";
-          secretFile = "/run/secrets/conflict";
-        };
-      };
-    }
-    {
-      name = "identity-missing-secret";
-      service = {
-        sessions.identities.missing = {
-          description = "Missing secret source";
-        };
-      };
-    }
+  # Nix-specific eval-time assertions (store-path leak prevention and option conflicts).
+  nixAssertionCases = [
     {
       name = "identity-store-secret-file";
-      service = {
-        sessions.identities.leaked = {
-          secretFile = userOverrideFile;
-        };
-      };
+      service.sessions.identities.leaked.secretFile = userOverrideFile;
     }
     {
-      name = "federation-peer-mode-without-node-id";
-      service = {
-        federation.mode = "peer";
-      };
-    }
-    {
-      name = "federation-relay-mode-without-node-id";
-      service = {
-        federation.mode = "relay";
-      };
-    }
-    {
-      name = "node-id-uppercase-while-disabled";
-      service = {
-        node.id = "Laptop-1";
-        federation.mode = "disabled";
-      };
-    }
-    {
-      name = "node-id-leading-hyphen";
-      service = {
-        node.id = "-leading";
-      };
-    }
-    {
-      name = "node-id-trailing-hyphen";
-      service = {
-        node.id = "trailing-";
-      };
-    }
-    {
-      name = "node-id-reserved-broker";
-      service = {
-        node.id = "_broker";
-      };
-    }
-    {
-      name = "node-id-at-sign";
-      service = {
-        node.id = "bad@node";
-      };
-    }
-    {
-      name = "node-id-too-long";
-      service = {
-        node.id = sixtyFourAs;
-      };
-    }
-    {
-      name = "peer-invalid-node-id";
-      service = {
-        node.id = "laptop1";
-        federation = {
-          mode = "peer";
-          peers."Bad-Peer" = {
-            leafUrl = "nats://10.0.0.2:7422";
-            secretEnv = "PEER_SECRET";
-          };
-        };
-      };
-    }
-    {
-      name = "peer-equals-local-node-id";
-      service = {
-        node.id = "laptop1";
-        federation = {
-          mode = "peer";
-          peers.laptop1 = {
-            leafUrl = "nats://127.0.0.1:7422";
-            secretEnv = "SELF_SECRET";
-          };
-        };
-      };
-    }
-    {
-      name = "peer-leaf-url-blank";
-      service = {
-        node.id = "laptop1";
-        federation = {
-          mode = "peer";
-          peers.laptop2 = {
-            leafUrl = "";
-            secretEnv = "PEER_SECRET";
-          };
-        };
-      };
-    }
-    {
-      name = "peer-leaf-url-port-out-of-range";
-      service = {
-        node.id = "laptop1";
-        federation = {
-          mode = "peer";
-          peers.laptop2 = {
-            leafUrl = "nats://laptop2:99999";
-            secretEnv = "PEER_SECRET";
-          };
-        };
-      };
-    }
-    {
-      name = "peer-leaf-url-whitespace";
-      service = {
-        node.id = "laptop1";
-        federation = {
-          mode = "peer";
-          peers.laptop2 = {
-            leafUrl = " nats://laptop2:7422 ";
-            secretEnv = "PEER_SECRET";
-          };
-        };
-      };
-    }
-    {
-      name = "peer-missing-secret";
-      service = {
-        node.id = "laptop1";
-        federation = {
-          mode = "peer";
-          peers.laptop2 = {
-            leafUrl = "nats://laptop2:7422";
-          };
-        };
-      };
-    }
-    {
-      name = "peer-both-secrets";
-      service = {
-        node.id = "laptop1";
-        federation = {
-          mode = "peer";
-          peers.laptop2 = {
-            leafUrl = "nats://laptop2:7422";
-            secretEnv = "PEER_SECRET";
-            secretFile = "/run/agentelegraph-secrets/laptop2.secret";
-          };
-        };
-      };
-    }
-    {
-      name = "peer-bad-secret-env";
-      service = {
-        node.id = "laptop1";
-        federation = {
-          mode = "peer";
-          peers.laptop2 = {
-            leafUrl = "nats://laptop2:7422";
-            secretEnv = "PEER=BAD";
-          };
-        };
-      };
-    }
-    {
-      name = "peer-blank-secret-file";
-      service = {
-        node.id = "laptop1";
-        federation = {
-          mode = "peer";
-          peers.laptop2 = {
-            leafUrl = "nats://laptop2:7422";
-            secretFile = "   ";
-          };
-        };
-      };
+      name = "server-admin-token-store-file";
+      service.server.adminTokenFile = userOverrideFile;
     }
     {
       name = "peer-store-secret-file";
@@ -217,63 +39,94 @@ let
       };
     }
     {
-      name = "peer-relay-for-nodes-without-trusted-relay";
+      name = "federation-nats-store-dir-in-store";
+      service.federation.nats.storeDir = userOverrideFile;
+    }
+    {
+      name = "tailscale-auth-key-store-file";
+      service.tailscale = {
+        enabled = true;
+        authKeyFile = userOverrideFile;
+      };
+    }
+    {
+      name = "tailscale-state-dir-in-store";
+      service.tailscale = {
+        enabled = true;
+        stateDir = userOverrideFile;
+      };
+    }
+    {
+      name = "event-log-file-path-in-store";
+      service.eventLog = {
+        enabled = true;
+        sinks.file.path = userOverrideFile;
+      };
+    }
+    {
+      name = "storage-bbolt-path-in-store";
+      service.storage.bboltPath = userOverrideFile;
+    }
+    {
+      name = "storage-archive-dir-in-store";
+      service.storage.archive.dir = userOverrideFile;
+    }
+    {
+      name = "ttl-seconds-conflict";
+      service = {
+        ttlSeconds = 300;
+        sessions.ttlSeconds = 600;
+      };
+    }
+  ];
+
+  # Schema and semantic validation delegated to build-time `agentelegraph config check --system-config`.
+  configCheckInvalidCases = [
+    {
+      name = "identity-both-secrets";
+      service.sessions.identities.conflict = {
+        secretEnv = "CONFLICT_SECRET";
+        secretFile = "/run/secrets/conflict";
+      };
+    }
+    {
+      name = "identity-empty-missing-secret";
+      service.sessions.identities.missing = { };
+    }
+    {
+      name = "federation-peer-mode-without-node-id";
+      service.federation.mode = "peer";
+    }
+    {
+      name = "node-id-uppercase";
+      service.node.id = "Laptop-1";
+    }
+    {
+      name = "peer-invalid-node-id";
+      service = {
+        node.id = "laptop1";
+        federation = {
+          mode = "peer";
+          peers."Bad-Peer" = {
+            leafUrl = "nats://10.0.0.2:7422";
+            secretEnv = "PEER_SECRET";
+          };
+        };
+      };
+    }
+    {
+      name = "peer-leaf-url-embedded-credentials";
+      mustNotContain = [
+        "hunter2-inline"
+        "alice:"
+      ];
       service = {
         node.id = "laptop1";
         federation = {
           mode = "peer";
           peers.laptop2 = {
-            leafUrl = "nats://laptop2:7422";
+            leafUrl = "nats://alice:hunter2-inline@laptop2:7422";
             secretEnv = "PEER_SECRET";
-            trustedRelay = false;
-            relayForNodes = [ "laptop3" ];
-          };
-        };
-      };
-    }
-    {
-      name = "peer-relay-for-nodes-invalid-id";
-      service = {
-        node.id = "laptop1";
-        federation = {
-          mode = "peer";
-          peers.relay = {
-            leafUrl = "nats://relay:7422";
-            secretEnv = "RELAY_SECRET";
-            trustedRelay = true;
-            relayForNodes = [
-              "laptop2"
-              "Bad_Node"
-            ];
-          };
-        };
-      };
-    }
-    {
-      name = "peer-via-unknown";
-      service = {
-        node.id = "laptop1";
-        federation = {
-          mode = "peer";
-          peers.laptop2 = {
-            leafUrl = "nats://laptop2:7422";
-            secretEnv = "PEER_SECRET";
-            via = "ghost-relay";
-          };
-        };
-      };
-    }
-    {
-      name = "peer-via-self";
-      service = {
-        node.id = "laptop1";
-        federation = {
-          mode = "peer";
-          peers.relay = {
-            leafUrl = "nats://relay:7422";
-            secretEnv = "RELAY_SECRET";
-            trustedRelay = true;
-            via = "relay";
           };
         };
       };
@@ -299,227 +152,8 @@ let
       };
     }
     {
-      name = "peer-via-cycle";
-      service = {
-        node.id = "laptop1";
-        federation = {
-          mode = "peer";
-          peers = {
-            relay-a = {
-              leafUrl = "nats://10.0.0.2:7422";
-              secretEnv = "A_SECRET";
-              trustedRelay = true;
-              via = "relay-b";
-            };
-            relay-b = {
-              leafUrl = "nats://10.0.0.3:7422";
-              secretEnv = "B_SECRET";
-              trustedRelay = true;
-              via = "relay-a";
-            };
-          };
-        };
-      };
-    }
-    {
-      name = "default-relay-unknown";
-      service = {
-        node.id = "laptop1";
-        federation = {
-          mode = "peer";
-          defaultRelay = "missing-relay";
-        };
-      };
-    }
-    {
-      name = "default-relay-equals-local-node";
-      service = {
-        node.id = "laptop1";
-        federation = {
-          mode = "peer";
-          defaultRelay = "laptop1";
-        };
-      };
-    }
-    {
-      name = "default-relay-untrusted";
-      service = {
-        node.id = "laptop1";
-        federation = {
-          mode = "peer";
-          defaultRelay = "laptop2";
-          peers.laptop2 = {
-            leafUrl = "nats://10.0.0.2:7422";
-            secretEnv = "L_SECRET";
-          };
-        };
-      };
-    }
-    {
-      name = "default-relay-non-direct";
-      service = {
-        node.id = "laptop1";
-        federation = {
-          mode = "peer";
-          defaultRelay = "relay-a";
-          peers = {
-            relay-root = {
-              leafUrl = "nats://10.0.0.2:7422";
-              secretEnv = "R_SECRET";
-              trustedRelay = true;
-            };
-            relay-a = {
-              leafUrl = "nats://10.0.0.3:7422";
-              secretEnv = "A_SECRET";
-              trustedRelay = true;
-              via = "relay-root";
-            };
-          };
-        };
-      };
-    }
-    {
-      name = "server-allowed-host-blank";
-      service = {
-        server.allowedHosts = [ "   " ];
-      };
-    }
-    {
       name = "server-allowed-origin-with-path";
-      service = {
-        server.allowedOrigins = [ "https://example.internal/path" ];
-      };
-    }
-    {
-      name = "server-admin-token-both";
-      service = {
-        server = {
-          adminTokenEnv = "ADMIN_TOKEN";
-          adminTokenFile = "/run/agentelegraph-secrets/admin.token";
-        };
-      };
-    }
-    {
-      name = "server-admin-token-store-file";
-      service = {
-        server.adminTokenFile = userOverrideFile;
-      };
-    }
-    {
-      name = "peer-leaf-url-http-scheme";
-      service = {
-        node.id = "laptop1";
-        federation = {
-          mode = "peer";
-          peers.laptop2 = {
-            leafUrl = "http://laptop2:7422";
-            secretEnv = "PEER_SECRET";
-          };
-        };
-      };
-    }
-    {
-      name = "peer-leaf-url-missing-port";
-      service = {
-        node.id = "laptop1";
-        federation = {
-          mode = "peer";
-          peers.laptop2 = {
-            leafUrl = "nats://laptop2";
-            secretEnv = "PEER_SECRET";
-          };
-        };
-      };
-    }
-    {
-      name = "peer-leaf-url-embedded-credentials";
-      mustNotContain = [
-        "hunter2-inline"
-        "alice:"
-      ];
-      service = {
-        node.id = "laptop1";
-        federation = {
-          mode = "peer";
-          peers.laptop2 = {
-            leafUrl = "nats://alice:hunter2-inline@laptop2:7422";
-            secretEnv = "PEER_SECRET";
-          };
-        };
-      };
-    }
-    {
-      name = "peer-leaf-url-query";
-      service = {
-        node.id = "laptop1";
-        federation = {
-          mode = "peer";
-          peers.laptop2 = {
-            leafUrl = "nats://laptop2:7422?foo=bar";
-            secretEnv = "PEER_SECRET";
-          };
-        };
-      };
-    }
-    {
-      name = "peer-leaf-url-fragment";
-      service = {
-        node.id = "laptop1";
-        federation = {
-          mode = "peer";
-          peers.laptop2 = {
-            leafUrl = "nats://laptop2:7422#frag";
-            secretEnv = "PEER_SECRET";
-          };
-        };
-      };
-    }
-    {
-      name = "peer-leaf-url-path";
-      service = {
-        node.id = "laptop1";
-        federation = {
-          mode = "peer";
-          peers.laptop2 = {
-            leafUrl = "nats://laptop2:7422/extra";
-            secretEnv = "PEER_SECRET";
-          };
-        };
-      };
-    }
-    {
-      name = "federation-nats-store-dir-in-store";
-      service = {
-        federation.nats.storeDir = userOverrideFile;
-      };
-    }
-    {
-      name = "tailscale-auth-key-both";
-      service = {
-        tailscale = {
-          enabled = true;
-          authKeyEnv = "TS_AUTHKEY";
-          authKeyFile = "/run/agentelegraph-secrets/ts.key";
-        };
-      };
-    }
-    {
-      name = "tailscale-auth-key-store-file";
-      service = {
-        tailscale = {
-          enabled = true;
-          authKeyFile = userOverrideFile;
-        };
-      };
-    }
-    {
-      name = "tailscale-state-dir-in-store";
-      service = {
-        tailscale = {
-          enabled = true;
-          stateDir = userOverrideFile;
-        };
-      };
+      service.server.allowedOrigins = [ "https://example.internal/path" ];
     }
     {
       name = "tailscale-control-url-embedded-credentials";
@@ -527,122 +161,38 @@ let
         "hunter2-inline"
         "alice:"
       ];
-      service = {
-        tailscale = {
-          enabled = true;
-          controlUrl = "https://alice:hunter2-inline@headscale.example.internal";
-        };
-      };
-    }
-    {
-      name = "tailscale-hostname-blank";
-      service = {
-        tailscale = {
-          enabled = true;
-          hostname = "   ";
-        };
-      };
-    }
-    {
-      name = "tailscale-grant-capability-blank";
-      service = {
-        tailscale = {
-          enabled = true;
-          grantCapability = "   ";
-        };
-      };
-    }
-    {
-      name = "event-log-file-path-in-store";
-      service = {
-        eventLog = {
-          enabled = true;
-          sinks.file.path = userOverrideFile;
-        };
+      service.tailscale = {
+        enabled = true;
+        controlUrl = "https://alice:hunter2-inline@headscale.example.internal";
       };
     }
     {
       name = "event-log-nats-stream-invalid";
-      service = {
-        eventLog = {
-          enabled = true;
-          sinks.nats.stream = "bad stream!";
-        };
-      };
-    }
-    {
-      name = "storage-bbolt-path-in-store";
-      service = {
-        storage.bboltPath = userOverrideFile;
-      };
-    }
-    {
-      name = "storage-bbolt-path-blank";
-      service = {
-        storage.bboltPath = "   ";
-      };
-    }
-    {
-      name = "storage-archive-dir-in-store";
-      service = {
-        storage.archive.dir = userOverrideFile;
+      service.eventLog = {
+        enabled = true;
+        sinks.nats.stream = "bad stream!";
       };
     }
     {
       name = "storage-archive-min-age-invalid";
-      service = {
-        storage.archive.minAge = "-5h";
-      };
-    }
-    {
-      name = "storage-archive-max-age-invalid";
-      service = {
-        storage.archive.maxAge = "30w";
-      };
-    }
-    {
-      name = "storage-archive-sweep-interval-zero";
-      service = {
-        storage.archive.sweepInterval = "0s";
-      };
+      service.storage.archive.minAge = "-5h";
     }
     {
       name = "storage-archive-target-ratio-out-of-range";
-      service = {
-        storage.archive.targetRatio = 1.0;
-      };
-    }
-    {
-      name = "storage-archive-compact-ratio-out-of-range";
-      service = {
-        storage.archive.compactMinReclaimRatio = 1.5;
-      };
+      service.storage.archive.targetRatio = 1.0;
     }
     {
       name = "storage-archive-rule-empty";
-      service = {
-        storage.archive.rules = [ { } ];
-      };
+      service.storage.archive.rules = [ { } ];
     }
     {
-      name = "storage-archive-rule-blank-match-session";
-      service = {
-        storage.archive.rules = [
-          {
-            matchSession = "   ";
-          }
-        ];
-      };
-    }
-    {
-      name = "storage-archive-rule-invalid-when-age";
-      service = {
-        storage.archive.rules = [
-          {
-            whenAge = "bogus";
-          }
-        ];
-      };
+      name = "policy-grant-empty-from";
+      service.policy.grants = [
+        {
+          from = [ ];
+          to = [ "worker" ];
+        }
+      ];
     }
   ];
 
@@ -660,16 +210,49 @@ let
           }
         ];
         failedMessages = map (a: a.message) (builtins.filter (a: !a.assertion) evaluated.config.assertions);
-        hasFailure = failedMessages != [ ];
-        noSecretLeak = builtins.all (
-          forbidden: builtins.all (msg: !(lib.hasInfix forbidden msg)) failedMessages
-        ) (case.mustNotContain or [ ]);
       in
-      assert lib.assertMsg hasFailure "${name} must fail assertion for invalid case `${case.name}`";
-      assert lib.assertMsg noSecretLeak
-        "${name} assertion message leaked forbidden token for `${case.name}`";
+      assert lib.assertMsg (failedMessages != [ ]) "${name} must fail Nix assertion for `${case.name}`";
       true
-    ) invalidConfigCases;
+    ) nixAssertionCases;
+
+  mkInvalidConfigCheckScript =
+    name: module: stubOption:
+    lib.concatMapStringsSep "\n" (
+      case:
+      let
+        evaluated = evalWith module stubOption [
+          {
+            services.agentelegraph = {
+              enable = true;
+            }
+            // case.service;
+          }
+        ];
+        rawFile = commonForHost.mkRawSystemConfigFile evaluated.config.services.agentelegraph;
+        forbiddenChecks = lib.concatMapStringsSep "\n" (forbidden: ''
+          if grep --fixed-strings --quiet -- ${lib.escapeShellArg forbidden} "$err_file"; then
+            echo "FAIL (${name}): config check output leaked forbidden token for ${case.name}" >&2
+            cat "$err_file" >&2
+            exit 1
+          fi
+        '') (case.mustNotContain or [ ]);
+      in
+      assert lib.assertMsg (builtins.all (a: a.assertion) evaluated.config.assertions)
+        "${name} build-time config-check case `${case.name}` should pass Nix assertions and fail in `agentelegraph config check`";
+      assert lib.assertMsg (
+        rawFile != null
+      ) "${name} build-time config-check case `${case.name}` must serialize a non-empty raw YAML";
+      ''
+        err_file="$TMPDIR/err-${case.name}.log"
+        if HOME="$TMPDIR" XDG_CONFIG_HOME="$TMPDIR/xdg" \
+          ${lib.getExe expectedPackage} config check \
+          --system-config ${lib.escapeShellArg "${rawFile}"} >"$err_file" 2>&1; then
+          echo "FAIL (${name}): expected config check to reject ${case.name}" >&2
+          exit 1
+        fi
+        ${forbiddenChecks}
+      ''
+    ) configCheckInvalidCases;
 
   assertInlineSecretsRejected =
     name: module: stubOption:
@@ -736,8 +319,10 @@ let
 in
 {
   inherit
-    invalidConfigCases
+    nixAssertionCases
+    configCheckInvalidCases
     assertInvalidCases
     assertInlineSecretsRejected
+    mkInvalidConfigCheckScript
     ;
 }

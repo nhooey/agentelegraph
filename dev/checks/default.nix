@@ -7,6 +7,7 @@
   pluginPackages,
   homeManagerModule,
   darwinModule,
+  nixosModule,
   harnessPermissions,
 }:
 let
@@ -25,6 +26,7 @@ let
       pkgs
       homeManagerModule
       darwinModule
+      nixosModule
       ;
   };
   harnessPermissionsCheck = import ./harness-permissions.nix {

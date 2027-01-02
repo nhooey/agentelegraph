@@ -6,11 +6,10 @@
 let
   inherit (lib)
     getExe
-    optional
     optionalAttrs
+    optionals
     ;
 
-  validators = import ./common/validators.nix { inherit lib; };
   submodules = import ./common/submodules.nix { inherit lib; };
   options = import ./common/options.nix {
     inherit lib defaultPackage submodules;
@@ -19,11 +18,11 @@ let
     inherit lib pkgs;
   };
   assertions = import ./common/assertions.nix {
-    inherit lib validators;
+    inherit lib;
   };
 
   inherit (options) mkOptions;
-  inherit (render) mkSystemConfigFile;
+  inherit (render) mkRawSystemConfigFile mkSystemConfigAttrs mkSystemConfigFile;
   inherit (assertions) mkAssertions;
 
   mkProgramArguments =
@@ -35,20 +34,14 @@ let
       (getExe cfg.package)
       "serve"
     ]
-    ++ optional (systemConfigFile != null) "--system-config"
-    ++ optional (systemConfigFile != null) "${systemConfigFile}"
-    ++ optional (cfg.configFile != null) "--config"
-    ++ optional (cfg.configFile != null) "${cfg.configFile}"
-    ++ optional (cfg.host != null) "--host"
-    ++ optional (cfg.host != null) cfg.host
-    ++ optional (cfg.port != null) "--port"
-    ++ optional (cfg.port != null) (toString cfg.port)
-    ++ optional (cfg.mcpPath != null) "--mcp-path"
-    ++ optional (cfg.mcpPath != null) cfg.mcpPath
-    ++ optional (cfg.ttlSeconds != null) "--ttl-seconds"
-    ++ optional (cfg.ttlSeconds != null) (toString cfg.ttlSeconds)
-    ++ optional (cfg.logLevel != null) "--log-level"
-    ++ optional (cfg.logLevel != null) cfg.logLevel
+    ++ optionals (systemConfigFile != null) [
+      "--system-config"
+      "${systemConfigFile}"
+    ]
+    ++ optionals (cfg.configFile != null) [
+      "--config"
+      "${cfg.configFile}"
+    ]
     ++ cfg.extraArgs;
 
   mkLaunchdServiceConfig =
@@ -74,6 +67,8 @@ in
     mkLaunchdServiceConfig
     mkOptions
     mkProgramArguments
+    mkRawSystemConfigFile
+    mkSystemConfigAttrs
     mkSystemConfigFile
     ;
 }

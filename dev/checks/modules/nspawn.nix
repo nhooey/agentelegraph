@@ -78,9 +78,14 @@ let
         unit.serviceConfig.StateDirectory == "agentelegraph"
         && unit.serviceConfig.User == "agentelegraph"
         && unit.serviceConfig.Restart == "on-failure"
+        && lib.hasInfix "--system-config" unit.serviceConfig.ExecStart
+        && !(lib.hasInfix "--host" unit.serviceConfig.ExecStart)
+        && !(lib.hasInfix "--port" unit.serviceConfig.ExecStart)
+        && !(lib.hasInfix "--log-level" unit.serviceConfig.ExecStart)
         && builtins.hasContext unit.serviceConfig.ExecStart
+        && builtins.hasContext "${evalResult.config.environment.etc."agentelegraph/config.yaml".source}"
       )
-      "nspawn container `${nodeName}` must wire hardened systemd unit with StateDirectory and ExecStart";
+      "nspawn container `${nodeName}` must wire hardened systemd unit, /etc/agentelegraph/config.yaml, and ExecStart without redundant CLI flags";
     assert lib.assertMsg
       (
         allSecretFiles != [ ]
@@ -159,18 +164,9 @@ assert lib.assertMsg (
   && laptop2Nixos.config.services.agentelegraph.sessions.identities.agnes.wakeCommand != [ ]
 ) "laptop2 container must configure relay routing, enforced policy grants, and agnes wake identity";
 pkgs.runCommand "check-nspawn-nodes-eval" { } ''
-  HOME="$TMPDIR" XDG_CONFIG_HOME="$TMPDIR/xdg" \
-    ${lib.getExe expectedPackage} config check \
-    --system-config ${lib.escapeShellArg "${relayYaml}"}
-
-  HOME="$TMPDIR" XDG_CONFIG_HOME="$TMPDIR/xdg" \
-    ${lib.getExe expectedPackage} config check \
-    --system-config ${lib.escapeShellArg "${laptop1Yaml}"}
-
-  HOME="$TMPDIR" XDG_CONFIG_HOME="$TMPDIR/xdg" \
-    ${lib.getExe expectedPackage} config check \
-    --system-config ${lib.escapeShellArg "${laptop2Yaml}"}
-
+  grep --quiet -E "host: ['\"]?::['\"]?" ${lib.escapeShellArg "${relayYaml}"}
+  grep --quiet "port: 7337" ${lib.escapeShellArg "${relayYaml}"}
+  grep --quiet "level: debug" ${lib.escapeShellArg "${relayYaml}"}
   grep --quiet "mode: relay" ${lib.escapeShellArg "${relayYaml}"}
   grep --quiet "default_relay: relay" ${lib.escapeShellArg "${laptop1Yaml}"}
   grep --quiet "default_relay: relay" ${lib.escapeShellArg "${laptop2Yaml}"}

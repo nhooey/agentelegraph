@@ -29,25 +29,25 @@ let
     host = mkOption {
       type = types.nullOr types.str;
       default = null;
-      description = "Optional loopback bind address override (--host).";
+      description = "Optional loopback or private interface bind address serialized into server.host in the shared system config.";
     };
 
     port = mkOption {
       type = types.nullOr types.port;
       default = null;
-      description = "Optional TCP port override (--port).";
+      description = "Optional TCP port serialized into server.port in the shared system config.";
     };
 
     mcpPath = mkOption {
       type = types.nullOr types.str;
       default = null;
-      description = "Optional Streamable HTTP MCP endpoint path override (--mcp-path).";
+      description = "Optional Streamable HTTP MCP endpoint path serialized into server.mcp_path in the shared system config.";
     };
 
     ttlSeconds = mkOption {
       type = types.nullOr types.ints.positive;
       default = null;
-      description = "Optional session TTL override in seconds (--ttl-seconds).";
+      description = "Optional session TTL in seconds serialized into sessions.ttl_seconds in the shared system config (mutually exclusive with sessions.ttlSeconds).";
     };
 
     logLevel = mkOption {
@@ -61,11 +61,11 @@ let
         ]
       );
       default = null;
-      description = "Optional log level override (--log-level).";
+      description = "Optional broker log level serialized into logging.level in the shared system config.";
     };
 
     configFile = mkOption {
-      type = types.nullOr types.path;
+      type = types.nullOr (types.either types.path types.str);
       default = null;
       description = "Optional path to a sparse user YAML configuration file (--config).";
     };

@@ -1,7 +1,7 @@
 {
   pkgs,
   darwinModule,
-  nixosModule ? null,
+  nixosModule,
 }:
 let
   inherit (pkgs) lib;
@@ -9,6 +9,7 @@ let
   yamlFormat = pkgs.formats.yaml { };
 
   userOverrideFile = yamlFormat.generate "agentelegraph-user-override.yaml" {
+    logging.level = "warn";
     multiplexer.fallback = "none";
     display.rule_max_width = 100;
   };
@@ -45,13 +46,13 @@ let
     config = { };
   };
 
-  evalWith =
-    module: stubOption: extraModules:
+  evalWithPkgs =
+    targetPkgs: module: stubOption: extraModules:
     lib.evalModules {
       modules = [
         {
           config._module.args = {
-            inherit pkgs;
+            pkgs = targetPkgs;
             utils = nixosUtils;
           };
           options = stubOption // {
@@ -63,21 +64,67 @@ let
       ++ extraModules;
     };
 
+  evalWith = evalWithPkgs pkgs;
+
+  darwinPkgsStub = pkgs // {
+    stdenv = pkgs.stdenv // {
+      hostPlatform = pkgs.stdenv.hostPlatform // {
+        isDarwin = true;
+        isLinux = false;
+      };
+    };
+  };
+
+  linuxPkgsStub = pkgs // {
+    stdenv = pkgs.stdenv // {
+      hostPlatform = pkgs.stdenv.hostPlatform // {
+        isDarwin = false;
+        isLinux = true;
+      };
+    };
+  };
+
   homeManagerStubOptions = {
-    home.packages = lib.mkOption {
-      type = lib.types.listOf lib.types.package;
-      default = [ ];
+    home = {
+      packages = lib.mkOption {
+        type = lib.types.listOf lib.types.package;
+        default = [ ];
+      };
+      sessionVariables = lib.mkOption {
+        type = lib.types.attrsOf lib.types.str;
+        default = { };
+      };
+    };
+    xdg = {
+      configHome = lib.mkOption {
+        type = lib.types.str;
+        default = "/home/test/.config";
+      };
+      configFile = lib.mkOption {
+        type = lib.types.attrsOf lib.types.anything;
+        default = { };
+      };
     };
     launchd.agents = lib.mkOption {
+      type = lib.types.attrsOf lib.types.anything;
+      default = { };
+    };
+    systemd.user.services = lib.mkOption {
       type = lib.types.attrsOf lib.types.anything;
       default = { };
     };
   };
 
   darwinStubOptions = {
-    environment.systemPackages = lib.mkOption {
-      type = lib.types.listOf lib.types.package;
-      default = [ ];
+    environment = {
+      systemPackages = lib.mkOption {
+        type = lib.types.listOf lib.types.package;
+        default = [ ];
+      };
+      etc = lib.mkOption {
+        type = lib.types.attrsOf lib.types.anything;
+        default = { };
+      };
     };
     launchd.user.agents = lib.mkOption {
       type = lib.types.attrsOf lib.types.anything;
@@ -86,33 +133,45 @@ let
   };
 
   nixosStubOptions = {
-    environment.systemPackages = lib.mkOption {
-      type = lib.types.listOf lib.types.package;
-      default = [ ];
+    environment = {
+      systemPackages = lib.mkOption {
+        type = lib.types.listOf lib.types.package;
+        default = [ ];
+      };
+      etc = lib.mkOption {
+        type = lib.types.attrsOf lib.types.anything;
+        default = { };
+      };
     };
-    networking.hostName = lib.mkOption {
-      type = lib.types.str;
-      default = "test-host";
+    networking = {
+      hostName = lib.mkOption {
+        type = lib.types.str;
+        default = "test-host";
+      };
+      firewall.allowedTCPPorts = lib.mkOption {
+        type = lib.types.listOf lib.types.port;
+        default = [ ];
+      };
     };
-    networking.firewall.allowedTCPPorts = lib.mkOption {
-      type = lib.types.listOf lib.types.port;
-      default = [ ];
+    users = {
+      users = lib.mkOption {
+        type = lib.types.attrsOf lib.types.anything;
+        default = { };
+      };
+      groups = lib.mkOption {
+        type = lib.types.attrsOf lib.types.anything;
+        default = { };
+      };
     };
-    users.users = lib.mkOption {
-      type = lib.types.attrsOf lib.types.anything;
-      default = { };
-    };
-    users.groups = lib.mkOption {
-      type = lib.types.attrsOf lib.types.anything;
-      default = { };
-    };
-    systemd.services = lib.mkOption {
-      type = lib.types.attrsOf lib.types.anything;
-      default = { };
-    };
-    systemd.tmpfiles.rules = lib.mkOption {
-      type = lib.types.listOf lib.types.str;
-      default = [ ];
+    systemd = {
+      services = lib.mkOption {
+        type = lib.types.attrsOf lib.types.anything;
+        default = { };
+      };
+      tmpfiles.rules = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+      };
     };
   };
 
@@ -121,11 +180,7 @@ let
       { services.agentelegraph.enable = true; }
     ]).config.services.agentelegraph.package;
 
-  resolvedNixosModule =
-    if nixosModule != null then
-      nixosModule
-    else
-      import ../../../nix/modules/nixos.nix (_system: expectedPackage);
+  resolvedNixosModule = nixosModule;
 
   fullStructuredServiceConfig = {
     enable = true;
@@ -192,6 +247,10 @@ let
           roles = [ "worker" ];
           allowTakeover = false;
         };
+        camelBot = {
+          secretEnv = "CAMEL_BOT_SECRET";
+          roles = [ "worker" ];
+        };
       };
     };
     messages = {
@@ -243,7 +302,10 @@ in
     assertionOption
     indexOf
     nixosUtils
+    evalWithPkgs
     evalWith
+    darwinPkgsStub
+    linuxPkgsStub
     homeManagerStubOptions
     darwinStubOptions
     nixosStubOptions

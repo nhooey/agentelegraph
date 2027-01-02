@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - collapse-config-schema-and-multiplexer-contract
   - collapse-nix-modules-and-wire-shared-system-config

@@ -11,6 +11,7 @@ let
     defaultPackage = defaultPackage pkgs.stdenv.hostPlatform.system;
   };
   cfg = config.services.agentelegraph;
+  systemConfigFile = common.mkSystemConfigFile cfg;
 in
 {
   options.services.agentelegraph = common.mkOptions;
@@ -18,7 +19,12 @@ in
   config = lib.mkIf cfg.enable {
     assertions = common.mkAssertions cfg;
 
-    environment.systemPackages = [ cfg.package ];
+    environment = {
+      systemPackages = [ cfg.package ];
+      etc = lib.mkIf (systemConfigFile != null) {
+        "agentelegraph/config.yaml".source = systemConfigFile;
+      };
+    };
 
     launchd.user.agents.agentelegraph = {
       serviceConfig = common.mkLaunchdServiceConfig cfg;

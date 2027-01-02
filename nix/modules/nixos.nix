@@ -9,10 +9,12 @@ defaultPackage:
 let
   inherit (lib)
     hasPrefix
+    hasSuffix
     mkDefault
     mkIf
     mkOption
     optional
+    removeSuffix
     types
     unique
     ;
@@ -24,10 +26,59 @@ let
 
   cfg = config.services.agentelegraph;
   stateDir = "/var/lib/agentelegraph";
+  systemConfigFile = common.mkSystemConfigFile cfg;
   effectivePort = if cfg.port != null then cfg.port else 7337;
   federationEnabled = cfg.federation.mode != null && cfg.federation.mode != "disabled";
   effectiveLeafPort =
     if cfg.federation.nats.leafPort != null then cfg.federation.nats.leafPort else 7422;
+
+  stripTrailingSlashes =
+    p: if p != "/" && hasSuffix "/" p then stripTrailingSlashes (removeSuffix "/" p) else p;
+
+  isOutsideStateDir =
+    p:
+    hasPrefix "/" p
+    && p != "/"
+    && p != stateDir
+    && !(hasPrefix "${stateDir}/" p)
+    && !(hasPrefix builtins.storeDir p);
+
+  customReadWritePaths = unique (
+    builtins.filter isOutsideStateDir (
+      map
+        (
+          entry:
+          let
+            raw = stripTrailingSlashes (toString entry.value);
+          in
+          if entry.isFile then builtins.dirOf raw else raw
+        )
+        (
+          builtins.filter (entry: entry.value != null) [
+            {
+              value = cfg.storage.bboltPath;
+              isFile = true;
+            }
+            {
+              value = cfg.storage.archive.dir;
+              isFile = false;
+            }
+            {
+              value = cfg.federation.nats.storeDir;
+              isFile = false;
+            }
+            {
+              value = cfg.tailscale.stateDir;
+              isFile = false;
+            }
+            {
+              value = cfg.eventLog.sinks.file.path;
+              isFile = true;
+            }
+          ]
+        )
+    )
+  );
 in
 {
   key = "agentelegraph-nixos-module";
@@ -54,7 +105,7 @@ in
     openFirewall = mkOption {
       type = types.bool;
       default = false;
-      description = "Whether to open services.agentelegraph.port (default 7337) and, when federation is enabled, services.agentelegraph.federation.nats.leafPort (default 7422) in the NixOS firewall.";
+      description = "Whether to open services.agentelegraph.port (default 7337) and, when federation is enabled without tailscale.enabled, services.agentelegraph.federation.nats.leafPort (default 7422) in the NixOS firewall.";
     };
   };
 
@@ -66,7 +117,12 @@ in
         message = "services.agentelegraph.environmentFile must reference a runtime file outside ${builtins.storeDir}.";
       };
 
-    environment.systemPackages = [ cfg.package ];
+    environment = {
+      systemPackages = [ cfg.package ];
+      etc = mkIf (systemConfigFile != null) {
+        "agentelegraph/config.yaml".source = systemConfigFile;
+      };
+    };
 
     users.users = mkIf (cfg.user == "agentelegraph") {
       agentelegraph = {
@@ -118,6 +174,7 @@ in
         ProtectKernelModules = true;
         ProtectKernelTunables = true;
         ProtectSystem = mkDefault "strict";
+        ReadWritePaths = mkIf (customReadWritePaths != [ ]) customReadWritePaths;
         RemoveIPC = true;
         RestrictAddressFamilies = [
           "AF_INET"
@@ -139,7 +196,9 @@ in
     };
 
     networking.firewall = mkIf cfg.openFirewall {
-      allowedTCPPorts = unique ([ effectivePort ] ++ optional federationEnabled effectiveLeafPort);
+      allowedTCPPorts = unique (
+        [ effectivePort ] ++ optional (federationEnabled && !cfg.tailscale.enabled) effectiveLeafPort
+      );
     };
   };
 }

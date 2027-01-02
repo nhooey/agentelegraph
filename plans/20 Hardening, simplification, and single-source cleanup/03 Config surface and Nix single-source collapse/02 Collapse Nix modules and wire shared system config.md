@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - collapse-config-schema-and-multiplexer-contract
   - packaging-dry-buildsrc-split-and-single-version-stamp
