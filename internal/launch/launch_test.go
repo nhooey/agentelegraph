@@ -173,3 +173,67 @@ func TestBuildLaunchSpecAndDirectLaunchSpec(t *testing.T) {
 		t.Fatalf("expected AGENTELEGRAPH_DISABLE=1, got %+v", direct.Env)
 	}
 }
+
+func TestLaunchScrubsResumeTokenOnFreshLaunches(t *testing.T) {
+	allHarnesses := []harness.Harness{
+		harness.HarnessAntigravity,
+		harness.HarnessClaudeCode,
+		harness.HarnessCodex,
+		harness.HarnessGrok,
+		harness.HarnessOpenCode,
+	}
+	for _, h := range allHarnesses {
+		scrubFresh := LaunchScrubEnvVars(h, false)
+		if !slices.Contains(scrubFresh, EnvLaunchResumeToken) {
+			t.Fatalf("LaunchScrubEnvVars(%s, false) = %v, must include %s", h, scrubFresh, EnvLaunchResumeToken)
+		}
+		if scrubResume := LaunchScrubEnvVars(h, true); len(scrubResume) != 0 {
+			t.Fatalf("LaunchScrubEnvVars(%s, true) = %v, want empty", h, scrubResume)
+		}
+	}
+	if !slices.Contains(LaunchScrubEnvVars(harness.HarnessCodex, false), harness.EnvCodexThreadID) {
+		t.Fatalf("codex fresh scrub must preserve %s", harness.EnvCodexThreadID)
+	}
+
+	baseEnv := []string{
+		"PATH=/usr/bin",
+		EnvLaunchResumeToken + "=parent-resume-tok",
+		harness.EnvCodexThreadID + "=old-thread",
+	}
+
+	// Fresh launch spec must scrub inherited AGENTELEGRAPH_LAUNCH_RESUME_TOKEN.
+	freshSpec := BuildLaunchSpec(harness.HarnessAntigravity, "fresh-agy", "/tmp/repo", core.RegisterModeListen, nil, "")
+	if !slices.Contains(freshSpec.EnvRemove, EnvLaunchResumeToken) {
+		t.Fatalf("freshSpec.EnvRemove = %v, want %s", freshSpec.EnvRemove, EnvLaunchResumeToken)
+	}
+	freshEnv := BuildChildEnv(baseEnv, freshSpec, false)
+	for _, kv := range freshEnv {
+		if strings.HasPrefix(kv, EnvLaunchResumeToken+"=") {
+			t.Fatalf("fresh launch leaked inherited resume token: %v", freshEnv)
+		}
+	}
+
+	// Resumed launch with explicit fresh token in spec.Env receives only the new token.
+	resumeSpec := BuildLaunchSpec(harness.HarnessAntigravity, "", "/tmp/repo", core.RegisterModeListen, []string{"-c"}, "")
+	resumeSpec.Env = append(resumeSpec.Env, EnvPair{Key: EnvLaunchResumeToken, Value: "child-resume-tok"})
+	resumeEnv := BuildChildEnv(baseEnv, resumeSpec, false)
+	var resumeTokens []string
+	for _, kv := range resumeEnv {
+		if val, ok := strings.CutPrefix(kv, EnvLaunchResumeToken+"="); ok {
+			resumeTokens = append(resumeTokens, val)
+		}
+	}
+	if !slices.Equal(resumeTokens, []string{"child-resume-tok"}) {
+		t.Fatalf("resumed launch tokens = %v, want [child-resume-tok]", resumeTokens)
+	}
+
+	// Even a resumed launch for another harness (without explicit resume token in spec.Env)
+	// must not inherit a stale AGENTELEGRAPH_LAUNCH_RESUME_TOKEN from the parent process.
+	claudeResume := BuildLaunchSpec(harness.HarnessClaudeCode, "", "/tmp/repo", core.RegisterModeListen, []string{"--continue"}, "")
+	claudeEnv := BuildChildEnv(baseEnv, claudeResume, false)
+	for _, kv := range claudeEnv {
+		if strings.HasPrefix(kv, EnvLaunchResumeToken+"=") {
+			t.Fatalf("non-agy resumed launch leaked inherited resume token: %v", claudeEnv)
+		}
+	}
+}

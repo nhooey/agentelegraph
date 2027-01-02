@@ -8,10 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -22,6 +24,7 @@ import (
 	"github.com/nhooey/agentelegraph/internal/core/harness"
 	"github.com/nhooey/agentelegraph/internal/hooks"
 	"github.com/nhooey/agentelegraph/internal/protocol"
+	"github.com/nhooey/agentelegraph/internal/workarounds"
 )
 
 const (
@@ -44,12 +47,14 @@ type UpstreamPostResult struct {
 
 // UpstreamTransport manages Streamable HTTP MCP and management HTTP calls to the local broker.
 type UpstreamTransport struct {
-	mcpURL       string
-	httpClient   *http.Client
-	cleanupHTTP  *http.Client
-	brokerClient *client.BrokerClient
-	nextID       atomic.Uint64
-	retryPolicy  ProxyRetryPolicy
+	mcpURL         string
+	httpClient     *http.Client
+	cleanupHTTP    *http.Client
+	brokerClient   *client.BrokerClient
+	nextID         atomic.Uint64
+	retryPolicy    ProxyRetryPolicy
+	sseReadTimeout time.Duration
+	notifHandler   atomic.Pointer[func(map[string]any)]
 }
 
 // NewUpstreamTransport builds a no-proxy Streamable HTTP transport targeting baseURL and mcpURL.
@@ -68,7 +73,7 @@ func NewUpstreamTransport(baseURL, mcpURL string, retryPolicy ProxyRetryPolicy) 
 func NewUpstreamTransportWithTimeouts(
 	baseURL, mcpURL string,
 	retryPolicy ProxyRetryPolicy,
-	connectTimeout, tcpKeepAlive, _ time.Duration,
+	connectTimeout, tcpKeepAlive, sseReadTimeout time.Duration,
 ) *UpstreamTransport {
 	dialer := &net.Dialer{
 		Timeout:   connectTimeout,
@@ -90,11 +95,34 @@ func NewUpstreamTransportWithTimeouts(
 			Transport: transport,
 			Timeout:   cleanupTimeout,
 		},
-		brokerClient: client.FromBaseURL(baseURL, healthzProbeTimeout),
-		retryPolicy:  retryPolicy,
+		brokerClient:   client.FromBaseURL(baseURL, healthzProbeTimeout),
+		retryPolicy:    retryPolicy,
+		sseReadTimeout: sseReadTimeout,
 	}
 	t.nextID.Store(1)
 	return t
+}
+
+// SSEReadTimeout returns the configured idle read timeout for upstream SSE streams.
+func (t *UpstreamTransport) SSEReadTimeout() time.Duration {
+	return t.sseReadTimeout
+}
+
+// SetNotificationHandler registers an optional sink for server-initiated JSON-RPC notifications
+// carried on POST text/event-stream responses.
+func (t *UpstreamTransport) SetNotificationHandler(fn func(map[string]any)) {
+	if fn == nil {
+		t.notifHandler.Store(nil)
+		return
+	}
+	t.notifHandler.Store(&fn)
+}
+
+func (t *UpstreamTransport) notificationHandler() func(map[string]any) {
+	if ptr := t.notifHandler.Load(); ptr != nil {
+		return *ptr
+	}
+	return nil
 }
 
 // RetryPolicy returns the configured ProxyRetryPolicy.
@@ -130,7 +158,10 @@ func (t *UpstreamTransport) PostJSONRPCWithHeaders(
 		return nil, &UpstreamFailure{Kind: FailureProtocol, Message: err.Error()}
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.mcpURL, bytes.NewReader(bodyBytes))
+	reqCtx, reqCancel := context.WithCancel(ctx)
+	defer reqCancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, t.mcpURL, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return nil, &UpstreamFailure{Kind: FailurePreConnect, Message: err.Error()}
 	}
@@ -166,7 +197,8 @@ func (t *UpstreamTransport) PostJSONRPCWithHeaders(
 	}
 
 	if strings.Contains(strings.ToLower(contentType), "text/event-stream") {
-		env, fail := readSSEResponse(ctx, resp.Body)
+		sseBody := newIdleTimeoutReader(resp.Body, t.sseReadTimeout, reqCancel)
+		env, fail := readSSEResponse(ctx, sseBody, t.notificationHandler())
 		if fail != nil {
 			return nil, fail
 		}
@@ -194,25 +226,50 @@ func (t *UpstreamTransport) PostJSONRPCWithHeaders(
 	}, nil
 }
 
-// OpenSSEStream opens a standalone GET /mcp SSE stream for server-initiated notifications.
+// OpenSSEStream opens a standalone GET /mcp SSE stream for server-initiated notifications,
+// enforcing t.sseReadTimeout on both initial response headers and idle stream reads.
 func (t *UpstreamTransport) OpenSSEStream(
 	ctx context.Context,
 	mcpSessionID string,
 ) (*http.Response, *UpstreamFailure) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, t.mcpURL, nil)
+	reqCtx, reqCancel := context.WithCancel(ctx)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, t.mcpURL, nil)
 	if err != nil {
+		reqCancel()
 		return nil, &UpstreamFailure{Kind: FailurePreConnect, Message: err.Error()}
 	}
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set(protocol.HeaderMCPSessionID, mcpSessionID)
 
+	var headerDone atomic.Bool
+	var headerTimer *time.Timer
+	if t.sseReadTimeout > 0 {
+		headerTimer = time.AfterFunc(t.sseReadTimeout, func() {
+			if headerDone.CompareAndSwap(false, true) {
+				reqCancel()
+			}
+		})
+	}
 	resp, err := t.httpClient.Do(req)
+	headerTimedOut := headerTimer != nil && !headerDone.CompareAndSwap(false, true)
+	if headerTimer != nil && !headerTimedOut {
+		headerTimer.Stop()
+	}
+	if headerTimedOut {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		reqCancel()
+		return nil, &UpstreamFailure{Kind: FailureTimeout, Message: context.DeadlineExceeded.Error()}
+	}
 	if err != nil {
+		reqCancel()
 		return nil, classifyHTTPError(err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
+		reqCancel()
 		preview := strings.TrimSpace(string(raw))
 		if len(preview) > 200 {
 			preview = preview[:200]
@@ -223,10 +280,16 @@ func (t *UpstreamTransport) OpenSSEStream(
 			BodyPreview: preview,
 		}
 	}
+	resp.Body = &sseStreamBody{
+		reader: newIdleTimeoutReader(resp.Body, t.sseReadTimeout, reqCancel),
+		closer: resp.Body,
+		cancel: reqCancel,
+	}
 	return resp, nil
 }
 
 // WaitForHealthz polls GET /healthz with bounded exponential backoff until healthy, deadline, or ctx cancel.
+// Each probe attempt timeout is clamped to the remaining deadline.
 func (t *UpstreamTransport) WaitForHealthz(
 	ctx context.Context,
 	deadline time.Time,
@@ -246,13 +309,27 @@ func (t *UpstreamTransport) WaitForHealthz(
 		if ctx.Err() != nil {
 			return &UpstreamFailure{Kind: FailureMidFlightDisconnect, Message: "reconnect cancelled"}
 		}
-		if _, err := t.brokerClient.ProbeHealthz(ctx); err == nil {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return &UpstreamFailure{
+				Kind: FailureTimeout,
+				Message: fmt.Sprintf(
+					"broker did not recover on /healthz within %ds",
+					int(t.retryPolicy.ReconnectTimeout/time.Second),
+				),
+			}
+		}
+		probeTimeout := min(healthzProbeTimeout, remaining)
+		probeCtx, probeCancel := context.WithTimeout(ctx, probeTimeout)
+		_, err := t.brokerClient.ProbeHealthz(probeCtx)
+		probeCancel()
+		if err == nil {
 			return nil
 		}
 		if ctx.Err() != nil {
 			return &UpstreamFailure{Kind: FailureMidFlightDisconnect, Message: "reconnect cancelled"}
 		}
-		remaining := time.Until(deadline)
+		remaining = time.Until(deadline)
 		if remaining <= 0 {
 			return &UpstreamFailure{
 				Kind: FailureTimeout,
@@ -360,80 +437,193 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// sseEvent represents a decoded Server-Sent Event frame.
+type idleTimeoutReader struct {
+	r        io.Reader
+	timeout  time.Duration
+	onCancel func()
+	timedOut atomic.Bool
+}
+
+func newIdleTimeoutReader(r io.Reader, timeout time.Duration, onCancel func()) *idleTimeoutReader {
+	return &idleTimeoutReader{
+		r:        r,
+		timeout:  timeout,
+		onCancel: onCancel,
+	}
+}
+
+func (itr *idleTimeoutReader) Read(p []byte) (int, error) {
+	if itr.timeout <= 0 {
+		return itr.r.Read(p)
+	}
+	if itr.timedOut.Load() {
+		return 0, context.DeadlineExceeded
+	}
+	var done atomic.Bool
+	timer := time.AfterFunc(itr.timeout, func() {
+		if done.CompareAndSwap(false, true) {
+			itr.timedOut.Store(true)
+			if itr.onCancel != nil {
+				itr.onCancel()
+			}
+		}
+	})
+	n, err := itr.r.Read(p)
+	if done.CompareAndSwap(false, true) {
+		timer.Stop()
+		return n, err
+	}
+	itr.timedOut.Store(true)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return n, context.DeadlineExceeded
+	}
+	return n, err
+}
+
+type sseStreamBody struct {
+	reader *idleTimeoutReader
+	closer io.Closer
+	cancel context.CancelFunc
+}
+
+func (b *sseStreamBody) Read(p []byte) (int, error) {
+	return b.reader.Read(p)
+}
+
+func (b *sseStreamBody) Close() error {
+	if b.cancel != nil {
+		b.cancel()
+	}
+	return b.closer.Close()
+}
+
+// sseEvent represents a decoded WHATWG Server-Sent Event frame.
 type sseEvent struct {
 	Event string
 	Data  string
 	ID    string
+	Retry *time.Duration
 }
 
-// readSSEEvents streams SSE events from r until EOF or error, flushing any trailing event on EOF.
+func readSSELine(r *bufio.Reader, skipLF *bool) (string, bool, error) {
+	var buf []byte
+	for {
+		b, err := r.ReadByte()
+		if err != nil {
+			if len(buf) > 0 {
+				return string(buf), true, err
+			}
+			return "", false, err
+		}
+		if *skipLF {
+			*skipLF = false
+			if b == '\n' {
+				continue
+			}
+		}
+		if b == '\r' {
+			*skipLF = true
+			return string(buf), true, nil
+		}
+		if b == '\n' {
+			return string(buf), true, nil
+		}
+		buf = append(buf, b)
+	}
+}
+
+func parseASCIIDigits(s string) (uint64, bool) {
+	if s == "" {
+		return 0, false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+	}
+	v, err := strconv.ParseUint(s, 10, 64)
+	if err != nil || v > uint64(math.MaxInt64/int64(time.Millisecond)) {
+		return 0, false
+	}
+	return v, true
+}
+
+// readSSEEvents streams WHATWG EventSource events from r until EOF, stop, or error,
+// flushing any trailing buffered data event on EOF.
 func readSSEEvents(r io.Reader, onEvent func(sseEvent) (stop bool)) *UpstreamFailure {
 	reader := bufio.NewReader(r)
-	var dataLines []string
-	var eventName, eventID string
-	var seenEvent, seenID, seenRetry bool
+	var (
+		dataLines   []string
+		eventName   string
+		lastEventID string
+		retryDelay  *time.Duration
+		skipLF      bool
+		firstLine   = true
+	)
 
 	dispatch := func() bool {
-		if len(dataLines) == 0 && !seenEvent && !seenID {
+		if len(dataLines) == 0 {
+			eventName = ""
+			retryDelay = nil
 			return false
 		}
 		ev := sseEvent{
 			Event: eventName,
 			Data:  strings.Join(dataLines, "\n"),
-			ID:    eventID,
+			ID:    lastEventID,
+			Retry: retryDelay,
 		}
 		dataLines = dataLines[:0]
 		eventName = ""
-		eventID = ""
-		seenEvent = false
-		seenID = false
-		seenRetry = false
+		retryDelay = nil
 		return onEvent(ev)
 	}
 
-	for {
-		line, err := reader.ReadString('\n')
-		if len(line) > 0 {
-			line = strings.TrimRight(line, "\r\n")
-			if line == "" {
-				if dispatch() {
-					return nil
-				}
-			} else if strings.HasPrefix(line, ":") {
-				// SSE comment / keep-alive.
-			} else {
-				colonIdx := strings.IndexByte(line, ':')
-				if colonIdx < 0 {
-					return &UpstreamFailure{Kind: FailureProtocol, Message: "malformed SSE line"}
-				}
-				field := line[:colonIdx]
-				val := line[colonIdx+1:]
-				val = strings.TrimPrefix(val, " ")
-				switch field {
-				case "data":
-					dataLines = append(dataLines, val)
-				case "event":
-					if seenEvent {
-						return &UpstreamFailure{Kind: FailureProtocol, Message: "duplicated SSE event field"}
-					}
-					seenEvent = true
-					eventName = val
-				case "id":
-					if seenID {
-						return &UpstreamFailure{Kind: FailureProtocol, Message: "duplicated SSE id field"}
-					}
-					seenID = true
-					eventID = val
-				case "retry":
-					if seenRetry {
-						return &UpstreamFailure{Kind: FailureProtocol, Message: "duplicated SSE retry field"}
-					}
-					seenRetry = true
-				}
+	processLine := func(line string) bool {
+		if firstLine {
+			firstLine = false
+			line = strings.TrimPrefix(line, "\xef\xbb\xbf")
+		}
+		if line == "" {
+			return dispatch()
+		}
+		if line[0] == ':' {
+			// SSE comment / keep-alive line.
+			return false
+		}
+		var field, val string
+		if colonIdx := strings.IndexByte(line, ':'); colonIdx >= 0 {
+			field = line[:colonIdx]
+			val = strings.TrimPrefix(line[colonIdx+1:], " ")
+		} else {
+			field = line
+			val = ""
+		}
+		switch field {
+		case "data":
+			dataLines = append(dataLines, val)
+		case "event":
+			eventName = val
+		case "id":
+			if !strings.ContainsRune(val, '\x00') {
+				lastEventID = val
+			}
+		case "retry":
+			if ms, ok := parseASCIIDigits(val); ok {
+				d := time.Duration(ms) * time.Millisecond
+				retryDelay = &d
 			}
 		}
+		return false
+	}
 
+	for {
+		line, hasLine, err := readSSELine(reader, &skipLF)
+		if hasLine {
+			if processLine(line) {
+				return nil
+			}
+		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				dispatch()
@@ -456,7 +646,11 @@ func decodeSSEJSON(ev sseEvent) (map[string]any, bool) {
 	return parsed, true
 }
 
-func readSSEResponse(ctx context.Context, body io.Reader) (map[string]any, *UpstreamFailure) {
+func readSSEResponse(
+	ctx context.Context,
+	body io.Reader,
+	onNotification func(map[string]any),
+) (map[string]any, *UpstreamFailure) {
 	var matched map[string]any
 	fail := readSSEEvents(body, func(ev sseEvent) bool {
 		if ctx.Err() != nil {
@@ -468,6 +662,9 @@ func readSSEResponse(ctx context.Context, body io.Reader) (map[string]any, *Upst
 			if hasResult || hasError {
 				matched = obj
 				return true
+			}
+			if onNotification != nil && isServerNotification(obj) {
+				onNotification(obj)
 			}
 		}
 		return false
@@ -705,7 +902,7 @@ func HandleAntigravityDisplayWithContext(
 	if !isAntigravitySession(ctx.Vendor, ctx.EnvConvID, agyVersion) {
 		return AntigravityDisplayNone
 	}
-	if hooks.IsUserMarkdownSafe(agyVersion) {
+	if workarounds.IsUserMarkdownSafe(agyVersion) {
 		if EnqueueAntigravityDisplayCardWithContext(toolName, toolResult, ctx) {
 			return AntigravityDisplayEnqueuedInlineCard
 		}

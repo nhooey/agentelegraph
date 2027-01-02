@@ -400,6 +400,8 @@ type SessionIdentity struct {
 	Workspace             string
 	Description           string
 	Mode                  string
+	ConversationID        string
+	Metadata              map[string]string
 	SupportsClaudeChannel *bool
 	SessionSecret         string
 }
@@ -415,6 +417,51 @@ func updateStrFromMap(slot *string, m map[string]any, key string) {
 	}
 }
 
+func extractStringMap(m map[string]any, key string) (map[string]string, bool) {
+	if m == nil {
+		return nil, false
+	}
+	raw, exists := m[key]
+	if !exists || raw == nil {
+		return nil, false
+	}
+	switch typed := raw.(type) {
+	case map[string]string:
+		if len(typed) == 0 {
+			return nil, false
+		}
+		out := make(map[string]string, len(typed))
+		maps.Copy(out, typed)
+		return out, true
+	case map[string]any:
+		if len(typed) == 0 {
+			return nil, false
+		}
+		out := make(map[string]string, len(typed))
+		for k, v := range typed {
+			if s, ok := v.(string); ok {
+				out[k] = s
+			}
+		}
+		if len(out) == 0 {
+			return nil, false
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+func (id *SessionIdentity) mergeMetadata(incoming map[string]string) {
+	if len(incoming) == 0 {
+		return
+	}
+	if id.Metadata == nil {
+		id.Metadata = make(map[string]string, len(incoming))
+	}
+	maps.Copy(id.Metadata, incoming)
+}
+
 // ObserveRegisterRequest captures fields from an outgoing register tool call.
 func (id *SessionIdentity) ObserveRegisterRequest(args map[string]any) {
 	updateStrFromMap(&id.SessionID, args, "session_id")
@@ -422,6 +469,10 @@ func (id *SessionIdentity) ObserveRegisterRequest(args map[string]any) {
 	updateStrFromMap(&id.Workspace, args, "workspace")
 	updateStrFromMap(&id.Description, args, "description")
 	updateStrFromMap(&id.Mode, args, "mode")
+	updateStrFromMap(&id.ConversationID, args, "conversation_id")
+	if meta, ok := extractStringMap(args, "metadata"); ok {
+		id.mergeMetadata(meta)
+	}
 	updateStrFromMap(&id.SessionSecret, args, "session_secret")
 	if flag, ok := args["supports_claude_channel"].(bool); ok {
 		cp := flag
@@ -440,6 +491,10 @@ func (id *SessionIdentity) ObserveRegisterResponse(toolResult map[string]any) {
 		updateStrFromMap(&id.Vendor, sess, "vendor")
 		updateStrFromMap(&id.Workspace, sess, "workspace")
 		updateStrFromMap(&id.Description, sess, "description")
+		updateStrFromMap(&id.ConversationID, sess, "conversation_id")
+		if meta, ok := extractStringMap(sess, "metadata"); ok {
+			id.Metadata = meta
+		}
 		if flag, ok := sess["supports_claude_channel"].(bool); ok {
 			cp := flag
 			id.SupportsClaudeChannel = &cp
@@ -557,6 +612,14 @@ func (id *SessionIdentity) ObserveQuerySessionResponse(toolResult map[string]any
 		}
 		if id.Mode == "" {
 			updateStrFromMap(&id.Mode, entry, "mode")
+		}
+		if id.ConversationID == "" {
+			updateStrFromMap(&id.ConversationID, entry, "conversation_id")
+		}
+		if len(id.Metadata) == 0 {
+			if meta, ok := extractStringMap(entry, "metadata"); ok {
+				id.Metadata = meta
+			}
 		}
 		if id.SupportsClaudeChannel == nil {
 			if flag, ok := entry["supports_claude_channel"].(bool); ok {
@@ -678,6 +741,14 @@ func (id *SessionIdentity) RebindRegisterArguments() map[string]any {
 	}
 	if id.Mode != "" {
 		m["mode"] = id.Mode
+	}
+	if id.ConversationID != "" {
+		m["conversation_id"] = id.ConversationID
+	}
+	if len(id.Metadata) > 0 {
+		metaCopy := make(map[string]string, len(id.Metadata))
+		maps.Copy(metaCopy, id.Metadata)
+		m["metadata"] = metaCopy
 	}
 	if id.SupportsClaudeChannel != nil {
 		m["supports_claude_channel"] = *id.SupportsClaudeChannel

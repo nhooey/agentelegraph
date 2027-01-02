@@ -4,18 +4,45 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"flag"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/nhooey/agentelegraph/internal/client"
+	"github.com/nhooey/agentelegraph/internal/core/harness"
 	"github.com/nhooey/agentelegraph/internal/hooks"
 )
+
+// Accept --conversation in helper sub-invocations of this test binary so
+// RunPtyLaunchWithOptions can exercise --conversation fallback end-to-end.
+var _ = flag.String("conversation", "", "test helper conversation flag")
+
+func TestPtyHelperProcess(t *testing.T) {
+	mode := os.Getenv("AGENTELEGRAPH_PTY_TEST_HELPER")
+	if mode == "" {
+		return
+	}
+	switch mode {
+	case "exit-no-banner":
+		fmt.Println("terminated unexpectedly without exit footer")
+		os.Exit(9)
+	case "exit-zero-no-banner":
+		fmt.Println("clean exit without exit footer")
+		os.Exit(0)
+	case "check-resume-token":
+		fmt.Printf("RESUME_TOKEN=%q\n", os.Getenv(EnvLaunchResumeToken))
+		os.Exit(0)
+	}
+}
 
 func TestPtyStateMachineAndUserInputWatcher(t *testing.T) {
 	// Single-line prompt is not wrapped in bracketed paste; multi-line is wrapped.
@@ -237,5 +264,212 @@ exit 42
 	}
 	if !strings.Contains(string(received), `/agentelegraph register as "agy-prompt-test"`) {
 		t.Fatalf("unexpected injected prompt: %q", string(received))
+	}
+}
+
+func TestRunPtyLaunchNonBannerExitCancelsWaiters(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	cases := []struct {
+		name               string
+		mode               string
+		wantCode           int
+		sessionID          string
+		secret             string
+		ctxSessionName     string
+		conversationArg    string
+		seedConversationID string
+	}{
+		{
+			name:           "nonzero_crash_without_banner",
+			mode:           "exit-no-banner",
+			wantCode:       9,
+			sessionID:      "agy-crash-session",
+			secret:         "sec-crash-1",
+			ctxSessionName: "agy-crash-session",
+		},
+		{
+			name:           "clean_zero_exit_without_banner",
+			mode:           "exit-zero-no-banner",
+			wantCode:       0,
+			sessionID:      "agy-clean-session",
+			secret:         "sec-clean-1",
+			ctxSessionName: "agy-clean-session",
+		},
+		{
+			name:               "resumed_conversation_arg_without_banner_or_session_name",
+			mode:               "exit-no-banner",
+			wantCode:           9,
+			sessionID:          "agy-resumed-session",
+			secret:             "sec-resumed-1",
+			ctxSessionName:     "",
+			conversationArg:    "conv-resumed-no-banner",
+			seedConversationID: "conv-resumed-no-banner",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			stateDir := filepath.Join(tmpDir, "agy-state")
+			if tc.seedConversationID != "" {
+				if _, err := hooks.RecordRegistrationCredentials(
+					stateDir,
+					tc.seedConversationID,
+					tc.sessionID,
+					tc.secret,
+					1000,
+				); err != nil {
+					t.Fatalf("RecordRegistrationCredentials: %v", err)
+				}
+			} else if _, err := client.SaveCredentialInDir(
+				stateDir,
+				harness.HarnessAntigravity,
+				tc.sessionID,
+				client.CredentialUpdate{
+					SessionID:     tc.sessionID,
+					SessionSecret: tc.secret,
+					Vendor:        "antigravity",
+				},
+				1000,
+			); err != nil {
+				t.Fatalf("SaveCredentialInDir: %v", err)
+			}
+
+			var (
+				mu           sync.Mutex
+				cancelCount  int
+				gotSessionID string
+				gotSecret    string
+				gotCleanExit bool
+			)
+			brokerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/waiters/cancel" {
+					var body struct {
+						SessionID     string `json:"session_id"`
+						SessionSecret string `json:"session_secret"`
+						CleanExit     bool   `json:"clean_exit"`
+					}
+					_ = json.NewDecoder(r.Body).Decode(&body)
+					mu.Lock()
+					cancelCount++
+					gotSessionID = body.SessionID
+					gotSecret = body.SessionSecret
+					gotCleanExit = body.CleanExit
+					mu.Unlock()
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"cancelled":1}`))
+					return
+				}
+				http.NotFound(w, r)
+			}))
+			defer brokerSrv.Close()
+
+			addrPort, err := netip.ParseAddrPort(strings.TrimPrefix(brokerSrv.URL, "http://"))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			args := []string{"-test.run=^TestPtyHelperProcess$"}
+			if tc.conversationArg != "" {
+				args = append([]string{"--conversation=" + tc.conversationArg}, args...)
+			}
+			var outBuf bytes.Buffer
+			spec := LaunchSpec{
+				Program: exe,
+				Args:    args,
+				Env:     []EnvPair{{Key: "AGENTELEGRAPH_PTY_TEST_HELPER", Value: tc.mode}},
+			}
+			code, err := RunPtyLaunchWithOptions(
+				context.Background(),
+				spec,
+				PtyCancelContext{
+					BrokerAddr:  addrPort,
+					Workspace:   tmpDir,
+					SessionName: tc.ctxSessionName,
+				},
+				nil,
+				PtyIOOptions{
+					Stdin:    strings.NewReader(""),
+					Stdout:   &outBuf,
+					StateDir: stateDir,
+				},
+			)
+			if err != nil {
+				t.Fatalf("RunPtyLaunchWithOptions error: %v", err)
+			}
+			if code != tc.wantCode {
+				t.Fatalf("exit code = %d, want %d (output=%q)", code, tc.wantCode, outBuf.String())
+			}
+
+			mu.Lock()
+			gotCount := cancelCount
+			sid := gotSessionID
+			sec := gotSecret
+			clean := gotCleanExit
+			mu.Unlock()
+			if gotCount != 1 {
+				t.Fatalf("cancelCount = %d, want 1", gotCount)
+			}
+			if sid != tc.sessionID || sec != tc.secret || !clean {
+				t.Fatalf("cancel payload = (sid=%q secret=%q clean=%v), want (%q %q true)", sid, sec, clean, tc.sessionID, tc.secret)
+			}
+		})
+	}
+}
+
+func TestExtractConversationArg(t *testing.T) {
+	if got := extractConversationArg([]string{"--model", "fast", "--conversation=conv-1"}); got != "conv-1" {
+		t.Fatalf("got %q, want conv-1", got)
+	}
+	if got := extractConversationArg([]string{"--conversation", "conv-2"}); got != "conv-2" {
+		t.Fatalf("got %q, want conv-2", got)
+	}
+	if got := extractConversationArg([]string{"--conversation=conv-old", "--conversation", "conv-new"}); got != "conv-new" {
+		t.Fatalf("last flag must win: got %q, want conv-new", got)
+	}
+	if got := extractConversationArg([]string{"--conversation=conv-1", "--", "--conversation=ignored"}); got != "conv-1" {
+		t.Fatalf("got %q, want conv-1 before --", got)
+	}
+	if got := extractConversationArg([]string{"--", "--conversation=ignored"}); got != "" {
+		t.Fatalf("got %q, want empty after --", got)
+	}
+}
+
+func TestRunPtyLaunchScrubsInheritedResumeToken(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	t.Setenv(EnvLaunchResumeToken, "stale-parent-resume-token")
+
+	var outBuf bytes.Buffer
+	spec := LaunchSpec{
+		Program:   exe,
+		Args:      []string{"-test.run=^TestPtyHelperProcess$"},
+		Env:       []EnvPair{{Key: "AGENTELEGRAPH_PTY_TEST_HELPER", Value: "check-resume-token"}},
+		EnvRemove: LaunchScrubEnvVars(harness.HarnessAntigravity, false),
+	}
+	code, err := RunPtyLaunchWithOptions(
+		context.Background(),
+		spec,
+		PtyCancelContext{Workspace: t.TempDir()},
+		nil,
+		PtyIOOptions{
+			Stdin:  strings.NewReader(""),
+			Stdout: &outBuf,
+		},
+	)
+	if err != nil {
+		t.Fatalf("RunPtyLaunchWithOptions error: %v", err)
+	}
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0", code)
+	}
+	if !strings.Contains(outBuf.String(), `RESUME_TOKEN=""`) {
+		t.Fatalf("expected scrubbed resume token in PTY child output, got %q", outBuf.String())
 	}
 }

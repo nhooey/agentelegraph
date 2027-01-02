@@ -53,8 +53,15 @@ func (rt *proxyRuntime) ensureReconnected(
 				return false, fail
 			}
 		}
+		rt.stateMu.Lock()
+		shouldSSE = rt.state.ShouldRunSSE()
+		rt.stateMu.Unlock()
 		rt.generation.Add(1)
-		rt.notifySSEWake()
+		if shouldSSE {
+			rt.ensureSSERelayStarted()
+		} else {
+			rt.notifySSEWake()
+		}
 		return true, nil
 	}
 
@@ -87,8 +94,15 @@ func (rt *proxyRuntime) ensureReconnected(
 		return false, fail
 	}
 
+	rt.stateMu.Lock()
+	shouldSSE = rt.state.ShouldRunSSE()
+	rt.stateMu.Unlock()
 	rt.generation.Add(1)
-	rt.notifySSEWake()
+	if shouldSSE {
+		rt.ensureSSERelayStarted()
+	} else {
+		rt.notifySSEWake()
+	}
 	return true, nil
 }
 
@@ -178,11 +192,21 @@ func (rt *proxyRuntime) rebindSessionOnMCP(
 }
 
 func (rt *proxyRuntime) ensureSSERelayStarted() {
-	if rt.sseStarted.Swap(true) {
+	rt.sseMu.Lock()
+	if rt.ctx.Err() != nil {
+		rt.sseMu.Unlock()
+		return
+	}
+	rt.sseStartSeq++
+	if rt.sseStarted {
+		rt.sseMu.Unlock()
 		rt.notifySSEWake()
 		return
 	}
+	rt.sseStarted = true
 	rt.wg.Add(1)
+	rt.sseMu.Unlock()
+
 	go func() {
 		defer rt.wg.Done()
 		rt.runSSERelay()
@@ -190,12 +214,43 @@ func (rt *proxyRuntime) ensureSSERelayStarted() {
 }
 
 func (rt *proxyRuntime) runSSERelay() {
+	var (
+		lastGen    uint64
+		hasLastGen bool
+		lastSeq    uint64
+	)
+	rt.sseMu.Lock()
+	lastSeq = rt.sseStartSeq
+	rt.sseMu.Unlock()
+	defer func() {
+		restart := false
+		rt.sseMu.Lock()
+		if rt.ctx.Err() == nil && ((hasLastGen && rt.generation.Load() != lastGen) || rt.sseStartSeq != lastSeq) {
+			restart = true
+			rt.wg.Add(1)
+		} else {
+			rt.sseStarted = false
+		}
+		rt.sseMu.Unlock()
+		if restart {
+			go func() {
+				defer rt.wg.Done()
+				rt.runSSERelay()
+			}()
+		}
+	}()
+
 	var consecutiveFailures uint32
 	var reconnectDeadline time.Time
 	hasDeadline := false
 
 	for rt.ctx.Err() == nil {
 		gen := rt.generation.Load()
+		lastGen = gen
+		hasLastGen = true
+		rt.sseMu.Lock()
+		lastSeq = rt.sseStartSeq
+		rt.sseMu.Unlock()
 		rt.stateMu.Lock()
 		mcpSID := rt.state.UpstreamMCPSessionID
 		rt.stateMu.Unlock()
@@ -215,7 +270,7 @@ func (rt *proxyRuntime) runSSERelay() {
 			consecutiveFailures = 0
 			hasDeadline = false
 
-			// Watch for generation bumps or shutdown to close the SSE body promptly.
+			// Watch for generation bumps or shutdown to cancel the SSE stream promptly.
 			watchDone := make(chan struct{})
 			go func() {
 				defer close(watchDone)
@@ -226,7 +281,6 @@ func (rt *proxyRuntime) runSSERelay() {
 					case <-rt.sseWake:
 						if rt.generation.Load() != gen {
 							streamCancel()
-							_ = resp.Body.Close()
 							return
 						}
 					}
