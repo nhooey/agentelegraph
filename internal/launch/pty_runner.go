@@ -20,7 +20,6 @@ import (
 
 	"github.com/nhooey/agentelegraph/internal/client"
 	"github.com/nhooey/agentelegraph/internal/core"
-	"github.com/nhooey/agentelegraph/internal/hooks"
 )
 
 const (
@@ -107,7 +106,7 @@ func RunPtyLaunch(
 	return RunPtyLaunchWithOptions(ctx, spec, cancelCtx, promptInjection, PtyIOOptions{
 		Stdin:    os.Stdin,
 		Stdout:   os.Stdout,
-		StateDir: hooks.DefaultAntigravityStateDir(),
+		StateDir: client.DefaultAntigravityStateDir(),
 	})
 }
 
@@ -285,7 +284,7 @@ func RunPtyLaunchWithOptions(
 		}
 	}()
 
-	surfaceKey := hooks.ResolveSurfaceKeyFromEnv()
+	surfaceKey := client.ResolveSurfaceKeyFromEnv()
 
 	var fallbackTimer *time.Timer
 	var fallbackCh <-chan time.Time

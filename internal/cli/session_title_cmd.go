@@ -77,7 +77,7 @@ func newSessionTitleCmd() *cobra.Command {
 				ctx = context.Background()
 			}
 			httpClient := hooks.NewConversationServiceClient()
-			stateDir := hooks.DefaultAntigravityStateDir()
+			stateDir := client.DefaultAntigravityStateDir()
 
 			out, err := executeSessionTitleAction(ctx, httpClient, *env, action, stateDir, time.Now().UnixMilli())
 			if err != nil {
@@ -150,9 +150,9 @@ func executeSessionTitleAction(
 	}
 
 	if stateDir != "" && out.Title != nil && *out.Title != "" {
-		_, _ = hooks.UpdateConversationState(stateDir, env.ConversationID, hooks.ConversationStateUpdate{
+		_, _ = client.UpdateConversationState(stateDir, env.ConversationID, client.ConversationStateUpdate{
 			Title:      *out.Title,
-			AppDataDir: client.ReadNonEmptyEnv(hooks.EnvAntigravityAppDataDir),
+			AppDataDir: client.ReadNonEmptyEnv(client.EnvAntigravityAppDataDir),
 		}, nowMs)
 	}
 	return out, nil

@@ -1,9 +1,7 @@
 package client
 
 import (
-	"encoding/json"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/nhooey/agentelegraph/internal/core/harness"
@@ -66,54 +64,6 @@ func applyAmbientCredential(sessionID, sessionSecret *string, cachedID, cachedSe
 	}
 }
 
-type agyConvStateView struct {
-	ConversationID string  `json:"conversation_id"`
-	Title          *string `json:"title,omitempty"`
-	SessionID      *string `json:"session_id,omitempty"`
-	SessionSecret  *string `json:"session_secret,omitempty"`
-}
-
-type agySurfaceStateView struct {
-	ConversationID string  `json:"conversation_id"`
-	SessionID      *string `json:"session_id,omitempty"`
-	Cwd            string  `json:"cwd"`
-	SurfaceKey     string  `json:"surface_key"`
-}
-
-func loadAgySurfaceView(agyDir, surfaceWire, cwd string) *agySurfaceStateView {
-	if agyDir == "" || surfaceWire == "" || strings.TrimSpace(cwd) == "" {
-		return nil
-	}
-	canonicalCwd := cwd
-	if resolved, err := filepath.EvalSymlinks(cwd); err == nil && resolved != "" {
-		canonicalCwd = resolved
-	} else if abs, err := filepath.Abs(cwd); err == nil {
-		canonicalCwd = abs
-	}
-	prefixFull, ok := SanitizeFilenameComponent(surfaceWire)
-	if !ok {
-		return nil
-	}
-	prefix := prefixFull
-	if len(prefix) > 64 {
-		prefix = prefix[:64]
-	}
-	digest := FNV1a128Hex([]byte(surfaceWire), []byte(canonicalCwd))
-	path := filepath.Join(agyDir, "surfaces", prefix+"-"+digest+".json")
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil
-	}
-	var state agySurfaceStateView
-	if json.Unmarshal(raw, &state) != nil {
-		return nil
-	}
-	if state.SurfaceKey != surfaceWire || state.Cwd != canonicalCwd {
-		return nil
-	}
-	return &state
-}
-
 // ResolveCredentialsWith resolves caller credentials using injectable directories and env lookup.
 func ResolveCredentialsWith(
 	explicitSessionID string,
@@ -142,7 +92,7 @@ func ResolveCredentialsWith(
 	if (sessionID == "" || sessionSecret == "") && ctx.HarnessStateDirs != nil {
 		if agyDir := ctx.HarnessStateDirs[harness.HarnessAntigravity]; agyDir != "" {
 			if convID := lookupTrimmed(harness.EnvAntigravityConversationID); convID != "" {
-				if state, ok := ReadLockedJSON[agyConvStateView](agyDir, convID); ok {
+				if state, ok := LoadConversationState(agyDir, convID); ok {
 					cachedID, _ := NonEmptyTrimmedPtr(state.SessionID)
 					if cachedID == "" {
 						cachedID, _ = NonEmptyTrimmedPtr(state.Title)
@@ -158,12 +108,8 @@ func ResolveCredentialsWith(
 	if (sessionID == "" || sessionSecret == "") && ctx.HarnessStateDirs != nil && ctx.Cwd != "" {
 		if agyDir := ctx.HarnessStateDirs[harness.HarnessAntigravity]; agyDir != "" {
 			if pane := lookupTrimmed(EnvTmuxPane); pane != "" {
-				surfaceWire := "tmux:" + pane
-				if surf := loadAgySurfaceView(agyDir, surfaceWire, ctx.Cwd); surf != nil {
-					var convState *agyConvStateView
-					if st, ok := ReadLockedJSON[agyConvStateView](agyDir, surf.ConversationID); ok {
-						convState = &st
-					}
+				if surf, ok := LoadSurfaceConversationState(agyDir, SurfaceKey{TmuxPane: pane}, ctx.Cwd); ok {
+					convState, _ := LoadConversationState(agyDir, surf.ConversationID)
 					var cachedID, cachedSec string
 					if convState != nil {
 						cachedID, _ = NonEmptyTrimmedPtr(convState.SessionID)

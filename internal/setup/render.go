@@ -1,13 +1,17 @@
 package setup
 
 import (
+	"bytes"
 	"encoding/json"
+	"encoding/xml"
 	"net"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"text/template"
 
 	"github.com/nhooey/agentelegraph"
+	"github.com/nhooey/agentelegraph/internal/core"
 	"github.com/nhooey/agentelegraph/internal/core/harness"
 )
 
@@ -17,66 +21,61 @@ const (
 	defaultBrokerMCPPath = "/mcp"
 )
 
-// ShellQuote wraps raw in POSIX single quotes if needed.
-func ShellQuote(raw string) string {
-	if raw == "" {
-		return "''"
+var launchdPlistTemplate = template.Must(
+	template.New("launchd-agent.plist").
+		Funcs(template.FuncMap{"xmlEscape": xmlEscapeText}).
+		Parse(string(agentelegraph.LaunchdPlistIn)),
+)
+
+type launchdPlistData struct {
+	ProgramArguments []string
+	StdoutPath       string
+	StderrPath       string
+}
+
+func xmlEscapeText(raw string) (string, error) {
+	var buf bytes.Buffer
+	if err := xml.EscapeText(&buf, []byte(raw)); err != nil {
+		return "", err
 	}
-	safe := true
-	for i := 0; i < len(raw); i++ {
-		b := raw[i]
-		isSafe := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
-			b == '/' || b == '.' || b == '_' || b == '-' || b == '+' || b == ':' || b == '@' || b == ','
-		if !isSafe {
-			safe = false
-			break
-		}
+	return buf.String(), nil
+}
+
+// EndpointExtraArgs builds CLI flags forwarding non-empty --config and non-default endpoint settings.
+func EndpointExtraArgs(brokerURL, configPath string, includeMCPPath bool) []string {
+	var args []string
+	if trimmed := strings.TrimSpace(configPath); trimmed != "" {
+		args = append(args, "--config", trimmed)
 	}
-	if safe {
-		return raw
+	host, port, mcpPath, ok := parseBrokerURL(brokerURL)
+	if !ok {
+		return args
 	}
-	return "'" + strings.ReplaceAll(raw, "'", `'\''`) + "'"
+	if host != defaultBrokerHost {
+		args = append(args, "--host", host)
+	}
+	if port != defaultBrokerPort {
+		args = append(args, "--port", strconv.Itoa(int(port)))
+	}
+	if includeMCPPath && mcpPath != defaultBrokerMCPPath {
+		args = append(args, "--mcp-path", mcpPath)
+	}
+	return args
 }
 
 // ServeExtraArgs builds extra `agentelegraph serve` CLI args for custom --config, --host, --port, --mcp-path.
 func ServeExtraArgs(brokerURL, configPath string) []string {
-	var args []string
-	if strings.TrimSpace(configPath) != "" {
-		args = append(args, "--config", configPath)
-	}
-	host, port, mcpPath, ok := parseBrokerURL(brokerURL)
-	if !ok {
-		return args
-	}
-	if host != defaultBrokerHost {
-		args = append(args, "--host", host)
-	}
-	if port != defaultBrokerPort {
-		args = append(args, "--port", strconv.Itoa(int(port)))
-	}
-	if mcpPath != defaultBrokerMCPPath {
-		args = append(args, "--mcp-path", mcpPath)
-	}
-	return args
+	return EndpointExtraArgs(brokerURL, configPath, true)
+}
+
+// ProxyArgs builds `agentelegraph mcp-proxy` args forwarding --config and non-default endpoint flags.
+func ProxyArgs(brokerURL, configPath string) []string {
+	return append([]string{"mcp-proxy"}, EndpointExtraArgs(brokerURL, configPath, true)...)
 }
 
 // ProxyArgsForBrokerURL builds `agentelegraph mcp-proxy` args forwarding only non-default endpoint flags.
 func ProxyArgsForBrokerURL(brokerURL string) []string {
-	args := []string{"mcp-proxy"}
-	host, port, mcpPath, ok := parseBrokerURL(brokerURL)
-	if !ok {
-		return args
-	}
-	if host != defaultBrokerHost {
-		args = append(args, "--host", host)
-	}
-	if port != defaultBrokerPort {
-		args = append(args, "--port", strconv.Itoa(int(port)))
-	}
-	if mcpPath != defaultBrokerMCPPath {
-		args = append(args, "--mcp-path", mcpPath)
-	}
-	return args
+	return ProxyArgs(brokerURL, "")
 }
 
 func parseBrokerURL(brokerURL string) (string, uint16, string, bool) {
@@ -129,11 +128,12 @@ func parseBrokerURL(brokerURL string) (string, uint16, string, bool) {
 	return authority, defaultBrokerPort, mcpPath, true
 }
 
-// RenderMCPConfig renders a harness MCP config JSON template for stdio proxy or direct HTTP.
-func RenderMCPConfig(template, binPath, brokerURL string, transport MCPTransportMode, schema harness.McpConfigSchema) string {
+// RenderMCPConfig renders a harness MCP config JSON template for stdio proxy or direct HTTP,
+// forwarding --config and non-default endpoint flags on stdio proxy commands.
+func RenderMCPConfig(templateJSON, binPath, brokerURL, configPath string, transport MCPTransportMode, schema harness.McpConfigSchema) string {
 	var parsed map[string]any
-	if err := json.Unmarshal([]byte(template), &parsed); err != nil {
-		return template
+	if err := json.Unmarshal([]byte(templateJSON), &parsed); err != nil {
+		return templateJSON
 	}
 	if servers, ok := parsed["mcpServers"].(map[string]any); ok {
 		for _, key := range []string{"broker", "agentelegraph"} {
@@ -146,7 +146,7 @@ func RenderMCPConfig(template, binPath, brokerURL string, transport MCPTransport
 				delete(entry, "url")
 				delete(entry, "type")
 				entry["command"] = binPath
-				entry["args"] = ProxyArgsForBrokerURL(brokerURL)
+				entry["args"] = ProxyArgs(brokerURL, configPath)
 			case schema == harness.McpConfigSchemaLegacyClaude && transport == MCPTransportDirectHTTP:
 				delete(entry, "command")
 				delete(entry, "args")
@@ -161,7 +161,7 @@ func RenderMCPConfig(template, binPath, brokerURL string, transport MCPTransport
 				delete(entry, "url")
 				entry["type"] = "stdio"
 				entry["command"] = binPath
-				entry["args"] = ProxyArgsForBrokerURL(brokerURL)
+				entry["args"] = ProxyArgs(brokerURL, configPath)
 			case schema == harness.McpConfigSchemaAgentPluginsV1 && transport == MCPTransportDirectHTTP:
 				delete(entry, "command")
 				delete(entry, "args")
@@ -172,23 +172,23 @@ func RenderMCPConfig(template, binPath, brokerURL string, transport MCPTransport
 	}
 	encoded, err := json.MarshalIndent(parsed, "", "  ")
 	if err != nil {
-		return template
+		return templateJSON
 	}
 	return string(encoded) + "\n"
 }
 
 // RenderHooksConfig rewrites `agentelegraph hook ...` commands (and args-array `command: "agentelegraph"`)
 // to the concrete binary path.
-func RenderHooksConfig(template, binPath string) string {
+func RenderHooksConfig(templateJSON, binPath string) string {
 	var parsed any
-	if err := json.Unmarshal([]byte(template), &parsed); err != nil {
-		return template
+	if err := json.Unmarshal([]byte(templateJSON), &parsed); err != nil {
+		return templateJSON
 	}
-	quoted := ShellQuote(binPath)
+	quoted := core.ShellQuote(binPath)
 	rewriteHookCommands(parsed, binPath, quoted)
 	encoded, err := json.MarshalIndent(parsed, "", "  ")
 	if err != nil {
-		return template
+		return templateJSON
 	}
 	return string(encoded) + "\n"
 }
@@ -215,31 +215,31 @@ func rewriteHookCommands(val any, rawBin, quotedBin string) {
 	}
 }
 
-// RenderSidecarConfig rewrites `command: "agentelegraph"` in sidecar.json to the concrete binary path.
-func RenderSidecarConfig(template, binPath string) string {
+// RenderSidecarConfig rewrites `command: "agentelegraph"` in sidecar.json to the concrete binary path
+// and forwards --config and non-default endpoint flags onto its args array.
+func RenderSidecarConfig(templateJSON, binPath, brokerURL, configPath string) string {
 	var parsed map[string]any
-	if err := json.Unmarshal([]byte(template), &parsed); err != nil {
-		return template
+	if err := json.Unmarshal([]byte(templateJSON), &parsed); err != nil {
+		return templateJSON
 	}
 	if cmd, ok := parsed["command"].(string); ok && cmd == "agentelegraph" {
 		parsed["command"] = binPath
+		if extra := EndpointExtraArgs(brokerURL, configPath, false); len(extra) > 0 {
+			if rawArgs, ok := parsed["args"].([]any); ok {
+				args := make([]any, len(rawArgs), len(rawArgs)+len(extra))
+				copy(args, rawArgs)
+				for _, a := range extra {
+					args = append(args, a)
+				}
+				parsed["args"] = args
+			}
+		}
 	}
 	encoded, err := json.MarshalIndent(parsed, "", "  ")
 	if err != nil {
-		return template
+		return templateJSON
 	}
 	return string(encoded) + "\n"
-}
-
-func xmlEscape(raw string) string {
-	r := strings.NewReplacer(
-		"&", "&amp;",
-		"<", "&lt;",
-		">", "&gt;",
-		"\"", "&quot;",
-		"'", "&apos;",
-	)
-	return r.Replace(raw)
 }
 
 // LaunchdPlistPath returns the user launchd plist destination under homeDir.
@@ -247,18 +247,21 @@ func LaunchdPlistPath(homeDir string) string {
 	return filepath.Join(homeDir, "Library", "LaunchAgents", "io.github.nhooey.agentelegraph.plist")
 }
 
-// RenderLaunchdPlistWithArgs renders nix/modules/launchd-agent.plist.in with concrete binary, log dir, and extra serve args.
+// RenderLaunchdPlistWithArgs renders nix/modules/launchd-agent.plist.in via encoding/xml and text/template
+// with concrete binary, log dir, and extra serve args.
 func RenderLaunchdPlistWithArgs(binPath, logDir string, extraArgs []string) string {
-	base := strings.ReplaceAll(string(agentelegraph.LaunchdPlistIn), "@AGENTELEGRAPH_BIN@", xmlEscape(binPath))
-	base = strings.ReplaceAll(base, "@LOG_DIR@", xmlEscape(logDir))
-	if len(extraArgs) == 0 {
-		return base
+	programArgs := make([]string, 0, 2+len(extraArgs))
+	programArgs = append(programArgs, binPath, "serve")
+	programArgs = append(programArgs, extraArgs...)
+
+	data := launchdPlistData{
+		ProgramArguments: programArgs,
+		StdoutPath:       filepath.Join(logDir, "agentelegraph.stdout.log"),
+		StderrPath:       filepath.Join(logDir, "agentelegraph.stderr.log"),
 	}
-	var extra strings.Builder
-	for _, arg := range extraArgs {
-		extra.WriteString("\n        <string>")
-		extra.WriteString(xmlEscape(arg))
-		extra.WriteString("</string>")
+	var buf bytes.Buffer
+	if err := launchdPlistTemplate.Execute(&buf, data); err != nil {
+		return ""
 	}
-	return strings.Replace(base, "        <string>serve</string>", "        <string>serve</string>"+extra.String(), 1)
+	return buf.String()
 }

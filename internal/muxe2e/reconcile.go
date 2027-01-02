@@ -419,7 +419,7 @@ func stageLivePeerFiles(cfg *RunConfig, peer DesiredPeerSpec, h harness.Harness,
 		if err := writeFile(filepath.Join(root, "plugin.json"), manifest); err != nil {
 			return err
 		}
-		if err := writeFile(filepath.Join(root, "mcp_config.json"), setup.RenderMCPConfig(mcpTmpl, brokerBin, mcpURL, mode, harness.McpConfigSchemaAntigravity)); err != nil {
+		if err := writeFile(filepath.Join(root, "mcp_config.json"), setup.RenderMCPConfig(mcpTmpl, brokerBin, mcpURL, "", mode, harness.McpConfigSchemaAntigravity)); err != nil {
 			return err
 		}
 		if err := writeFile(filepath.Join(root, "hooks.json"), setup.RenderHooksConfig(hooksTmpl, brokerBin)); err != nil {
@@ -444,7 +444,7 @@ func stageLivePeerFiles(cfg *RunConfig, peer DesiredPeerSpec, h harness.Harness,
 		if err := writeFile(filepath.Join(root, ".claude-plugin", "plugin.json"), manifest); err != nil {
 			return err
 		}
-		if err := writeFile(filepath.Join(root, ".mcp.json"), setup.RenderMCPConfig(mcpTmpl, brokerBin, mcpURL, mode, harness.McpConfigSchemaLegacyClaude)); err != nil {
+		if err := writeFile(filepath.Join(root, ".mcp.json"), setup.RenderMCPConfig(mcpTmpl, brokerBin, mcpURL, "", mode, harness.McpConfigSchemaLegacyClaude)); err != nil {
 			return err
 		}
 		if err := writeFile(filepath.Join(root, "hooks", "hooks.json"), setup.RenderHooksConfig(hooksTmpl, brokerBin)); err != nil {
@@ -472,7 +472,7 @@ func stageLivePeerFiles(cfg *RunConfig, peer DesiredPeerSpec, h harness.Harness,
 		if err := writeFile(filepath.Join(root, "plugin.json"), manifest); err != nil {
 			return err
 		}
-		if err := writeFile(filepath.Join(root, "mcp.json"), setup.RenderMCPConfig(mcpTmpl, brokerBin, mcpURL, mode, harness.McpConfigSchemaAgentPluginsV1)); err != nil {
+		if err := writeFile(filepath.Join(root, "mcp.json"), setup.RenderMCPConfig(mcpTmpl, brokerBin, mcpURL, "", mode, harness.McpConfigSchemaAgentPluginsV1)); err != nil {
 			return err
 		}
 		if err := writeFile(filepath.Join(root, "hooks.json"), setup.RenderHooksConfig(hooksTmpl, brokerBin)); err != nil {

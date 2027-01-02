@@ -10,7 +10,7 @@ import (
 	"github.com/nhooey/agentelegraph/internal/core/alerts"
 	"github.com/nhooey/agentelegraph/internal/core/display"
 	"github.com/nhooey/agentelegraph/internal/core/query"
-	"github.com/nhooey/agentelegraph/internal/hooks"
+	"github.com/nhooey/agentelegraph/internal/workarounds"
 )
 
 type conversationTarget struct {
@@ -43,11 +43,11 @@ func DetectAntigravityHostRuntime(lookup func(string) (string, bool)) string {
 		}
 		return strings.TrimSpace(v)
 	}
-	appData := strings.ToLower(readEnv(hooks.EnvAntigravityAppDataDir))
+	appData := strings.ToLower(readEnv(client.EnvAntigravityAppDataDir))
 	if strings.Contains(appData, "antigravity-cli") {
 		return "cli"
 	}
-	if readEnv(hooks.EnvAntigravityLSVersion) != "" && readEnv("ANTIGRAVITY_IDE_VERSION") == "" && strings.Contains(appData, "cli") {
+	if readEnv(workarounds.EnvAntigravityLSVersion) != "" && readEnv("ANTIGRAVITY_IDE_VERSION") == "" && strings.Contains(appData, "cli") {
 		return "cli"
 	}
 	return ""
@@ -55,7 +55,7 @@ func DetectAntigravityHostRuntime(lookup func(string) (string, bool)) string {
 
 func loadAntigravitySessionMappings(stateDir string) map[string]conversationTarget {
 	mappings := make(map[string]conversationTarget)
-	for _, scanned := range client.ScanLockedJSONDir[hooks.AntigravityConversationState](stateDir) {
+	for _, scanned := range client.ScanLockedJSONDir[client.AntigravityConversationState](stateDir) {
 		state := scanned.Value
 		sid, ok1 := client.NonEmptyTrimmedPtr(state.SessionID)
 		sec, ok2 := client.NonEmptyTrimmedPtr(state.SessionSecret)

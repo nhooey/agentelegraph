@@ -10,10 +10,10 @@ import (
 	"github.com/nhooey/agentelegraph/internal/core/harness"
 )
 
-// PlanSetupFromDisk reads existing JSON config files for selected merge targets, then delegates to PlanSetup.
+// PlanSetupFromDisk reads existing config files for selected merge targets, then delegates to PlanSetup.
 func PlanSetupFromDisk(input SetupPlanInput) ([]PlannedFile, error) {
 	existing := map[string]string{}
-	for _, c := range input.Clients {
+	for _, c := range DeduplicateClients(input.Clients) {
 		targetPath, ok := c.MergeTargetPath(input.HomeDir, input.XDGConfigHome)
 		if !ok {
 			continue
@@ -88,23 +88,23 @@ func checkNotNixManaged(path string) error {
 // DetectInstalledClients detects CLI harnesses on PATH and desktop JSON clients whose config dir exists.
 func DetectInstalledClients(pathEnv, homeDir, xdgConfigHome string) []ClientKind {
 	var detected []ClientKind
-	for _, c := range []ClientKind{ClientAgy, ClientClaude, ClientCodex, ClientGrok, ClientOpenCode} {
-		h, ok := c.Harness()
-		if !ok {
+	for i := range setupClientRegistry {
+		reg := &setupClientRegistry[i]
+		if reg.Harness != "" {
+			adapter, found := harness.Lookup(reg.Harness)
+			if !found {
+				continue
+			}
+			if findExecutableOnPath(adapter.BinaryName, pathEnv) {
+				detected = append(detected, reg.Client)
+			}
 			continue
 		}
-		adapter, found := harness.Lookup(h)
-		if !found {
-			continue
-		}
-		if findExecutableOnPath(adapter.BinaryName, pathEnv) {
-			detected = append(detected, c)
-		}
-	}
-	for _, spec := range desktopJSONClients {
-		dir := spec.ResolveConfigDir(homeDir, xdgConfigHome)
-		if info, err := os.Stat(dir); err == nil && info.IsDir() {
-			detected = append(detected, spec.Client)
+		if reg.DesktopSpec != nil {
+			dir := reg.DesktopSpec.ResolveConfigDir(homeDir, xdgConfigHome)
+			if info, err := os.Stat(dir); err == nil && info.IsDir() {
+				detected = append(detected, reg.Client)
+			}
 		}
 	}
 	return detected

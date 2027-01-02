@@ -1,24 +1,37 @@
 ---
-state: approved
+state: implemented
 needs:
   - mcp-proxy-and-pty-launch-reliability
 touches:
   - internal/core/shell.go
+  - internal/core/shell_test.go
+  - internal/client/antigravity_state.go
   - internal/client/state_store.go
   - internal/client/credentials.go
   - internal/client/client_test.go
+  - internal/hooks/hooks.go
+  - internal/hooks/antigravity.go
   - internal/hooks/antigravity_invocation.go
   - internal/hooks/antigravity_lifecycle.go
   - internal/hooks/antigravity_state.go
   - internal/hooks/timing.go
   - internal/hooks/claude.go
   - internal/hooks/hooks_test.go
+  - internal/hooks/specs_envelopes_test.go
   - internal/launch/pty_cancel.go
   - internal/launch/pty_runner.go
   - internal/launch/pty_test.go
   - internal/launch/launch.go
+  - internal/pushbridge/targets.go
+  - internal/pushbridge/bridge_test.go
   - internal/cli/hook_cmds.go
   - internal/cli/config_cmds.go
+  - internal/cli/launch_cmd.go
+  - internal/cli/push_bridge_cmd.go
+  - internal/cli/session_title_cmd.go
+  - internal/cli/cli_test.go
+  - internal/cli/cli_launch_bridge_test.go
+  - internal/muxe2e/reconcile.go
   - internal/setup/
   - nix/modules/launchd-agent.plist.in
 observed-commit: d4dd0e8
@@ -33,8 +46,8 @@ Additionally, `hooks/claude.go` duplicates `claude-post-register` and `claude-po
 
 ## Desired state
 
-- `FindCredentialAcrossDirsBySessionID` selects the freshest credential by `UpdatedAtMs`, and `internal/client/` owns canonical surface-path normalization plus file-locked surface/conversation state RMW (reusing `client.ReadLockedJSON`/`UpdateLockedJSON`), eliminating `internal/launch`'s import of `internal/hooks` across `pty_cancel.go`, `pty_runner.go`, and `pty_test.go`.
-- `internal/hooks/timing.go` preserves fresh records under negative clock skew, `antigravity_invocation.go` retains `AppDataDir` and loads effective configuration once per hook invocation, `hooks/antigravity_*.go` and `cli/hook_cmds.go` call `internal/workarounds` instead of duplicating `ParseSemverTriple`/`IsUserMarkdownSafe`/`DetectAgyVersionFromEnv`, `claude-post-register` and `claude-post-wait-for-message` share one handler, retired `grok-pre-register`/`grok-post-register` CLI aliases are absent, and `internal/core/shell.go` provides one canonical `core.ShellQuote` used by `internal/launch`, `internal/setup`, and `internal/cli/config_cmds.go`.
+- `FindCredentialAcrossDirsBySessionID` selects the freshest credential by `UpdatedAtMs`, and `internal/client/` owns canonical surface-path normalization plus file-locked surface/conversation state RMW (reusing `client.ReadLockedJSON`/`UpdateLockedJSON`), eliminating `internal/launch` and `internal/pushbridge` imports of `internal/hooks`.
+- `internal/hooks/timing.go` preserves fresh records under negative clock skew, `antigravity_invocation.go` retains `AppDataDir` with one config load per hook invocation and skips register pre-registration on `SYSTEM_MESSAGE` wakeups or duplicate `USER_INPUT` `step_index` entries while draining queued display cards, `hooks/antigravity_*.go` and `cli/hook_cmds.go` call `internal/workarounds` instead of duplicating version helpers, `claude-post-register` and `claude-post-wait-for-message` share one handler, retired `grok-pre-register`/`grok-post-register` CLI aliases are absent, and `internal/core/shell.go` provides one canonical `core.ShellQuote` used by `internal/launch`, `internal/setup`, and `internal/cli/config_cmds.go`.
 - `internal/setup/` preserves user comments and formatting in `~/.grok/config.toml` via `pelletier/go-toml/v2/unstable.Parser` byte ranges (per [Preserve TOML comments via go-toml unstable parser byte ranges](../_1-decisions.md#preserve-toml-comments-via-go-toml-unstable-parser-byte-ranges)), forwards `--config` and endpoint flags in `RenderMCPConfig` and `RenderSidecarConfig`, deduplicates `--clients`, consolidates client registration tables, and renders XML-escaped `launchd` plists via `encoding/xml` and `text/template`.
 
 ### Check

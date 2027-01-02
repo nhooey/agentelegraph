@@ -8,11 +8,13 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/nhooey/agentelegraph/internal/broker"
 	"github.com/nhooey/agentelegraph/internal/client"
 	"github.com/nhooey/agentelegraph/internal/config"
 	"github.com/nhooey/agentelegraph/internal/core"
 	"github.com/nhooey/agentelegraph/internal/core/display"
 	"github.com/nhooey/agentelegraph/internal/core/harness"
+	"github.com/nhooey/agentelegraph/internal/workarounds"
 )
 
 // --- 1. Antigravity PostInvocation ---
@@ -68,7 +70,7 @@ func HandleAntigravityPostInvocation(rawJSON, stateDir, envConvID, agyVersion st
 	if !ok {
 		return map[string]any{}
 	}
-	if IsUserMarkdownSafe(agyVersion) {
+	if workarounds.IsUserMarkdownSafe(agyVersion) {
 		return FormatUserMarkdownInjectSteps(cards)
 	}
 	return FormatPlainDisplayInjectSteps(cards)
@@ -85,16 +87,16 @@ type AntigravityPromptSubmitEnv struct {
 	ConversationID    string
 	StateDir          string
 	TimingDir         string
-	SurfaceKey        *SurfaceKey
+	SurfaceKey        *client.SurfaceKey
 	Cwd               string
 	BrokerBaseURL     string
 	AllowTerminate    bool
+	DisplayFormat     *display.DisplayFormat
 	AgyVersion        string
 	AppDataDir        string
 }
 
-// AntigravityPromptSubmitEnvFromEnv reads runtime env, XDG dirs, and effective config for PreInvocation.
-func AntigravityPromptSubmitEnvFromEnv() AntigravityPromptSubmitEnv {
+func antigravityPromptSubmitEnvWithLoader(loadCfg func() (*config.EffectiveConfig, bool)) AntigravityPromptSubmitEnv {
 	var launchMode *core.RegisterMode
 	if raw := client.ReadNonEmptyEnv(client.EnvLaunchMode); raw != "" {
 		if m, err := core.ParseRegisterMode(raw); err == nil {
@@ -102,25 +104,36 @@ func AntigravityPromptSubmitEnvFromEnv() AntigravityPromptSubmitEnv {
 		}
 	}
 	allowTerminate := false
-	if eff, err := config.LoadFromEnvironment(nil, config.FlagOverrides{}); err == nil {
+	brokerBaseURL := ""
+	fmtCfg := display.DefaultDisplayFormat()
+	if eff, ok := loadCfg(); ok && eff != nil {
 		allowTerminate = eff.Config.Hooks.AntigravityPreInvocationTerminate
+		brokerBaseURL = BrokerBaseURLFromConfig(eff.Config)
+		fmtCfg = broker.DisplayFormatFromConfig(eff.Config.Display)
 	}
 	cwd, _ := os.Getwd()
+	agyVersion, _ := workarounds.DetectAgyVersionFromEnv()
 	return AntigravityPromptSubmitEnv{
 		LaunchMode:        launchMode,
 		LaunchResumeToken: client.ReadNonEmptyEnv(EnvLaunchResumeToken),
 		LSAddress:         client.ReadNonEmptyEnv(harness.EnvAntigravityLSAddress),
 		CSRFToken:         client.ReadNonEmptyEnv("ANTIGRAVITY_CSRF_TOKEN"),
 		ConversationID:    client.ReadNonEmptyEnv(harness.EnvAntigravityConversationID),
-		StateDir:          DefaultAntigravityStateDir(),
+		StateDir:          client.DefaultAntigravityStateDir(),
 		TimingDir:         DefaultRegisterTimingDir(),
-		SurfaceKey:        ResolveSurfaceKeyFromEnv(),
+		SurfaceKey:        client.ResolveSurfaceKeyFromEnv(),
 		Cwd:               cwd,
-		BrokerBaseURL:     ResolveBrokerBaseURLFromConfig(),
+		BrokerBaseURL:     brokerBaseURL,
 		AllowTerminate:    allowTerminate,
-		AgyVersion:        DetectAgyVersionFromEnv(),
-		AppDataDir:        client.ReadNonEmptyEnv(EnvAntigravityAppDataDir),
+		DisplayFormat:     &fmtCfg,
+		AgyVersion:        agyVersion,
+		AppDataDir:        client.ReadNonEmptyEnv(client.EnvAntigravityAppDataDir),
 	}
+}
+
+// AntigravityPromptSubmitEnvFromEnv reads runtime env, XDG dirs, and effective config once for PreInvocation.
+func AntigravityPromptSubmitEnvFromEnv() AntigravityPromptSubmitEnv {
+	return antigravityPromptSubmitEnvWithLoader(LoadEffectiveConfigOrDefaults)
 }
 
 // AntigravityPromptSubmitOutcome is returned by HandleAntigravityPromptSubmit.
@@ -167,6 +180,13 @@ func prependPendingDisplayStep(hookOutput map[string]any, pendingCards string, u
 	return FormatPlainDisplayInjectSteps(pendingCards)
 }
 
+func resolveHookDisplayFormat(explicit *display.DisplayFormat) display.DisplayFormat {
+	if explicit != nil {
+		return *explicit
+	}
+	return display.DefaultDisplayFormat()
+}
+
 // HandleAntigravityPromptSubmit handles an Antigravity PreInvocation hook payload.
 func HandleAntigravityPromptSubmit(
 	ctx context.Context,
@@ -190,14 +210,31 @@ func HandleAntigravityPromptSubmit(
 		convID, _ = client.NonEmptyTrimmed(env.ConversationID)
 	}
 
-	userMarkdownSafe := IsUserMarkdownSafe(env.AgyVersion)
+	userMarkdownSafe := workarounds.IsUserMarkdownSafe(env.AgyVersion)
+	fmtCfg := resolveHookDisplayFormat(env.DisplayFormat)
+
 	var pendingCards string
 	if env.StateDir != "" && convID != "" {
 		pendingCards, _ = DrainDisplayCards(env.StateDir, convID)
 	}
-	var cachedState *AntigravityConversationState
+	var cachedState *client.AntigravityConversationState
 	if env.StateDir != "" && convID != "" {
-		cachedState, _ = LoadConversationState(env.StateDir, convID)
+		cachedState, _ = client.LoadConversationState(env.StateDir, convID)
+	}
+
+	tp := payload.TranscriptPath
+	if tp == "" {
+		tp = payload.TranscriptPathAlt
+	}
+	var trigger agyTranscriptTrigger
+	var hasTrigger bool
+	if cleanTP, ok := client.NonEmptyTrimmed(tp); ok {
+		trigger, hasTrigger = readLatestAgyTranscriptTrigger(cleanTP)
+	}
+	if hasTrigger && trigger.Kind == agyTriggerSystemMessage {
+		return AntigravityPromptSubmitOutcome{
+			HookOutput: prependPendingDisplayStep(map[string]any{}, pendingCards, userMarkdownSafe),
+		}
 	}
 
 	promptText := payload.LastUserInput
@@ -211,6 +248,10 @@ func HandleAntigravityPromptSubmit(
 	matched, matchedViaPrompt := ParseRegisterPrompt(promptText)
 	resumeTok, hasResumeTok := client.NonEmptyTrimmed(env.LaunchResumeToken)
 	if !matchedViaPrompt {
+		if strings.TrimSpace(promptText) != "" && env.StateDir != "" && convID != "" &&
+			cachedState != nil && (cachedState.LastPromptHash != nil || cachedState.LastPromptAtMs != nil) {
+			ClearPreInvocationPromptDedupe(env.StateDir, convID, nowMs)
+		}
 		resumeUnused := hasResumeTok && cachedState != nil &&
 			(cachedState.LastResumeToken == nil || *cachedState.LastResumeToken != resumeTok) &&
 			(cachedState.Title != nil || cachedState.SessionID != nil)
@@ -223,14 +264,20 @@ func HandleAntigravityPromptSubmit(
 	}
 
 	if matchedViaPrompt && env.StateDir != "" && convID != "" {
-		if IsDuplicatePreInvocationAndRecord(env.StateDir, convID, promptText, nowMs) {
+		var duplicate bool
+		if hasTrigger && trigger.Kind == agyTriggerUserInput && trigger.HasStepIndex {
+			duplicate = isDuplicatePreInvocationUserStepAndRecord(env.StateDir, convID, trigger.StepIndex, promptText, env.AppDataDir, nowMs)
+		} else {
+			duplicate = isDuplicatePreInvocationAndRecordWithAppData(env.StateDir, convID, promptText, env.AppDataDir, nowMs)
+		}
+		if duplicate {
 			return AntigravityPromptSubmitOutcome{
 				HookOutput: prependPendingDisplayStep(map[string]any{}, pendingCards, userMarkdownSafe),
 			}
 		}
 	}
 	if env.StateDir != "" && convID != "" && hasResumeTok {
-		_, _ = RecordResumeTokenHandled(env.StateDir, convID, resumeTok, nowMs)
+		_, _ = client.RecordResumeTokenHandled(env.StateDir, convID, resumeTok, nowMs)
 	}
 
 	ws, _ := client.NonEmptyTrimmed(payload.Cwd)
@@ -308,45 +355,40 @@ func HandleAntigravityPromptSubmit(
 		}
 	}
 	if titleSynced && env.StateDir != "" && convID != "" && resolvedName != "" {
-		_, _ = RecordConversationTitle(env.StateDir, convID, resolvedName, nowMs)
+		_, _ = client.UpdateConversationState(env.StateDir, convID, client.ConversationStateUpdate{
+			Title:      resolvedName,
+			AppDataDir: env.AppDataDir,
+		}, nowMs)
 	}
 	if env.StateDir != "" && env.SurfaceKey != nil && convID != "" && ws != "" {
-		_, _ = RecordSurfaceConversationState(env.StateDir, *env.SurfaceKey, ws, convID, resolvedName, nowMs)
+		_, _ = client.RecordSurfaceConversationState(env.StateDir, *env.SurfaceKey, ws, convID, resolvedName, nowMs)
 	}
 
 	effMode := matched.Mode
 	if effMode == nil {
 		effMode = env.LaunchMode
 	}
-	tp := payload.TranscriptPath
-	if tp == "" {
-		tp = payload.TranscriptPathAlt
-	}
 
 	if env.BrokerBaseURL != "" && resolvedName != "" && ws != "" {
 		if reg := attemptAgyHTTPPreRegister(ctx, env.BrokerBaseURL, resolvedName, ws, effMode, cachedState, convID, env.SurfaceKey, tp); reg != nil {
 			confirmedSID := reg.Session.SessionID.String()
 			if env.StateDir != "" && convID != "" {
-				if matched.SessionID != "" && !titleSynced {
-					_, _ = RecordRegistrationCredentialsClearingStaleTitle(env.StateDir, convID, confirmedSID, reg.SessionSecret, string(reg.Mode), nowMs)
-				} else {
-					_, _ = UpdateConversationState(env.StateDir, convID, ConversationStateUpdate{
-						SessionID:     confirmedSID,
-						SessionSecret: reg.SessionSecret,
-						Mode:          string(reg.Mode),
-						AppDataDir:    env.AppDataDir,
-					}, nowMs)
-				}
+				_, _ = client.UpdateConversationState(env.StateDir, convID, client.ConversationStateUpdate{
+					SessionID:       confirmedSID,
+					SessionSecret:   reg.SessionSecret,
+					Mode:            string(reg.Mode),
+					AppDataDir:      env.AppDataDir,
+					ClearStaleTitle: matched.SessionID != "" && !titleSynced,
+				}, nowMs)
 			}
 			if env.StateDir != "" && env.SurfaceKey != nil && convID != "" {
-				_, _ = RecordSurfaceConversationState(env.StateDir, *env.SurfaceKey, ws, convID, confirmedSID, nowMs)
+				_, _ = client.RecordSurfaceConversationState(env.StateDir, *env.SurfaceKey, ws, convID, confirmedSID, nowMs)
 			}
 			terminated := env.AllowTerminate &&
 				(reg.Mode == core.RegisterModeOnDemand || reg.Mode == core.RegisterModeSendOnly) &&
 				userMarkdownSafe
 			var baseOut map[string]any
 			if terminated {
-				fmtCfg := EffectiveDisplayFormat()
 				card := display.BuildRegistrationCard(confirmedSID, reg.Mode, reg.DurationMs, fmtCfg)
 				md := display.RenderCard(card, display.CardRenderContext{Fmt: fmtCfg, Target: display.MarkdownTarget()})
 				baseOut = map[string]any{
@@ -354,7 +396,7 @@ func HandleAntigravityPromptSubmit(
 					"injectSteps":         []any{FormatUserMarkdownStep(md)},
 				}
 			} else {
-				baseOut = formatAgyPreRegisteredInjectSteps(reg, titleSynced, userMarkdownSafe)
+				baseOut = formatAgyPreRegisteredInjectSteps(reg, titleSynced, userMarkdownSafe, fmtCfg)
 			}
 			return AntigravityPromptSubmitOutcome{
 				MuxTitle:      confirmedSID,

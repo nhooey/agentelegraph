@@ -215,11 +215,17 @@ func TestEmittedHookEnvelopesValidateStrictlyAgainstHarnessSpecsSchemas(t *testi
 		}
 		assertEnvelopeMatchesSchema(t, "hook-additional-context.schema.json", psOut.HookOutput)
 
-		waitOut := EvaluateClaudePostWaitForMessage(
+		defaultFmt := display.DefaultDisplayFormat()
+		waitOutcome := EvaluateClaudePostToolUse(
 			`{"tool_name":"mcp__agentelegraph__wait","tool_response":{"timed_out":false,"messages":[{"id":1,"from_session":"peer","body":"hello"}]}}`,
-			display.DefaultDisplayFormat(),
+			ClaudePostToolDisplay,
+			ClaudeHookEnv{},
+			&defaultFmt,
 		)
-		assertEnvelopeMatchesSchema(t, "hook-system-message.schema.json", waitOut)
+		if waitOutcome == nil {
+			t.Fatal("expected non-nil wait outcome")
+		}
+		assertEnvelopeMatchesSchema(t, "hook-system-message.schema.json", waitOutcome.HookOutput)
 	})
 
 	t.Run("codex_hook_specific", func(t *testing.T) {

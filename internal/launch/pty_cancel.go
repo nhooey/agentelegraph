@@ -7,7 +7,6 @@ import (
 	"github.com/nhooey/agentelegraph/internal/client"
 	"github.com/nhooey/agentelegraph/internal/core"
 	"github.com/nhooey/agentelegraph/internal/core/harness"
-	"github.com/nhooey/agentelegraph/internal/hooks"
 )
 
 const (
@@ -45,7 +44,7 @@ func ResolveCancelCredentials(ctx PtyCancelContext, conversationID, stateDir str
 	if conversationID != "" && stateDir != "" {
 		var resolvedID core.SessionId
 		var hasID bool
-		if st, ok := hooks.LoadConversationState(stateDir, conversationID); ok && st != nil {
+		if st, ok := client.LoadConversationState(stateDir, conversationID); ok && st != nil {
 			if sidStr, ok := client.NonEmptyTrimmedPtr(st.SessionID); ok {
 				if parsed, err := core.ParseSessionId(sidStr); err == nil {
 					resolvedID = parsed
@@ -88,7 +87,7 @@ func ResolveCancelCredentials(ctx PtyCancelContext, conversationID, stateDir str
 
 // CancelAgySessionWaiters cancels the parked wait listener for the launched agy session.
 func CancelAgySessionWaiters(ctx context.Context, cancelCtx PtyCancelContext, conversationID string) int {
-	return CancelAgySessionWaitersWithStateDir(ctx, cancelCtx, conversationID, hooks.DefaultAntigravityStateDir())
+	return CancelAgySessionWaitersWithStateDir(ctx, cancelCtx, conversationID, client.DefaultAntigravityStateDir())
 }
 
 // CancelAgySessionWaitersWithStateDir cancels the parked wait listener using an explicit stateDir.
@@ -112,7 +111,7 @@ func CancelAgySessionWaitersWithStateDir(ctx context.Context, cancelCtx PtyCance
 func RecordPtyExitSurfaceMappingWithStateDir(
 	cancelCtx PtyCancelContext,
 	conversationID string,
-	surfaceKey *hooks.SurfaceKey,
+	surfaceKey *client.SurfaceKey,
 	stateDir string,
 	nowMs int64,
 ) bool {
@@ -120,14 +119,14 @@ func RecordPtyExitSurfaceMappingWithStateDir(
 		return false
 	}
 	resolvedSID := cancelCtx.SessionName
-	if st, ok := hooks.LoadConversationState(stateDir, conversationID); ok && st != nil {
+	if st, ok := client.LoadConversationState(stateDir, conversationID); ok && st != nil {
 		if sid, ok := client.NonEmptyTrimmedPtr(st.SessionID); ok {
 			resolvedSID = sid
 		} else if title, ok := client.NonEmptyTrimmedPtr(st.Title); ok {
 			resolvedSID = title
 		}
 	}
-	rec, err := hooks.RecordSurfaceConversationState(
+	rec, err := client.RecordSurfaceConversationState(
 		stateDir,
 		*surfaceKey,
 		cancelCtx.Workspace,

@@ -202,7 +202,7 @@ func (p agyPreToolUsePayload) toolInput() any {
 	return p.ToolInputAlt
 }
 
-func matchingAgyCachedSecret(effectiveSID string, cached *AntigravityConversationState) string {
+func matchingAgyCachedSecret(effectiveSID string, cached *client.AntigravityConversationState) string {
 	sid, ok := client.NonEmptyTrimmed(effectiveSID)
 	if !ok || cached == nil {
 		return ""
@@ -259,9 +259,9 @@ func EvaluateAntigravityPreRegister(
 		convID, _ = client.NonEmptyTrimmed(hookCtx.ConversationID)
 	}
 
-	var cached *AntigravityConversationState
+	var cached *client.AntigravityConversationState
 	if stateDir != "" && convID != "" {
-		cached, _ = LoadConversationState(stateDir, convID)
+		cached, _ = client.LoadConversationState(stateDir, convID)
 	}
 	resolvedWS := payload.workspace(hookCtx.Workspace)
 	extracted, ok := extractAgyBrokerToolCall(payload.toolCall(), payload.toolName(), payload.toolInput(), payload.Arguments)
@@ -350,7 +350,10 @@ func EvaluateAntigravityPreRegister(
 					if targetConv == "" {
 						targetConv = convEnv.ConversationID
 					}
-					_, _ = RecordConversationTitle(stateDir, targetConv, requested, nowMs)
+					_, _ = client.UpdateConversationState(stateDir, targetConv, client.ConversationStateUpdate{
+						Title:      requested,
+						AppDataDir: client.ReadNonEmptyEnv(client.EnvAntigravityAppDataDir),
+					}, nowMs)
 				}
 			}
 		} else if liveTitle == "" {
@@ -370,7 +373,10 @@ func EvaluateAntigravityPreRegister(
 				if targetConv == "" {
 					targetConv = convEnv.ConversationID
 				}
-				_, _ = RecordConversationTitle(stateDir, targetConv, liveTitle, nowMs)
+				_, _ = client.UpdateConversationState(stateDir, targetConv, client.ConversationStateUpdate{
+					Title:      liveTitle,
+					AppDataDir: client.ReadNonEmptyEnv(client.EnvAntigravityAppDataDir),
+				}, nowMs)
 			}
 		}
 	} else if cachedTitle != "" {
@@ -445,7 +451,7 @@ func EvaluateAntigravityPostRegister(
 	rawJSON string,
 	stateDir string,
 	fallbackConvID string,
-	surfaceKey *SurfaceKey,
+	surfaceKey *client.SurfaceKey,
 	fallbackCwd string,
 	nowMs int64,
 ) *AntigravityPostRegisterOutcome {
@@ -511,9 +517,9 @@ func EvaluateAntigravityPostRegister(
 	if convID == "" {
 		convID, _ = client.NonEmptyTrimmed(fallbackConvID)
 	}
-	var cachedState *AntigravityConversationState
+	var cachedState *client.AntigravityConversationState
 	if stateDir != "" && convID != "" {
-		cachedState, _ = LoadConversationState(stateDir, convID)
+		cachedState, _ = client.LoadConversationState(stateDir, convID)
 	}
 
 	// Resolve registered session ID.
@@ -556,11 +562,11 @@ func EvaluateAntigravityPostRegister(
 
 	cached := false
 	if stateDir != "" && convID != "" {
-		if st, err := UpdateConversationState(stateDir, convID, ConversationStateUpdate{
+		if st, err := client.UpdateConversationState(stateDir, convID, client.ConversationStateUpdate{
 			SessionID:     registeredID,
 			SessionSecret: sessionSecret,
 			Mode:          mode,
-			AppDataDir:    client.ReadNonEmptyEnv(EnvAntigravityAppDataDir),
+			AppDataDir:    client.ReadNonEmptyEnv(client.EnvAntigravityAppDataDir),
 		}, nowMs); err == nil && st != nil {
 			cached = true
 		}
@@ -584,7 +590,7 @@ func EvaluateAntigravityPostRegister(
 		effectiveCwd = fallbackCwd
 	}
 	if stateDir != "" && surfaceKey != nil && effectiveCwd != "" && convID != "" {
-		_, _ = RecordSurfaceConversationState(stateDir, *surfaceKey, effectiveCwd, convID, registeredID, nowMs)
+		_, _ = client.RecordSurfaceConversationState(stateDir, *surfaceKey, effectiveCwd, convID, registeredID, nowMs)
 	}
 
 	return &AntigravityPostRegisterOutcome{

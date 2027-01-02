@@ -167,3 +167,180 @@ func TestResolveCredentialsNeverLeaksAmbientSecretToOtherPeer(t *testing.T) {
 		t.Fatalf("leaked ambient secret onto other-peer: %+v", other)
 	}
 }
+
+func TestFindCredentialAcrossDirsSelectsNewestUpdatedAtMs(t *testing.T) {
+	dir := t.TempDir()
+	claudeDir := filepath.Join(dir, "secrets")
+	codexDir := filepath.Join(dir, "codex")
+	grokDir := filepath.Join(dir, "grok")
+
+	// Earlier directory has an older timestamp; later directory has a fresher timestamp.
+	if _, err := SaveCredentialInDir(claudeDir, harness.HarnessClaudeCode, "c1", CredentialUpdate{
+		SessionID:     "shared-peer",
+		SessionSecret: "sec-old",
+		Mode:          "listen",
+	}, 1_000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SaveCredentialInDir(codexDir, harness.HarnessCodex, "x1", CredentialUpdate{
+		SessionID:     "shared-peer",
+		SessionSecret: "sec-newest",
+		Mode:          "listen",
+	}, 5_000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SaveCredentialInDir(grokDir, harness.HarnessGrok, "g1", CredentialUpdate{
+		SessionID:     "shared-peer",
+		SessionSecret: "sec-mid",
+		Mode:          "listen",
+	}, 3_000); err != nil {
+		t.Fatal(err)
+	}
+
+	dirs := []HarnessDir{
+		{Harness: harness.HarnessClaudeCode, Dir: claudeDir},
+		{Harness: harness.HarnessCodex, Dir: codexDir},
+		{Harness: harness.HarnessGrok, Dir: grokDir},
+	}
+	rec, found := FindCredentialAcrossDirsBySessionID(dirs, "shared-peer")
+	if !found || rec == nil || rec.SessionSecret == nil || *rec.SessionSecret != "sec-newest" {
+		t.Fatalf("expected freshest credential sec-newest, got %+v (found=%v)", rec, found)
+	}
+
+	// Exact UpdatedAtMs tie preserves directory priority order.
+	if _, err := SaveCredentialInDir(claudeDir, harness.HarnessClaudeCode, "c1", CredentialUpdate{
+		SessionID:     "shared-peer",
+		SessionSecret: "sec-tie-claude",
+		Mode:          "listen",
+	}, 5_000); err != nil {
+		t.Fatal(err)
+	}
+	recTie, found := FindCredentialAcrossDirsBySessionID(dirs, "shared-peer")
+	if !found || recTie == nil || recTie.SessionSecret == nil || *recTie.SessionSecret != "sec-tie-claude" {
+		t.Fatalf("expected earlier dir to win exact timestamp tie, got %+v (found=%v)", recTie, found)
+	}
+}
+
+func TestSurfaceStateConcurrentLockedRMWAndCanonicalPath(t *testing.T) {
+	dir := t.TempDir()
+	stateDir := filepath.Join(dir, "antigravity")
+	realWS := filepath.Join(dir, "real-ws")
+	if err := os.MkdirAll(realWS, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkWS := filepath.Join(dir, "link-ws")
+	if err := os.Symlink(realWS, linkWS); err != nil {
+		t.Fatal(err)
+	}
+
+	key := SurfaceKey{TmuxPane: "%12"}
+	if _, err := RecordSurfaceConversationState(stateDir, key, linkWS, "conv-surf-1", "agy-worker", 1_000); err != nil {
+		t.Fatalf("RecordSurfaceConversationState: %v", err)
+	}
+	if _, err := RecordRegistrationCredentials(stateDir, "conv-surf-1", "agy-worker", "sec-surf-1", 1_000); err != nil {
+		t.Fatalf("RecordRegistrationCredentials: %v", err)
+	}
+
+	// Canonical symlink resolution matches ResolveCredentialsWith via realWS and linkWS.
+	for _, ws := range []string{realWS, linkWS} {
+		loaded, ok := LoadSurfaceConversationState(stateDir, key, ws)
+		if !ok || loaded == nil || loaded.ConversationID != "conv-surf-1" || loaded.SessionID == nil || *loaded.SessionID != "agy-worker" {
+			t.Fatalf("LoadSurfaceConversationState(%q) = %+v (ok=%v)", ws, loaded, ok)
+		}
+		creds := ResolveCredentialsWith("", "", CredentialResolutionContext{
+			HarnessStateDirs: map[harness.Harness]string{harness.HarnessAntigravity: stateDir},
+			Cwd:              ws,
+		}, func(k string) (string, bool) {
+			if k == EnvTmuxPane {
+				return "%12", true
+			}
+			return "", false
+		})
+		if creds.SessionID != "agy-worker" || creds.SessionSecret != "sec-surf-1" {
+			t.Fatalf("ResolveCredentialsWith(%q) = %+v, want agy-worker/sec-surf-1", ws, creds)
+		}
+	}
+
+	// Relative paths (".", relative symlink, relative dir) canonicalize identically to absolute paths.
+	wantCanonical, ok := CanonicalizeWorkspacePath(realWS)
+	if !ok || !filepath.IsAbs(wantCanonical) {
+		t.Fatalf("CanonicalizeWorkspacePath(%q) = (%q, %v), want absolute path", realWS, wantCanonical, ok)
+	}
+	t.Run("relative_dot_and_relative_symlink", func(t *testing.T) {
+		t.Chdir(realWS)
+		if got, ok := CanonicalizeWorkspacePath("."); !ok || got != wantCanonical {
+			t.Fatalf("CanonicalizeWorkspacePath(\".\") = (%q, %v), want %q", got, ok, wantCanonical)
+		}
+		if loaded, ok := LoadSurfaceConversationState(stateDir, key, "."); !ok || loaded == nil || loaded.ConversationID != "conv-surf-1" {
+			t.Fatalf("LoadSurfaceConversationState(\".\") = %+v (ok=%v)", loaded, ok)
+		}
+		t.Chdir(dir)
+		for _, rel := range []string{"real-ws", "link-ws"} {
+			if got, ok := CanonicalizeWorkspacePath(rel); !ok || got != wantCanonical {
+				t.Fatalf("CanonicalizeWorkspacePath(%q) = (%q, %v), want %q", rel, got, ok, wantCanonical)
+			}
+			if loaded, ok := LoadSurfaceConversationState(stateDir, key, rel); !ok || loaded == nil || loaded.ConversationID != "conv-surf-1" {
+				t.Fatalf("LoadSurfaceConversationState(%q) = %+v (ok=%v)", rel, loaded, ok)
+			}
+		}
+	})
+
+	// Concurrent RMW under -race preserves SessionID when empty-sessionID updates interleave.
+	const goroutines = 6
+	const iters = 20
+	var wg sync.WaitGroup
+	wg.Add(goroutines)
+	for g := range goroutines {
+		go func(id int) {
+			defer wg.Done()
+			for i := range iters {
+				sid := ""
+				if id%2 == 0 {
+					sid = "agy-worker"
+				}
+				if _, err := RecordSurfaceConversationState(stateDir, key, realWS, "conv-surf-1", sid, int64(2_000+i)); err != nil {
+					t.Errorf("concurrent RecordSurfaceConversationState: %v", err)
+				}
+				if loaded, ok := LoadSurfaceConversationState(stateDir, key, realWS); !ok || loaded == nil || loaded.SessionID == nil || *loaded.SessionID != "agy-worker" {
+					t.Errorf("concurrent LoadSurfaceConversationState lost session_id: %+v (ok=%v)", loaded, ok)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func TestConversationStatePreservesAppDataDirAndStepIndex(t *testing.T) {
+	dir := t.TempDir()
+	step := int64(4)
+	if _, err := UpdateLockedJSON(dir, "conv-preserve", func(_ *AntigravityConversationState) *AntigravityConversationState {
+		st := MergeConversationState(nil, "conv-preserve", ConversationStateUpdate{
+			Title:      "old-title",
+			AppDataDir: "/tmp/agy-app-data",
+		}, 1_000)
+		st.LastHandledUserStepIndex = &step
+		return st
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	updated, err := RecordRegistrationCredentialsClearingStaleTitle(dir, "conv-preserve", "new-sid", "sec-new", "listen", "", 2_000)
+	if err != nil || updated == nil {
+		t.Fatalf("RecordRegistrationCredentialsClearingStaleTitle: %v", err)
+	}
+	if updated.Title != nil {
+		t.Fatalf("expected stale title to be cleared, got %q", *updated.Title)
+	}
+	if updated.AppDataDir == nil || *updated.AppDataDir != "/tmp/agy-app-data" {
+		t.Fatalf("expected AppDataDir to be preserved, got %+v", updated.AppDataDir)
+	}
+	if updated.LastHandledUserStepIndex == nil || *updated.LastHandledUserStepIndex != 4 {
+		t.Fatalf("expected LastHandledUserStepIndex=4 to be preserved, got %+v", updated.LastHandledUserStepIndex)
+	}
+
+	// Clearing stale title while providing a fresh AppDataDir records it when state is new.
+	fresh, err := RecordRegistrationCredentialsClearingStaleTitle(dir, "conv-fresh", "fresh-sid", "sec-fresh", "on-demand", "/tmp/agy-fresh", 3_000)
+	if err != nil || fresh == nil || fresh.AppDataDir == nil || *fresh.AppDataDir != "/tmp/agy-fresh" {
+		t.Fatalf("expected fresh AppDataDir to be saved, got %+v (err=%v)", fresh, err)
+	}
+}
