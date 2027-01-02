@@ -6,8 +6,9 @@
     <string>io.github.nhooey.agentelegraph</string>
     <key>ProgramArguments</key>
     <array>
-        <string>@AGENTELEGRAPH_BIN@</string>
-        <string>serve</string>
+{{- range .ProgramArguments}}
+        <string>{{xmlEscape .}}</string>
+{{- end}}
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -17,8 +18,8 @@
         <false/>
     </dict>
     <key>StandardOutPath</key>
-    <string>@LOG_DIR@/agentelegraph.stdout.log</string>
+    <string>{{xmlEscape .StdoutPath}}</string>
     <key>StandardErrorPath</key>
-    <string>@LOG_DIR@/agentelegraph.stderr.log</string>
+    <string>{{xmlEscape .StderrPath}}</string>
 </dict>
 </plist>

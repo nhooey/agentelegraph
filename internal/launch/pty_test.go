@@ -19,7 +19,6 @@ import (
 
 	"github.com/nhooey/agentelegraph/internal/client"
 	"github.com/nhooey/agentelegraph/internal/core/harness"
-	"github.com/nhooey/agentelegraph/internal/hooks"
 )
 
 // Accept --conversation in helper sub-invocations of this test binary so
@@ -94,7 +93,7 @@ func TestRunPtyLaunchExitBannerCancelsWaiterAndPropagatesExitCode(t *testing.T) 
 	releaseFile := filepath.Join(tmpDir, "released")
 
 	// Seed conversation state so ResolveCancelCredentials resolves conv-hang-1 -> agy-hang-session.
-	if _, err := hooks.RecordRegistrationCredentials(stateDir, "conv-hang-1", "agy-hang-session", "sec-hang-1", 1000); err != nil {
+	if _, err := client.RecordRegistrationCredentials(stateDir, "conv-hang-1", "agy-hang-session", "sec-hang-1", 1000); err != nil {
 		t.Fatal(err)
 	}
 
@@ -316,7 +315,7 @@ func TestRunPtyLaunchNonBannerExitCancelsWaiters(t *testing.T) {
 			tmpDir := t.TempDir()
 			stateDir := filepath.Join(tmpDir, "agy-state")
 			if tc.seedConversationID != "" {
-				if _, err := hooks.RecordRegistrationCredentials(
+				if _, err := client.RecordRegistrationCredentials(
 					stateDir,
 					tc.seedConversationID,
 					tc.sessionID,

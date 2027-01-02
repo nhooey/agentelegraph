@@ -15,7 +15,6 @@ import (
 
 	"github.com/nhooey/agentelegraph/internal/client"
 	"github.com/nhooey/agentelegraph/internal/core/display"
-	"github.com/nhooey/agentelegraph/internal/hooks"
 	"github.com/nhooey/agentelegraph/internal/protocol"
 	"github.com/nhooey/agentelegraph/internal/pushbridge"
 )
@@ -173,8 +172,8 @@ func TestSessionTitleGetEnsureAndSetRoundTrip(t *testing.T) {
 	}
 
 	// 4. --set updates title unconditionally and preserves cached credentials
-	agyDir := hooks.DefaultAntigravityStateDir()
-	if _, err := hooks.RecordRegistrationCredentials(agyDir, "conv-1", "agentelegraph", "sec-keep", 2500); err != nil {
+	agyDir := client.DefaultAntigravityStateDir()
+	if _, err := client.RecordRegistrationCredentials(agyDir, "conv-1", "agentelegraph", "sec-keep", 2500); err != nil {
 		t.Fatal(err)
 	}
 	out, err = execCmd(t, []string{"session-title", "--set", "renamed-agy"}, "")
@@ -184,7 +183,7 @@ func TestSessionTitleGetEnsureAndSetRoundTrip(t *testing.T) {
 	if strings.TrimSpace(out) != "renamed-agy" {
 		t.Fatalf("set stdout = %q, want renamed-agy", out)
 	}
-	cached, ok := hooks.LoadConversationState(agyDir, "conv-1")
+	cached, ok := client.LoadConversationState(agyDir, "conv-1")
 	if !ok || cached.Title == nil || *cached.Title != "renamed-agy" || cached.SessionSecret == nil || *cached.SessionSecret != "sec-keep" {
 		t.Fatalf("cached state did not preserve secret: %+v", cached)
 	}
@@ -218,7 +217,7 @@ func (f *fakeAgentAPIRunner) SendMessage(_ context.Context, _, convID, msg strin
 
 func TestPushBridgeOnceDeliveryAndOutboxRetry(t *testing.T) {
 	stateDir := t.TempDir()
-	if _, err := hooks.RecordRegistrationCredentials(stateDir, "conv-app-1", "agy-app-peer", "sec-app-1", 1000); err != nil {
+	if _, err := client.RecordRegistrationCredentials(stateDir, "conv-app-1", "agy-app-peer", "sec-app-1", 1000); err != nil {
 		t.Fatal(err)
 	}
 
@@ -326,7 +325,7 @@ func TestPushBridgeCLIValidationAndNonAppExit(t *testing.T) {
 	}
 
 	// 2. Non-App Antigravity CLI runtime exits cleanly with code 0.
-	t.Setenv(hooks.EnvAntigravityAppDataDir, "/tmp/antigravity-cli")
+	t.Setenv(client.EnvAntigravityAppDataDir, "/tmp/antigravity-cli")
 	if _, err := execCmd(t, []string{"push-bridge", "--once"}, ""); err != nil {
 		t.Fatalf("expected clean exit 0 inside antigravity-cli runtime, got %v", err)
 	}

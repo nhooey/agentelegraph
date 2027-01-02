@@ -293,36 +293,15 @@ func BuildDirectLaunchSpec(h harness.Harness, extraArgs []string, binOverride st
 	}
 }
 
-// ShellQuote quotes a single POSIX shell word safely.
-func ShellQuote(raw string) string {
-	if raw == "" {
-		return "''"
-	}
-	safe := true
-	for i := 0; i < len(raw); i++ {
-		c := raw[i]
-		isSafe := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-			c == '_' || c == '-' || c == '.' || c == '/' || c == ':' || c == '=' || c == '@' || c == ','
-		if !isSafe {
-			safe = false
-			break
-		}
-	}
-	if safe {
-		return raw
-	}
-	return "'" + strings.ReplaceAll(raw, "'", `'\''`) + "'"
-}
-
 // FormatShellCommandWithEnv renders env overrides, program, and args as a copy-pasteable shell command.
 func FormatShellCommandWithEnv(env []EnvPair, program string, args []string) string {
 	parts := make([]string, 0, len(env)+1+len(args))
 	for _, pair := range env {
-		parts = append(parts, pair.Key+"="+ShellQuote(pair.Value))
+		parts = append(parts, pair.Key+"="+core.ShellQuote(pair.Value))
 	}
-	parts = append(parts, ShellQuote(program))
+	parts = append(parts, core.ShellQuote(program))
 	for _, arg := range args {
-		parts = append(parts, ShellQuote(arg))
+		parts = append(parts, core.ShellQuote(arg))
 	}
 	return strings.Join(parts, " ")
 }

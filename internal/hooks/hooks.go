@@ -48,28 +48,40 @@ func NowUnixMs() int64 {
 	return time.Now().UnixMilli()
 }
 
-// ResolveBrokerBaseURLFromConfig resolves the loopback broker HTTP base URL from
-// effective environment configuration, falling back to shipped defaults.
-func ResolveBrokerBaseURLFromConfig() string {
+// LoadEffectiveConfigOrDefaults loads effective environment configuration,
+// falling back to shipped defaults when environment loading fails.
+func LoadEffectiveConfigOrDefaults() (*config.EffectiveConfig, bool) {
 	effective, err := config.LoadFromEnvironment(nil, config.FlagOverrides{})
 	if err != nil {
 		effective, err = config.LoadShippedDefaults()
 		if err != nil {
-			return ""
+			return nil, false
 		}
 	}
-	return "http://" + net.JoinHostPort(effective.Config.Server.Host, strconv.Itoa(int(effective.Config.Server.Port)))
+	return &effective, true
+}
+
+// BrokerBaseURLFromConfig formats the loopback HTTP base URL from cfg.Server.
+func BrokerBaseURLFromConfig(cfg config.AppConfig) string {
+	return "http://" + net.JoinHostPort(cfg.Server.Host, strconv.Itoa(int(cfg.Server.Port)))
+}
+
+// ResolveBrokerBaseURLFromConfig resolves the loopback broker HTTP base URL from
+// effective environment configuration, falling back to shipped defaults.
+func ResolveBrokerBaseURLFromConfig() string {
+	effective, ok := LoadEffectiveConfigOrDefaults()
+	if !ok {
+		return ""
+	}
+	return BrokerBaseURLFromConfig(effective.Config)
 }
 
 // EffectiveDisplayFormat loads the effective DisplayFormat from environment config,
 // falling back to shipped defaults.
 func EffectiveDisplayFormat() display.DisplayFormat {
-	effective, err := config.LoadFromEnvironment(nil, config.FlagOverrides{})
-	if err != nil {
-		effective, err = config.LoadShippedDefaults()
-		if err != nil {
-			return display.DefaultDisplayFormat()
-		}
+	effective, ok := LoadEffectiveConfigOrDefaults()
+	if !ok {
+		return display.DefaultDisplayFormat()
 	}
 	return broker.DisplayFormatFromConfig(effective.Config.Display)
 }

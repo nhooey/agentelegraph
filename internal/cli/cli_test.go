@@ -182,12 +182,19 @@ func TestFlagOverridesHonorExplicitEmptyValues(t *testing.T) {
 func TestSetupDryRunSubcommand(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	stdout, err := execCmd(t, []string{"setup", "--dry-run", "--clients", "claude,agy"}, "")
+	stdout, err := execCmd(t, []string{"setup", "--dry-run", "--clients", "claude,claude-code,agy,claude"}, "")
 	if err != nil {
 		t.Fatalf("setup --dry-run failed: %v", err)
 	}
 	if !strings.Contains(stdout, "would write:") || !strings.Contains(stdout, "SKILL.md") {
 		t.Fatalf("unexpected setup --dry-run output:\n%s", stdout)
+	}
+	seenLines := map[string]bool{}
+	for line := range strings.SplitSeq(strings.TrimSpace(stdout), "\n") {
+		if seenLines[line] {
+			t.Fatalf("duplicate planned line in setup --dry-run output: %q\nfull output:\n%s", line, stdout)
+		}
+		seenLines[line] = true
 	}
 }
 
@@ -218,6 +225,16 @@ func TestHookSubcommandsViaCLI(t *testing.T) {
 	}
 	if strings.TrimSpace(agyOut) != `{"decision":"allow"}` {
 		t.Fatalf("unexpected agy hook output: %q", agyOut)
+	}
+
+	// Retired grok-pre-register / grok-post-register aliases must be absent from both fast dispatch and Cobra.
+	for _, retired := range []string{"grok-pre-register", "grok-post-register"} {
+		if handled, _ := tryFastHookDispatch([]string{"hook", retired}); handled {
+			t.Fatalf("retired alias %q was still matched by tryFastHookDispatch", retired)
+		}
+		if _, err := execCmd(t, []string{"hook", retired}, `{}`); err == nil {
+			t.Fatalf("retired alias %q unexpectedly succeeded in Cobra", retired)
+		}
 	}
 }
 

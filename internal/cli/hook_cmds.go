@@ -15,6 +15,7 @@ import (
 	"github.com/nhooey/agentelegraph/internal/config"
 	"github.com/nhooey/agentelegraph/internal/core/harness"
 	"github.com/nhooey/agentelegraph/internal/hooks"
+	"github.com/nhooey/agentelegraph/internal/workarounds"
 )
 
 func readAllStdin(r io.Reader) (string, error) {
@@ -40,9 +41,9 @@ func tryFastHookDispatch(args []string) (bool, error) {
 		return true, runAntigravityPostInvocation(os.Stdin, os.Stdout)
 	case "antigravity-post-register":
 		return true, runAntigravityPostRegister(os.Stdin, os.Stdout)
-	case "grok-pre-tool-use", "grok-pre-register":
+	case "grok-pre-tool-use":
 		return true, runGrokPreToolUse(os.Stdin, os.Stdout)
-	case "grok-post-tool-use", "grok-post-register":
+	case "grok-post-tool-use":
 		return true, runGrokPostToolUse(os.Stdin)
 	case "codex-pre-tool-use":
 		return true, runCodexPreToolUse(os.Stdin, os.Stdout)
@@ -179,7 +180,7 @@ func runAntigravityPreRegister(in io.Reader, out io.Writer) error {
 	}
 	stdinConvID := hooks.ExtractPayloadConversationID(input)
 	convEnv, _ := hooks.ConversationServiceEnvFromEnv(stdinConvID)
-	stateDir := hooks.DefaultAntigravityStateDir()
+	stateDir := client.DefaultAntigravityStateDir()
 	envConvID := client.ReadNonEmptyEnv(harness.EnvAntigravityConversationID)
 	cwd, _ := os.Getwd()
 	hookCtx := hooks.AntigravityPreRegisterContext{
@@ -210,9 +211,9 @@ func runAntigravityPostRegister(in io.Reader, out io.Writer) error {
 	cwd, _ := os.Getwd()
 	outcome := hooks.EvaluateAntigravityPostRegister(
 		input,
-		hooks.DefaultAntigravityStateDir(),
+		client.DefaultAntigravityStateDir(),
 		client.ReadNonEmptyEnv(harness.EnvAntigravityConversationID),
-		hooks.ResolveSurfaceKeyFromEnv(),
+		client.ResolveSurfaceKeyFromEnv(),
 		cwd,
 		hooks.NowUnixMs(),
 	)
@@ -233,11 +234,12 @@ func runAntigravityPostInvocation(in io.Reader, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	agyVersion, _ := workarounds.DetectAgyVersionFromEnv()
 	payload := hooks.HandleAntigravityPostInvocation(
 		input,
-		hooks.DefaultAntigravityStateDir(),
+		client.DefaultAntigravityStateDir(),
 		client.ReadNonEmptyEnv(harness.EnvAntigravityConversationID),
-		hooks.DetectAgyVersionFromEnv(),
+		agyVersion,
 	)
 	return writeJSONLine(out, payload)
 }
@@ -255,6 +257,12 @@ func newHookCmd() *cobra.Command {
 	hookCmd := &cobra.Command{
 		Use:   "hook",
 		Short: "Run a client PreToolUse / session-name parity hook",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if len(args) > 0 {
+				return fmt.Errorf("unknown hook subcommand %q", args[0])
+			}
+			return cmd.Help()
+		},
 	}
 
 	hookCmd.AddCommand(
@@ -365,10 +373,10 @@ func newHookClaudePreRegisterCmd() *cobra.Command {
 	}
 }
 
-func newHookClaudePostRegisterCmd() *cobra.Command {
+func newHookClaudePostToolCmd(use, short string, mode hooks.ClaudePostToolMode) *cobra.Command {
 	return &cobra.Command{
-		Use:   "claude-post-register",
-		Short: "Cache session_secret and surface reconnect unread counts after Claude Code register",
+		Use:   use,
+		Short: short,
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if hooks.IsHooksDisabledFromEnv() {
@@ -378,44 +386,45 @@ func newHookClaudePostRegisterCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			env := hooks.ClaudeHookEnv{
-				LaunchMode:  client.ReadNonEmptyEnv(client.EnvLaunchMode),
-				LaunchName:  client.ReadNonEmptyEnv(client.EnvLaunchName),
-				SecretsDir:  client.DefaultHarnessStateDir(harness.HarnessClaudeCode),
-				MuxMetadata: hooks.CollectMuxPaneMetadataFromEnv(),
+			var env hooks.ClaudeHookEnv
+			if mode == hooks.ClaudePostToolRegister {
+				env = hooks.ClaudeHookEnv{
+					LaunchMode:  client.ReadNonEmptyEnv(client.EnvLaunchMode),
+					LaunchName:  client.ReadNonEmptyEnv(client.EnvLaunchName),
+					SecretsDir:  client.DefaultHarnessStateDir(harness.HarnessClaudeCode),
+					MuxMetadata: hooks.CollectMuxPaneMetadataFromEnv(),
+				}
 			}
 			fmtCfg := hooks.EffectiveDisplayFormat()
-			if outcome := hooks.EvaluateClaudePostRegister(input, env, &fmtCfg); outcome != nil {
+			outcome := hooks.EvaluateClaudePostToolUse(input, mode, env, &fmtCfg)
+			if outcome == nil {
+				return nil
+			}
+			if outcome.RegisteredSessionID != "" {
 				hooks.SyncMuxTitleFromEnv(outcome.RegisteredSessionID)
-				if outcome.HookOutput != nil {
-					return writeJSONLine(cmd.OutOrStdout(), outcome.HookOutput)
-				}
+			}
+			if outcome.HookOutput != nil {
+				return writeJSONLine(cmd.OutOrStdout(), outcome.HookOutput)
 			}
 			return nil
 		},
 	}
 }
 
+func newHookClaudePostRegisterCmd() *cobra.Command {
+	return newHookClaudePostToolCmd(
+		"claude-post-register",
+		"Cache session_secret and surface reconnect unread counts after Claude Code register",
+		hooks.ClaudePostToolRegister,
+	)
+}
+
 func newHookClaudePostWaitCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:   "claude-post-wait-for-message",
-		Short: "Display inbound wait_for_message results via Claude Code PostToolUse systemMessage",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			if hooks.IsHooksDisabledFromEnv() {
-				return nil
-			}
-			input, err := readAllStdin(cmd.InOrStdin())
-			if err != nil {
-				return err
-			}
-			fmtCfg := hooks.EffectiveDisplayFormat()
-			if out := hooks.EvaluateClaudePostWaitForMessage(input, fmtCfg); out != nil {
-				return writeJSONLine(cmd.OutOrStdout(), out)
-			}
-			return nil
-		},
-	}
+	return newHookClaudePostToolCmd(
+		"claude-post-wait-for-message",
+		"Display inbound wait_for_message results via Claude Code PostToolUse systemMessage",
+		hooks.ClaudePostToolDisplay,
+	)
 }
 
 func newHookAgySessionStartCmd() *cobra.Command {
@@ -481,7 +490,7 @@ func newHookAgyPreRegisterCmd() *cobra.Command {
 			}
 			stdinConvID := hooks.ExtractPayloadConversationID(input)
 			convEnv, _ := hooks.ConversationServiceEnvFromEnv(stdinConvID)
-			stateDir := hooks.DefaultAntigravityStateDir()
+			stateDir := client.DefaultAntigravityStateDir()
 			envConvID := client.ReadNonEmptyEnv(harness.EnvAntigravityConversationID)
 			cwd, _ := os.Getwd()
 			hookCtx := hooks.AntigravityPreRegisterContext{
@@ -519,9 +528,9 @@ func newHookAgyPostRegisterCmd() *cobra.Command {
 			cwd, _ := os.Getwd()
 			outcome := hooks.EvaluateAntigravityPostRegister(
 				input,
-				hooks.DefaultAntigravityStateDir(),
+				client.DefaultAntigravityStateDir(),
 				client.ReadNonEmptyEnv(harness.EnvAntigravityConversationID),
-				hooks.ResolveSurfaceKeyFromEnv(),
+				client.ResolveSurfaceKeyFromEnv(),
 				cwd,
 				hooks.NowUnixMs(),
 			)
@@ -549,11 +558,12 @@ func newHookAgyPostInvocationCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			agyVersion, _ := workarounds.DetectAgyVersionFromEnv()
 			out := hooks.HandleAntigravityPostInvocation(
 				input,
-				hooks.DefaultAntigravityStateDir(),
+				client.DefaultAntigravityStateDir(),
 				client.ReadNonEmptyEnv(harness.EnvAntigravityConversationID),
-				hooks.DetectAgyVersionFromEnv(),
+				agyVersion,
 			)
 			return writeJSONLine(cmd.OutOrStdout(), out)
 		},
@@ -583,9 +593,9 @@ func newHookAgyStopCmd() *cobra.Command {
 			baseURL := "http://" + net.JoinHostPort(effective.Config.Server.Host, strconv.Itoa(int(effective.Config.Server.Port)))
 			out := hooks.HandleAntigravityStop(cmd.Context(), input, hooks.AntigravityStopContext{
 				Enabled:           true,
-				StateDir:          hooks.DefaultAntigravityStateDir(),
+				StateDir:          client.DefaultAntigravityStateDir(),
 				EnvConversationID: client.ReadNonEmptyEnv(harness.EnvAntigravityConversationID),
-				SurfaceKey:        hooks.ResolveSurfaceKeyFromEnv(),
+				SurfaceKey:        client.ResolveSurfaceKeyFromEnv(),
 				Cwd:               cwd,
 				LaunchName:        client.ReadNonEmptyEnv(client.EnvLaunchName),
 				BrokerClient:      client.FromBaseURL(baseURL, hooks.StopHookBrokerTimeout),
@@ -741,10 +751,9 @@ func newHookGrokPromptSubmitCmd() *cobra.Command {
 
 func newHookGrokPreToolUseCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:     "grok-pre-tool-use",
-		Aliases: []string{"grok-pre-register"},
-		Short:   "Enforce Grok summary.json title parity and patch missing MCP tool inputs",
-		Args:    cobra.NoArgs,
+		Use:   "grok-pre-tool-use",
+		Short: "Enforce Grok summary.json title parity and patch missing MCP tool inputs",
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runGrokPreToolUse(cmd.InOrStdin(), cmd.OutOrStdout())
 		},
@@ -753,10 +762,9 @@ func newHookGrokPreToolUseCmd() *cobra.Command {
 
 func newHookGrokPostToolUseCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:     "grok-post-tool-use",
-		Aliases: []string{"grok-post-register"},
-		Short:   "Cache session_secret to 0o600 Grok credentials after register or wait",
-		Args:    cobra.NoArgs,
+		Use:   "grok-post-tool-use",
+		Short: "Cache session_secret to 0o600 Grok credentials after register or wait",
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runGrokPostToolUse(cmd.InOrStdin())
 		},

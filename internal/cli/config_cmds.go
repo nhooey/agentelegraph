@@ -191,6 +191,7 @@ func newSetupCmd() *cobra.Command {
 					}
 					selected = append(selected, parsed)
 				}
+				selected = setup.DeduplicateClients(selected)
 			} else {
 				selected = setup.DetectInstalledClients(os.Getenv("PATH"), home, xdgConfigHome)
 			}
@@ -234,7 +235,7 @@ func newSetupCmd() *cobra.Command {
 			if service && !dryRun && runtime.GOOS == "darwin" {
 				plistPath := setup.LaunchdPlistPath(home)
 				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Next step: load the launchd agent with:\n  launchctl bootstrap gui/$(id -u) %s\n",
-					setup.ShellQuote(plistPath))
+					core.ShellQuote(plistPath))
 			}
 			return nil
 		},

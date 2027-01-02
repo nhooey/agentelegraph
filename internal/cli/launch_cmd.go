@@ -169,9 +169,9 @@ func runLaunch(cmd *cobra.Command, req launchRequest) error {
 
 	inputs := launch.ResolveLaunchInputs(req.harness, req.name, inheritedName, workspace, req.extraArgs)
 	if inputs.Harness == harness.HarnessAntigravity {
-		if surfaceKey := hooks.ResolveSurfaceKeyFromEnv(); surfaceKey != nil {
-			if stateDir := hooks.DefaultAntigravityStateDir(); stateDir != "" {
-				if surf, ok := hooks.LoadSurfaceConversationState(stateDir, *surfaceKey, workspace); ok && surf != nil {
+		if surfaceKey := client.ResolveSurfaceKeyFromEnv(); surfaceKey != nil {
+			if stateDir := client.DefaultAntigravityStateDir(); stateDir != "" {
+				if surf, ok := client.LoadSurfaceConversationState(stateDir, *surfaceKey, workspace); ok && surf != nil {
 					inputs.FilteredExtraArgs = launch.RewriteAgyContinueArg(
 						inputs.Harness,
 						inputs.FilteredExtraArgs,

@@ -17,7 +17,6 @@ import (
 	"github.com/nhooey/agentelegraph/internal/client"
 	"github.com/nhooey/agentelegraph/internal/config"
 	"github.com/nhooey/agentelegraph/internal/core/query"
-	"github.com/nhooey/agentelegraph/internal/hooks"
 	"github.com/nhooey/agentelegraph/internal/pushbridge"
 )
 
@@ -48,7 +47,7 @@ func newPushBridgeCmd() *cobra.Command {
 
 			resolvedStateDir := strings.TrimSpace(stateDir)
 			if resolvedStateDir == "" {
-				resolvedStateDir = hooks.DefaultAntigravityStateDir()
+				resolvedStateDir = client.DefaultAntigravityStateDir()
 			}
 
 			cfg := pushbridge.Config{
@@ -56,7 +55,7 @@ func newPushBridgeCmd() *cobra.Command {
 				BaseURL:           baseURL,
 				StateDir:          resolvedStateDir,
 				BridgeHostRuntime: pushbridge.DetectAntigravityHostRuntimeFromEnv(),
-				BridgeAppDataDir:  client.ReadNonEmptyEnv(hooks.EnvAntigravityAppDataDir),
+				BridgeAppDataDir:  client.ReadNonEmptyEnv(client.EnvAntigravityAppDataDir),
 				Display:           broker.DisplayFormatFromConfig(effective.Config.Display),
 				PollInterval:      durationFromMs(pollIntervalMs),
 				AgentAPITimeout:   durationFromMs(agentapiMs),

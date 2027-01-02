@@ -11,10 +11,12 @@ import (
 
 	"github.com/nhooey/agentelegraph/internal/broker"
 	"github.com/nhooey/agentelegraph/internal/client"
+	"github.com/nhooey/agentelegraph/internal/config"
 	"github.com/nhooey/agentelegraph/internal/core"
 	"github.com/nhooey/agentelegraph/internal/core/display"
 	"github.com/nhooey/agentelegraph/internal/core/harness"
 	"github.com/nhooey/agentelegraph/internal/core/query"
+	"github.com/nhooey/agentelegraph/internal/workarounds"
 )
 
 // ReparkContinueReason is emitted when a listen-mode Antigravity session stops without an active listener.
@@ -33,35 +35,48 @@ type AntigravitySessionStartEnv struct {
 	CSRFToken      string
 	ConversationID string
 	StateDir       string
-	SurfaceKey     *SurfaceKey
+	SurfaceKey     *client.SurfaceKey
 	Cwd            string
 	BrokerBaseURL  string
+	DisplayFormat  *display.DisplayFormat
 	AgyVersion     string
 	AppDataDir     string
 }
 
-// AntigravitySessionStartEnvFromEnv reads Antigravity SessionStart env from process environment & config.
-func AntigravitySessionStartEnvFromEnv() AntigravitySessionStartEnv {
+func antigravitySessionStartEnvWithLoader(loadCfg func() (*config.EffectiveConfig, bool)) AntigravitySessionStartEnv {
 	var launchMode *core.RegisterMode
 	if raw := client.ReadNonEmptyEnv(client.EnvLaunchMode); raw != "" {
 		if m, err := core.ParseRegisterMode(raw); err == nil {
 			launchMode = &m
 		}
 	}
+	brokerBaseURL := ""
+	fmtCfg := display.DefaultDisplayFormat()
+	if eff, ok := loadCfg(); ok && eff != nil {
+		brokerBaseURL = BrokerBaseURLFromConfig(eff.Config)
+		fmtCfg = broker.DisplayFormatFromConfig(eff.Config.Display)
+	}
 	cwd, _ := os.Getwd()
+	agyVersion, _ := workarounds.DetectAgyVersionFromEnv()
 	return AntigravitySessionStartEnv{
 		LaunchName:     client.ReadNonEmptyEnv(client.EnvLaunchName),
 		LaunchMode:     launchMode,
 		LSAddress:      client.ReadNonEmptyEnv(harness.EnvAntigravityLSAddress),
 		CSRFToken:      client.ReadNonEmptyEnv("ANTIGRAVITY_CSRF_TOKEN"),
 		ConversationID: client.ReadNonEmptyEnv(harness.EnvAntigravityConversationID),
-		StateDir:       DefaultAntigravityStateDir(),
-		SurfaceKey:     ResolveSurfaceKeyFromEnv(),
+		StateDir:       client.DefaultAntigravityStateDir(),
+		SurfaceKey:     client.ResolveSurfaceKeyFromEnv(),
 		Cwd:            cwd,
-		BrokerBaseURL:  ResolveBrokerBaseURLFromConfig(),
-		AgyVersion:     DetectAgyVersionFromEnv(),
-		AppDataDir:     client.ReadNonEmptyEnv(EnvAntigravityAppDataDir),
+		BrokerBaseURL:  brokerBaseURL,
+		DisplayFormat:  &fmtCfg,
+		AgyVersion:     agyVersion,
+		AppDataDir:     client.ReadNonEmptyEnv(client.EnvAntigravityAppDataDir),
 	}
+}
+
+// AntigravitySessionStartEnvFromEnv reads Antigravity SessionStart env from process environment & config once.
+func AntigravitySessionStartEnvFromEnv() AntigravitySessionStartEnv {
+	return antigravitySessionStartEnvWithLoader(LoadEffectiveConfigOrDefaults)
 }
 
 // AntigravitySessionStartOutcome is returned by HandleAntigravitySessionStart.
@@ -97,7 +112,7 @@ func formatActivePeersSummary(resp *broker.RegisterResponse) string {
 	return strings.Join(others, ", ")
 }
 
-func formatAgyPreRegisteredInjectSteps(resp *broker.RegisterResponse, titleSynced, userMarkdownSafe bool) map[string]any {
+func formatAgyPreRegisteredInjectSteps(resp *broker.RegisterResponse, titleSynced, userMarkdownSafe bool, fmtCfg display.DisplayFormat) map[string]any {
 	sid := resp.Session.SessionID.String()
 	mode := string(resp.Mode)
 	peers := formatActivePeersSummary(resp)
@@ -117,7 +132,6 @@ func formatAgyPreRegisteredInjectSteps(resp *broker.RegisterResponse, titleSynce
 	msg := fmt.Sprintf("Session already pre-registered with agentelegraph as %q (mode: %s, unread_count: %d, active_peers: %s). %s",
 		sid, mode, resp.UnreadCount, peers, guidance)
 
-	fmtCfg := EffectiveDisplayFormat()
 	var userMD string
 	if resp.Rendered != nil && strings.TrimSpace(*resp.Rendered) != "" {
 		userMD = strings.TrimSpace(*resp.Rendered)
@@ -155,9 +169,9 @@ func attemptAgyHTTPPreRegister(
 	sessionID string,
 	workspace string,
 	mode *core.RegisterMode,
-	cached *AntigravityConversationState,
+	cached *client.AntigravityConversationState,
 	conversationID string,
-	surfaceKey *SurfaceKey,
+	surfaceKey *client.SurfaceKey,
 	transcriptPath string,
 ) *broker.RegisterResponse {
 	if brokerBaseURL == "" || sessionID == "" || workspace == "" {
@@ -251,9 +265,9 @@ func HandleAntigravitySessionStart(
 		tp = payload.TranscriptPathAlt
 	}
 
-	var state *AntigravityConversationState
+	var state *client.AntigravityConversationState
 	if env.StateDir != "" && convID != "" {
-		state, _ = LoadConversationState(env.StateDir, convID)
+		state, _ = client.LoadConversationState(env.StateDir, convID)
 	}
 
 	launchName, hasLaunchName := client.NonEmptyTrimmed(env.LaunchName)
@@ -277,13 +291,19 @@ func HandleAntigravitySessionStart(
 					titleSynced = true
 				}
 				if titleSynced && env.StateDir != "" {
-					_, _ = RecordConversationTitle(env.StateDir, convEnv.ConversationID, launchName, nowMs)
+					_, _ = client.UpdateConversationState(env.StateDir, convEnv.ConversationID, client.ConversationStateUpdate{
+						Title:      launchName,
+						AppDataDir: env.AppDataDir,
+					}, nowMs)
 				}
 			}
 		} else if !titleSynced {
 			if liveTitle, err := GetConversationTitle(ctx, httpClient, *convEnv); err == nil && liveTitle != "" {
 				if env.StateDir != "" {
-					state, _ = RecordConversationTitle(env.StateDir, convEnv.ConversationID, liveTitle, nowMs)
+					state, _ = client.UpdateConversationState(env.StateDir, convEnv.ConversationID, client.ConversationStateUpdate{
+						Title:      liveTitle,
+						AppDataDir: env.AppDataDir,
+					}, nowMs)
 				}
 				titleSynced = true
 				cachedTitle = liveTitle
@@ -300,14 +320,15 @@ func HandleAntigravitySessionStart(
 	}
 
 	if env.StateDir != "" && env.SurfaceKey != nil && convID != "" && ws != "" {
-		_, _ = RecordSurfaceConversationState(env.StateDir, *env.SurfaceKey, ws, convID, candidateSID, nowMs)
+		_, _ = client.RecordSurfaceConversationState(env.StateDir, *env.SurfaceKey, ws, convID, candidateSID, nowMs)
 	}
 
+	fmtCfg := resolveHookDisplayFormat(env.DisplayFormat)
 	if env.BrokerBaseURL != "" && candidateSID != "" && ws != "" {
 		if reg := attemptAgyHTTPPreRegister(ctx, env.BrokerBaseURL, candidateSID, ws, env.LaunchMode, state, convID, env.SurfaceKey, tp); reg != nil {
 			confirmedSID := reg.Session.SessionID.String()
 			if env.StateDir != "" && convID != "" {
-				_, _ = UpdateConversationState(env.StateDir, convID, ConversationStateUpdate{
+				_, _ = client.UpdateConversationState(env.StateDir, convID, client.ConversationStateUpdate{
 					SessionID:     confirmedSID,
 					SessionSecret: reg.SessionSecret,
 					Mode:          string(reg.Mode),
@@ -315,12 +336,12 @@ func HandleAntigravitySessionStart(
 				}, nowMs)
 			}
 			if env.StateDir != "" && env.SurfaceKey != nil && convID != "" {
-				_, _ = RecordSurfaceConversationState(env.StateDir, *env.SurfaceKey, ws, convID, confirmedSID, nowMs)
+				_, _ = client.RecordSurfaceConversationState(env.StateDir, *env.SurfaceKey, ws, convID, confirmedSID, nowMs)
 			}
 			return AntigravitySessionStartOutcome{
 				MuxTitle:     confirmedSID,
 				TitleUpdated: titleUpdated,
-				HookOutput:   formatAgyPreRegisteredInjectSteps(reg, titleSynced, IsUserMarkdownSafe(env.AgyVersion)),
+				HookOutput:   formatAgyPreRegisteredInjectSteps(reg, titleSynced, workarounds.IsUserMarkdownSafe(env.AgyVersion), fmtCfg),
 			}
 		}
 	}
@@ -436,7 +457,7 @@ type AntigravityStopContext struct {
 	Enabled           bool
 	StateDir          string
 	EnvConversationID string
-	SurfaceKey        *SurfaceKey
+	SurfaceKey        *client.SurfaceKey
 	Cwd               string
 	LaunchName        string
 	BrokerClient      *client.BrokerClient
@@ -483,7 +504,7 @@ func resolveStopSessionID(payload AntigravityStopPayload, stopCtx AntigravitySto
 		convID, _ = client.NonEmptyTrimmed(stopCtx.EnvConversationID)
 	}
 	if stopCtx.StateDir != "" && convID != "" {
-		if st, ok := LoadConversationState(stopCtx.StateDir, convID); ok {
+		if st, ok := client.LoadConversationState(stopCtx.StateDir, convID); ok {
 			if sid, ok := client.NonEmptyTrimmedPtr(st.SessionID); ok {
 				return sid
 			}
@@ -493,8 +514,8 @@ func resolveStopSessionID(payload AntigravityStopPayload, stopCtx AntigravitySto
 		}
 	}
 	if stopCtx.StateDir != "" && stopCtx.SurfaceKey != nil && stopCtx.Cwd != "" {
-		if surf, ok := LoadSurfaceConversationState(stopCtx.StateDir, *stopCtx.SurfaceKey, stopCtx.Cwd); ok {
-			if st, ok := LoadConversationState(stopCtx.StateDir, surf.ConversationID); ok {
+		if surf, ok := client.LoadSurfaceConversationState(stopCtx.StateDir, *stopCtx.SurfaceKey, stopCtx.Cwd); ok {
+			if st, ok := client.LoadConversationState(stopCtx.StateDir, surf.ConversationID); ok {
 				if sid, ok := client.NonEmptyTrimmedPtr(st.SessionID); ok {
 					return sid
 				}

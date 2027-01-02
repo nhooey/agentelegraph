@@ -283,113 +283,158 @@ type claudePostToolUsePayload struct {
 	TranscriptPath string         `json:"transcript_path"`
 }
 
-// ClaudePostRegisterOutcome holds the outcome of handling Claude PostToolUse register/wait.
-type ClaudePostRegisterOutcome struct {
+// ClaudePostToolMode selects which Claude Code PostToolUse behavior EvaluateClaudePostToolUse runs.
+type ClaudePostToolMode string
+
+const (
+	// ClaudePostToolRegister caches credentials and emits register/unread reminders.
+	ClaudePostToolRegister ClaudePostToolMode = "register"
+	// ClaudePostToolDisplay formats tool result cards into PostToolUse systemMessage.
+	ClaudePostToolDisplay ClaudePostToolMode = "display"
+)
+
+// ClaudePostToolUseOutcome holds the outcome of handling a Claude Code PostToolUse payload.
+type ClaudePostToolUseOutcome struct {
 	RegisteredSessionID string
 	HookOutput          map[string]any
 }
 
-// EvaluateClaudePostRegister evaluates a Claude Code PostToolUse payload for register or wait.
-func EvaluateClaudePostRegister(rawJSON string, env ClaudeHookEnv, fmtCfg *display.DisplayFormat) *ClaudePostRegisterOutcome {
-	var payload claudePostToolUsePayload
-	if err := json.Unmarshal([]byte(rawJSON), &payload); err != nil {
-		return nil
-	}
-	rt := env.toRuntimeEnv()
-	outcome := EvaluateStandardPostRegister(
-		harness.HarnessClaudeCode,
-		rt,
-		StandardPostRegisterInput{
-			NativeSessionID: payload.SessionID,
-			ToolName:        payload.ToolName,
-			ToolInput:       payload.ToolInput,
-			ToolResponse:    payload.ToolResponse,
-		},
-		fmtCfg,
-		func() string {
-			if tp, ok := client.NonEmptyTrimmed(payload.TranscriptPath); ok {
-				if t, err := ReadClaudeTranscriptTitle(tp); err == nil {
-					return t
-				}
-			}
-			return ""
-		},
-	)
-	if outcome == nil {
-		return nil
-	}
-	return &ClaudePostRegisterOutcome{
-		RegisteredSessionID: outcome.RegisteredSessionID,
-		HookOutput:          outcome.IntoSystemMessageJSON(),
-	}
+type claudePostDisplayRule struct {
+	formatToolName     string
+	matchEnvelope      func(map[string]any) bool
+	requireEchoFalse   bool
+	respectRenderNever bool
 }
 
-// EvaluateClaudePostWaitForMessage evaluates a Claude Code PostToolUse payload for wait, send, revoke, query, or ack.
-func EvaluateClaudePostWaitForMessage(rawJSON string, fmtCfg display.DisplayFormat) map[string]any {
-	var payload claudePostToolUsePayload
-	if err := json.Unmarshal([]byte(rawJSON), &payload); err != nil {
-		return nil
-	}
-	tool := payload.ToolName
-	if tool == "" || IsWaitToolName(tool) {
-		envelope := UnwrapToolResponseJSONMatching(payload.ToolResponse, func(m map[string]any) bool {
+var claudePostDisplayRules = map[MCPToolKind]claudePostDisplayRule{
+	MCPToolWait: {
+		formatToolName: "wait",
+		matchEnvelope: func(m map[string]any) bool {
 			_, ok := m["messages"]
 			return ok
-		})
-		if envelope == nil {
-			return nil
-		}
-		if echo, ok := envelope["echo_rendered"].(bool); ok && echo {
-			return nil
-		}
-		formatted := display.FormatToolResultCard("wait", envelope, fmtCfg, display.PlainTarget(), NowUnixMs())
-		if formatted == nil || *formatted == "" {
-			return nil
-		}
-		return map[string]any{"systemMessage": *formatted}
-	}
-
-	isSend := MatchesMCPToolName(tool, "send")
-	isRevoke := MatchesMCPToolName(tool, "revoke")
-	isQuery := MatchesMCPToolName(tool, "query")
-	isAck := MatchesMCPToolName(tool, "ack")
-	if !isSend && !isRevoke && !isQuery && !isAck {
-		return nil
-	}
-
-	envelope := UnwrapToolResponseJSONMatching(payload.ToolResponse, func(m map[string]any) bool {
-		if isSend {
+		},
+	},
+	MCPToolSend: {
+		matchEnvelope: func(m map[string]any) bool {
 			_, a := m["message"]
 			_, b := m["deliveries"]
 			_, c := m["matched_sessions"]
 			return a || b || c
-		}
-		if isRevoke || isAck {
+		},
+		requireEchoFalse: true,
+	},
+	MCPToolRevoke: {
+		matchEnvelope: func(m map[string]any) bool {
 			_, ok := m["message"]
 			return ok
+		},
+		requireEchoFalse: true,
+	},
+	MCPToolAck: {
+		matchEnvelope: func(m map[string]any) bool {
+			_, ok := m["message"]
+			return ok
+		},
+		respectRenderNever: true,
+	},
+	MCPToolQuery: {
+		matchEnvelope: func(m map[string]any) bool {
+			_, hasView := m["view"]
+			_, hasItems := m["items"]
+			return hasView && hasItems
+		},
+		respectRenderNever: true,
+	},
+}
+
+// EvaluateClaudePostToolUse handles both Claude Code PostToolUse hooks (`claude-post-register`
+// and `claude-post-wait-for-message`) through one shared payload parser and dispatcher.
+func EvaluateClaudePostToolUse(
+	rawJSON string,
+	mode ClaudePostToolMode,
+	env ClaudeHookEnv,
+	fmtCfg *display.DisplayFormat,
+) *ClaudePostToolUseOutcome {
+	var payload claudePostToolUsePayload
+	if err := json.Unmarshal([]byte(rawJSON), &payload); err != nil {
+		return nil
+	}
+	if mode == ClaudePostToolRegister {
+		rt := env.toRuntimeEnv()
+		outcome := EvaluateStandardPostRegister(
+			harness.HarnessClaudeCode,
+			rt,
+			StandardPostRegisterInput{
+				NativeSessionID: payload.SessionID,
+				ToolName:        payload.ToolName,
+				ToolInput:       payload.ToolInput,
+				ToolResponse:    payload.ToolResponse,
+			},
+			fmtCfg,
+			func() string {
+				if tp, ok := client.NonEmptyTrimmed(payload.TranscriptPath); ok {
+					if t, err := ReadClaudeTranscriptTitle(tp); err == nil {
+						return t
+					}
+				}
+				return ""
+			},
+		)
+		if outcome == nil {
+			return nil
 		}
-		_, hasView := m["view"]
-		_, hasItems := m["items"]
-		return hasView && hasItems
-	})
+		return &ClaudePostToolUseOutcome{
+			RegisteredSessionID: outcome.RegisteredSessionID,
+			HookOutput:          outcome.IntoSystemMessageJSON(),
+		}
+	}
+
+	style := display.DefaultDisplayFormat()
+	if fmtCfg != nil {
+		style = *fmtCfg
+	}
+	toolKind := MCPToolWait
+	if payload.ToolName != "" {
+		parsed, ok := ParseMCPToolKind(payload.ToolName)
+		if !ok {
+			return nil
+		}
+		toolKind = parsed
+	}
+	rule, ok := claudePostDisplayRules[toolKind]
+	if !ok {
+		return nil
+	}
+	envelope := UnwrapToolResponseJSONMatching(payload.ToolResponse, rule.matchEnvelope)
 	if envelope == nil {
 		return nil
 	}
-
 	echoVal, hasEcho := envelope["echo_rendered"].(bool)
-	if isSend || isRevoke {
+	switch {
+	case rule.requireEchoFalse:
 		if !hasEcho || echoVal {
 			return nil
 		}
-	} else if fmtCfg.ProgrammaticRender == display.ProgrammaticRenderNever || (hasEcho && echoVal) {
-		return nil
+	case rule.respectRenderNever:
+		if style.ProgrammaticRender == display.ProgrammaticRenderNever || (hasEcho && echoVal) {
+			return nil
+		}
+	default:
+		if hasEcho && echoVal {
+			return nil
+		}
 	}
-
-	formatted := display.FormatToolResultCard(tool, envelope, fmtCfg, display.PlainTarget(), NowUnixMs())
+	formatName := rule.formatToolName
+	if formatName == "" {
+		formatName = payload.ToolName
+	}
+	formatted := display.FormatToolResultCard(formatName, envelope, style, display.PlainTarget(), NowUnixMs())
 	if formatted == nil || *formatted == "" {
 		return nil
 	}
-	return map[string]any{"systemMessage": *formatted}
+	return &ClaudePostToolUseOutcome{
+		HookOutput: map[string]any{"systemMessage": *formatted},
+	}
 }
 
 // ReadClaudeTranscriptTitle reads the most recent custom-title entry from a Claude Code JSONL transcript

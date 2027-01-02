@@ -4,7 +4,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -600,13 +599,7 @@ func effectiveTimestampMs(rec SessionCredentialRecord, mtime time.Time) int64 {
 	return 0
 }
 
-// FindCredentialInDirBySessionID scans dir for the most recently updated SessionCredentialRecord
-// matching sessionID with a non-empty session_secret.
-func FindCredentialInDirBySessionID(dir string, h harness.Harness, sessionID string) (*SessionCredentialRecord, bool) {
-	target, ok := NonEmptyTrimmed(sessionID)
-	if !ok {
-		return nil, false
-	}
+func findCredentialInDirBySessionIDWithTS(dir string, h harness.Harness, target string) (*SessionCredentialRecord, int64, bool) {
 	var best *SessionCredentialRecord
 	var bestTS int64
 	for _, entry := range ScanLockedJSONDir[SessionCredentialRecord](dir) {
@@ -629,7 +622,18 @@ func FindCredentialInDirBySessionID(dir string, h harness.Harness, sessionID str
 			bestTS = ts
 		}
 	}
-	return best, best != nil
+	return best, bestTS, best != nil
+}
+
+// FindCredentialInDirBySessionID scans dir for the most recently updated SessionCredentialRecord
+// matching sessionID with a non-empty session_secret.
+func FindCredentialInDirBySessionID(dir string, h harness.Harness, sessionID string) (*SessionCredentialRecord, bool) {
+	target, ok := NonEmptyTrimmed(sessionID)
+	if !ok {
+		return nil, false
+	}
+	rec, _, found := findCredentialInDirBySessionIDWithTS(dir, h, target)
+	return rec, found
 }
 
 // HarnessDir pairs a Harness with its state directory path.
@@ -638,18 +642,26 @@ type HarnessDir struct {
 	Dir     string
 }
 
-// FindCredentialAcrossDirsBySessionID resolves a credential matching sessionID across explicit directories in order.
+// FindCredentialAcrossDirsBySessionID resolves the freshest credential matching sessionID across
+// all provided directories by comparing UpdatedAtMs (breaking exact ties by directory order).
 func FindCredentialAcrossDirsBySessionID(dirs []HarnessDir, sessionID string) (*SessionCredentialRecord, bool) {
 	target, ok := NonEmptyTrimmed(sessionID)
 	if !ok {
 		return nil, false
 	}
+	var best *SessionCredentialRecord
+	var bestTS int64
 	for _, hd := range dirs {
-		if rec, found := FindCredentialInDirBySessionID(hd.Dir, hd.Harness, target); found {
-			return rec, true
+		rec, ts, found := findCredentialInDirBySessionIDWithTS(hd.Dir, hd.Harness, target)
+		if !found {
+			continue
+		}
+		if best == nil || ts > bestTS {
+			best = rec
+			bestTS = ts
 		}
 	}
-	return nil, false
+	return best, best != nil
 }
 
 // FindCredentialBySessionID resolves a credential matching sessionID across harness state subdirs under stateRoot.
@@ -671,6 +683,3 @@ func FindCredentialBySessionID(stateRoot, sessionID string, vendorPriority []har
 	}
 	return FindCredentialAcrossDirsBySessionID(dirs, target)
 }
-
-// ErrInvalidSurfacePath is unused placeholder avoided; ensure errors import is used cleanly.
-var _ = errors.Is

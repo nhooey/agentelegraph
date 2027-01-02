@@ -365,7 +365,7 @@ func hasUnexpiredConversationRecord(timingDir, conversationID, workspace string,
 			continue
 		}
 		age := nowMs - rec.StartedAtMs
-		if age < 0 || age > MaxRegisterTimingAgeMs {
+		if age > MaxRegisterTimingAgeMs {
 			_ = os.Remove(path)
 			continue
 		}

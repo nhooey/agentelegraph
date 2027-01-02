@@ -17,12 +17,12 @@ import (
 	"time"
 
 	"github.com/nhooey/agentelegraph/internal/broker"
+	"github.com/nhooey/agentelegraph/internal/client"
 	"github.com/nhooey/agentelegraph/internal/config"
 	"github.com/nhooey/agentelegraph/internal/core"
 	"github.com/nhooey/agentelegraph/internal/core/alerts"
 	"github.com/nhooey/agentelegraph/internal/core/display"
 	"github.com/nhooey/agentelegraph/internal/core/query"
-	"github.com/nhooey/agentelegraph/internal/hooks"
 	"github.com/nhooey/agentelegraph/internal/server"
 	"github.com/nhooey/agentelegraph/internal/storage"
 )
@@ -103,7 +103,7 @@ func (f *fakeRunner) verifyCount(convID string) int {
 
 func TestStatelessHTTPWaitDeliveryAndZeroMCPTraffic(t *testing.T) {
 	stateDir := t.TempDir()
-	if _, err := hooks.RecordRegistrationCredentials(stateDir, "conv-app-1", "agy-app-peer", "sec-app-1", 1000); err != nil {
+	if _, err := client.RecordRegistrationCredentials(stateDir, "conv-app-1", "agy-app-peer", "sec-app-1", 1000); err != nil {
 		t.Fatal(err)
 	}
 
@@ -274,7 +274,7 @@ func TestRealBrokerHTTPWaitDelivery(t *testing.T) {
 	}
 
 	stateDir := t.TempDir()
-	if _, err := hooks.RecordRegistrationCredentials(stateDir, "conv-real-1", appSID, appReg.Data.SessionSecret, 2000); err != nil {
+	if _, err := client.RecordRegistrationCredentials(stateDir, "conv-real-1", appSID, appReg.Data.SessionSecret, 2000); err != nil {
 		t.Fatal(err)
 	}
 
@@ -313,7 +313,7 @@ func TestRealBrokerHTTPWaitDelivery(t *testing.T) {
 
 func TestGracefulBrokerRestartingRetry(t *testing.T) {
 	stateDir := t.TempDir()
-	if _, err := hooks.RecordRegistrationCredentials(stateDir, "conv-restart-1", "agy-restart", "sec-restart-1", 1000); err != nil {
+	if _, err := client.RecordRegistrationCredentials(stateDir, "conv-restart-1", "agy-restart", "sec-restart-1", 1000); err != nil {
 		t.Fatal(err)
 	}
 
@@ -424,7 +424,7 @@ func TestGracefulBrokerRestartingRetry(t *testing.T) {
 
 func TestWaitCancelledWithoutRestartSkipsCleanly(t *testing.T) {
 	stateDir := t.TempDir()
-	if _, err := hooks.RecordRegistrationCredentials(stateDir, "conv-cancel-1", "agy-cancel", "sec-cancel-1", 1000); err != nil {
+	if _, err := client.RecordRegistrationCredentials(stateDir, "conv-cancel-1", "agy-cancel", "sec-cancel-1", 1000); err != nil {
 		t.Fatal(err)
 	}
 
@@ -487,7 +487,7 @@ func TestWaitCancelledWithoutRestartSkipsCleanly(t *testing.T) {
 
 func TestOutboxWriteErrorPropagationWithoutDroppingPreDrain(t *testing.T) {
 	stateDir := t.TempDir()
-	if _, err := hooks.RecordRegistrationCredentials(stateDir, "conv-ro-1", "agy-ro", "sec-ro-1", 1000); err != nil {
+	if _, err := client.RecordRegistrationCredentials(stateDir, "conv-ro-1", "agy-ro", "sec-ro-1", 1000); err != nil {
 		t.Fatal(err)
 	}
 
@@ -609,7 +609,7 @@ func TestOutboxWriteErrorPropagationWithoutDroppingPreDrain(t *testing.T) {
 
 func TestOutboxPersistErrorAfterWaitRetainsAndRetriesWithoutDropping(t *testing.T) {
 	stateDir := t.TempDir()
-	if _, err := hooks.RecordRegistrationCredentials(stateDir, "conv-post-1", "agy-post", "sec-post-1", 1000); err != nil {
+	if _, err := client.RecordRegistrationCredentials(stateDir, "conv-post-1", "agy-post", "sec-post-1", 1000); err != nil {
 		t.Fatal(err)
 	}
 
@@ -833,7 +833,7 @@ func TestBridgeOwnershipCacheBoundedAcrossCycles(t *testing.T) {
 		{"conv-2", "agy-2"},
 		{"conv-3", "agy-3"},
 	} {
-		if _, err := hooks.RecordRegistrationCredentials(stateDir, item.conv, item.sid, "sec-"+item.sid, 1000); err != nil {
+		if _, err := client.RecordRegistrationCredentials(stateDir, item.conv, item.sid, "sec-"+item.sid, 1000); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -906,7 +906,7 @@ func TestBridgeOwnershipCacheBoundedAcrossCycles(t *testing.T) {
 
 func TestLivenessRecheckSkipsNewlyListeningSession(t *testing.T) {
 	stateDir := t.TempDir()
-	if _, err := hooks.RecordRegistrationCredentials(stateDir, "conv-live-1", "agy-live", "sec-live-1", 1000); err != nil {
+	if _, err := client.RecordRegistrationCredentials(stateDir, "conv-live-1", "agy-live", "sec-live-1", 1000); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1057,7 +1057,7 @@ func TestParseAgentAPIConversationOwnershipAndHelpers(t *testing.T) {
 
 	// DetectAntigravityHostRuntime
 	if got := DetectAntigravityHostRuntime(func(k string) (string, bool) {
-		if k == hooks.EnvAntigravityAppDataDir {
+		if k == client.EnvAntigravityAppDataDir {
 			return "/home/u/.gemini/antigravity-cli", true
 		}
 		return "", false
@@ -1120,7 +1120,7 @@ func TestRunEarlyExitsAndUnownedConversationSkip(t *testing.T) {
 
 	// 3. Unowned conversation skips draining POST /messages/wait.
 	stateDir := t.TempDir()
-	if _, err := hooks.RecordRegistrationCredentials(stateDir, "conv-cli-owned", "agy-cli-peer", "sec-cli-1", 1000); err != nil {
+	if _, err := client.RecordRegistrationCredentials(stateDir, "conv-cli-owned", "agy-cli-peer", "sec-cli-1", 1000); err != nil {
 		t.Fatal(err)
 	}
 	var waitCalls atomic.Int32

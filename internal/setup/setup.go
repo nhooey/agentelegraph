@@ -44,7 +44,7 @@ func (e *SetupError) Error() string {
 	case SetupErrReadIO:
 		return fmt.Sprintf("failed to read %s: %v", e.Path, e.Cause)
 	case SetupErrInvalidExistingConfig:
-		return fmt.Sprintf("failed to merge existing JSON config %s: %s", e.Path, e.Reason)
+		return fmt.Sprintf("failed to merge existing config %s: %s", e.Path, e.Reason)
 	case SetupErrWriteIO:
 		return fmt.Sprintf("failed to write %s: %s", e.Path, e.Reason)
 	default:
@@ -66,43 +66,6 @@ type SetupPlanInput struct {
 	BrokerURL      string
 	ConfigPath     string
 	Transport      MCPTransportMode
-}
-
-type embeddedPluginAssets struct {
-	manifestPath  string
-	mcpPath       string
-	hooksPath     string
-	sidecarPath   string
-	scriptPath    string
-	helperDirPath string
-}
-
-var harnessPluginAssetPaths = map[harness.Harness]embeddedPluginAssets{
-	harness.HarnessAntigravity: {
-		manifestPath: "plugins/antigravity/plugin.json",
-		mcpPath:      "plugins/antigravity/mcp_config.json",
-		hooksPath:    "plugins/antigravity/hooks.json",
-		sidecarPath:  "plugins/antigravity/sidecars/agentelegraph-push/sidecar.json",
-	},
-	harness.HarnessClaudeCode: {
-		manifestPath: "plugins/claude/.claude-plugin/plugin.json",
-		mcpPath:      "plugins/claude/.mcp.json",
-		hooksPath:    "plugins/claude/hooks/hooks.json",
-	},
-	harness.HarnessCodex: {
-		manifestPath: "plugins/codex/plugin.json",
-		mcpPath:      "plugins/codex/mcp.json",
-		hooksPath:    "plugins/codex/hooks/hooks.json",
-	},
-	harness.HarnessGrok: {
-		manifestPath: "plugins/grok/plugin.json",
-		mcpPath:      "plugins/grok/mcp.json",
-		hooksPath:    "plugins/grok/hooks.json",
-	},
-	harness.HarnessOpenCode: {
-		scriptPath:    "plugins/opencode/agentelegraph.ts",
-		helperDirPath: "plugins/opencode/agentelegraph",
-	},
 }
 
 func readEmbeddedPluginAsset(relPath string) (string, error) {
@@ -155,21 +118,25 @@ func PlanSetup(input SetupPlanInput, existingFiles map[string]string) ([]Planned
 	}
 	var files []PlannedFile
 
-	for _, c := range input.Clients {
-		if h, ok := c.Harness(); ok {
-			adapter, found := harness.Lookup(h)
+	for _, c := range DeduplicateClients(input.Clients) {
+		reg, ok := lookupClientRegistration(c)
+		if !ok {
+			continue
+		}
+		if reg.Harness != "" {
+			adapter, found := harness.Lookup(reg.Harness)
 			if !found {
 				continue
 			}
-			planned, err := planHarnessSetup(adapter, input, transport, existingFiles)
+			planned, err := planHarnessSetup(adapter, reg.PluginAssets, input, transport, existingFiles)
 			if err != nil {
 				return nil, err
 			}
 			files = append(files, planned...)
 			continue
 		}
-		if spec, ok := c.DesktopJSONSpec(); ok {
-			planned, err := planDesktopJSONSetup(*spec, input, transport, existingFiles)
+		if reg.DesktopSpec != nil {
+			planned, err := planDesktopJSONSetup(*reg.DesktopSpec, input, transport, existingFiles)
 			if err != nil {
 				return nil, err
 			}
@@ -199,11 +166,11 @@ func joinSegments(base string, segs []string) string {
 
 func planHarnessSetup(
 	adapter harness.Adapter,
+	assets embeddedPluginAssets,
 	input SetupPlanInput,
 	transport MCPTransportMode,
 	existingFiles map[string]string,
 ) ([]PlannedFile, error) {
-	assets := harnessPluginAssetPaths[adapter.Harness]
 	var files []PlannedFile
 
 	switch adapter.Setup.Kind {
@@ -226,7 +193,7 @@ func planHarnessSetup(
 			}
 			files = append(files, PlannedFile{
 				Path:     joinSegments(root, adapter.Setup.MCPRel),
-				Contents: RenderMCPConfig(tmpl, input.BinPath, input.BrokerURL, transport, adapter.Setup.MCPSchema),
+				Contents: RenderMCPConfig(tmpl, input.BinPath, input.BrokerURL, input.ConfigPath, transport, adapter.Setup.MCPSchema),
 			})
 		}
 		if assets.hooksPath != "" && len(adapter.Setup.HooksRel) > 0 {
@@ -246,7 +213,7 @@ func planHarnessSetup(
 			}
 			files = append(files, PlannedFile{
 				Path:     joinSegments(root, adapter.Setup.SidecarRel),
-				Contents: RenderSidecarConfig(tmpl, input.BinPath),
+				Contents: RenderSidecarConfig(tmpl, input.BinPath, input.BrokerURL, input.ConfigPath),
 			})
 		}
 		files = append(files, PlannedFile{
@@ -276,7 +243,7 @@ func planHarnessSetup(
 		if raw, ok := existingFiles[configPath]; ok {
 			existingPtr = &raw
 		}
-		contents, err := MergeOpenCodeMCPConfig(configPath, existingPtr, input.BinPath, input.BrokerURL, transport)
+		contents, err := MergeOpenCodeMCPConfig(configPath, existingPtr, input.BinPath, input.BrokerURL, input.ConfigPath, transport)
 		if err != nil {
 			return nil, err
 		}
@@ -325,7 +292,7 @@ func planDesktopJSONSetup(
 		existingPtr = &raw
 	}
 	effectiveTransport := spec.TransportPolicy.ResolveTransport(transport)
-	contents, err := MergeMCPServersJSON(configPath, existingPtr, spec.ServerKey, input.BinPath, input.BrokerURL, effectiveTransport)
+	contents, err := MergeMCPServersJSON(configPath, existingPtr, spec.ServerKey, input.BinPath, input.BrokerURL, input.ConfigPath, effectiveTransport)
 	if err != nil {
 		return PlannedFile{}, err
 	}
