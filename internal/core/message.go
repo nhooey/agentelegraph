@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"maps"
 	"math"
 )
 
@@ -301,6 +302,310 @@ func (q MessageHistoryQuery) MatchesScopeAndFilters(msg MessageRecord, normalize
 		return true
 	}
 	return msg.ThreadID != nil && *msg.ThreadID == *normalizedThread
+}
+
+// MessageRecordPayloadV1 holds the canonical v1 JSON persistence fields shared
+// across active bbolt storage and monthly archive NDJSON records (excluding the
+// message ID key, which active storage tags as "id" and archives tag as "message_id").
+type MessageRecordPayloadV1 struct {
+	FromSession              string            `json:"from_session"`
+	ToSession                string            `json:"to_session"`
+	ThreadID                 *string           `json:"thread_id,omitempty"`
+	IdempotencyKey           *string           `json:"idempotency_key,omitempty"`
+	Body                     string            `json:"body"`
+	Metadata                 map[string]string `json:"metadata,omitempty"`
+	DeliveryState            string            `json:"delivery_state"`
+	DeliveredAtMs            *int64            `json:"delivered_at_ms,omitempty"`
+	RevokedAtMs              *int64            `json:"revoked_at_ms,omitempty"`
+	CreatedAtMs              int64             `json:"created_at_ms"`
+	AckState                 string            `json:"ack_state"`
+	AckUpdatedAtMs           *int64            `json:"ack_updated_at_ms,omitempty"`
+	AckNote                  *string           `json:"ack_note,omitempty"`
+	RequireAck               bool              `json:"require_ack"`
+	AckTimeoutSeconds        *uint64           `json:"ack_timeout_seconds,omitempty"`
+	AckDeadlineAtMs          *int64            `json:"ack_deadline_at_ms,omitempty"`
+	DeliveryAttempts         uint32            `json:"delivery_attempts"`
+	AckExpired               bool              `json:"ack_expired"`
+	UnreadAlertAtMs          *int64            `json:"unread_alert_at_ms,omitempty"`
+	UnreadAlertSentAtMs      *int64            `json:"unread_alert_sent_at_ms,omitempty"`
+	AckExpiryAlertSentAtMs   *int64            `json:"ack_expiry_alert_sent_at_ms,omitempty"`
+	UnreadSurfacedAtMs       *int64            `json:"unread_surfaced_at_ms,omitempty"`
+	UnreadResolvedNotifiedMs *int64            `json:"unread_resolved_notified_at_ms,omitempty"`
+	OriginNode               *string           `json:"origin_node,omitempty"`
+	OriginMessageID          *int64            `json:"origin_message_id,omitempty"`
+	EnvelopeID               *string           `json:"envelope_id,omitempty"`
+}
+
+// NewMessageRecordPayloadV1 projects msg into its canonical v1 JSON persistence payload.
+func NewMessageRecordPayloadV1(msg MessageRecord) MessageRecordPayloadV1 {
+	var idemKey *string
+	if msg.IdempotencyKey != nil {
+		s := msg.IdempotencyKey.String()
+		idemKey = &s
+	}
+	var originNode *string
+	if msg.OriginNode != nil {
+		s := msg.OriginNode.String()
+		originNode = &s
+	}
+	var originMsgID *int64
+	if msg.OriginMessageID != nil {
+		v := msg.OriginMessageID.Int64()
+		originMsgID = &v
+	}
+	var envelopeID *string
+	if msg.EnvelopeID != nil {
+		s := msg.EnvelopeID.String()
+		envelopeID = &s
+	}
+	return MessageRecordPayloadV1{
+		FromSession:              msg.FromSession.String(),
+		ToSession:                msg.ToSession.String(),
+		ThreadID:                 cloneStringPtr(msg.ThreadID),
+		IdempotencyKey:           idemKey,
+		Body:                     msg.Body,
+		Metadata:                 cloneStringMapOrNil(msg.Metadata),
+		DeliveryState:            string(msg.Status.State()),
+		DeliveredAtMs:            timestampPtrToInt64Ptr(msg.Status.DeliveredAt()),
+		RevokedAtMs:              timestampPtrToInt64Ptr(msg.Status.RevokedAt()),
+		CreatedAtMs:              msg.CreatedAt.Int64(),
+		AckState:                 string(msg.AckState),
+		AckUpdatedAtMs:           timestampPtrToInt64Ptr(msg.AckUpdatedAtMs),
+		AckNote:                  cloneStringPtr(msg.AckNote),
+		RequireAck:               msg.RequireAck,
+		AckTimeoutSeconds:        cloneUint64Ptr(msg.AckTimeoutSeconds),
+		AckDeadlineAtMs:          timestampPtrToInt64Ptr(msg.AckDeadlineAtMs),
+		DeliveryAttempts:         msg.DeliveryAttempts,
+		AckExpired:               msg.AckExpired,
+		UnreadAlertAtMs:          timestampPtrToInt64Ptr(msg.UnreadAlertAt),
+		UnreadAlertSentAtMs:      timestampPtrToInt64Ptr(msg.UnreadAlertSentAt),
+		AckExpiryAlertSentAtMs:   timestampPtrToInt64Ptr(msg.AckExpiryAlertSentAt),
+		UnreadSurfacedAtMs:       timestampPtrToInt64Ptr(msg.UnreadSurfacedAt),
+		UnreadResolvedNotifiedMs: timestampPtrToInt64Ptr(msg.UnreadResolvedNotifiedAt),
+		OriginNode:               originNode,
+		OriginMessageID:          originMsgID,
+		EnvelopeID:               envelopeID,
+	}
+}
+
+// Clone returns a deep copy of MessageRecordPayloadV1.
+func (p MessageRecordPayloadV1) Clone() MessageRecordPayloadV1 {
+	out := p
+	out.ThreadID = cloneStringPtr(p.ThreadID)
+	out.IdempotencyKey = cloneStringPtr(p.IdempotencyKey)
+	out.Metadata = cloneStringMapOrNil(p.Metadata)
+	out.DeliveredAtMs = cloneInt64Ptr(p.DeliveredAtMs)
+	out.RevokedAtMs = cloneInt64Ptr(p.RevokedAtMs)
+	out.AckUpdatedAtMs = cloneInt64Ptr(p.AckUpdatedAtMs)
+	out.AckNote = cloneStringPtr(p.AckNote)
+	out.AckTimeoutSeconds = cloneUint64Ptr(p.AckTimeoutSeconds)
+	out.AckDeadlineAtMs = cloneInt64Ptr(p.AckDeadlineAtMs)
+	out.UnreadAlertAtMs = cloneInt64Ptr(p.UnreadAlertAtMs)
+	out.UnreadAlertSentAtMs = cloneInt64Ptr(p.UnreadAlertSentAtMs)
+	out.AckExpiryAlertSentAtMs = cloneInt64Ptr(p.AckExpiryAlertSentAtMs)
+	out.UnreadSurfacedAtMs = cloneInt64Ptr(p.UnreadSurfacedAtMs)
+	out.UnreadResolvedNotifiedMs = cloneInt64Ptr(p.UnreadResolvedNotifiedMs)
+	out.OriginNode = cloneStringPtr(p.OriginNode)
+	out.OriginMessageID = cloneInt64Ptr(p.OriginMessageID)
+	out.EnvelopeID = cloneStringPtr(p.EnvelopeID)
+	return out
+}
+
+// ToMessageRecord validates and decodes p with rawID into a canonical MessageRecord.
+func (p MessageRecordPayloadV1) ToMessageRecord(rawID int64) (MessageRecord, error) {
+	id, err := NewMessageId(rawID)
+	if err != nil {
+		return MessageRecord{}, err
+	}
+	fromSession, err := ParseSessionId(p.FromSession)
+	if err != nil {
+		return MessageRecord{}, err
+	}
+	toSession, err := ParseSessionId(p.ToSession)
+	if err != nil {
+		return MessageRecord{}, err
+	}
+	var idemKey *IdempotencyKey
+	if p.IdempotencyKey != nil {
+		parsed, err := ParseIdempotencyKey(*p.IdempotencyKey)
+		if err != nil {
+			return MessageRecord{}, err
+		}
+		idemKey = &parsed
+	}
+	deliveryState, err := ParseDeliveryState(p.DeliveryState)
+	if err != nil {
+		return MessageRecord{}, err
+	}
+	deliveredAt, err := int64PtrToTimestampPtr(p.DeliveredAtMs)
+	if err != nil {
+		return MessageRecord{}, err
+	}
+	revokedAt, err := int64PtrToTimestampPtr(p.RevokedAtMs)
+	if err != nil {
+		return MessageRecord{}, err
+	}
+	status, err := DeliveryStatusFromParts(deliveryState, deliveredAt, revokedAt)
+	if err != nil {
+		return MessageRecord{}, err
+	}
+	createdAt, err := NewTimestampMs(p.CreatedAtMs)
+	if err != nil {
+		return MessageRecord{}, err
+	}
+	ackState, err := ParseAckState(p.AckState)
+	if err != nil {
+		return MessageRecord{}, err
+	}
+	ackUpdatedAt, err := int64PtrToTimestampPtr(p.AckUpdatedAtMs)
+	if err != nil {
+		return MessageRecord{}, err
+	}
+	ackDeadlineAt, err := int64PtrToTimestampPtr(p.AckDeadlineAtMs)
+	if err != nil {
+		return MessageRecord{}, err
+	}
+	unreadAlertAt, err := int64PtrToTimestampPtr(p.UnreadAlertAtMs)
+	if err != nil {
+		return MessageRecord{}, err
+	}
+	unreadAlertSentAt, err := int64PtrToTimestampPtr(p.UnreadAlertSentAtMs)
+	if err != nil {
+		return MessageRecord{}, err
+	}
+	ackExpiryAlertSentAt, err := int64PtrToTimestampPtr(p.AckExpiryAlertSentAtMs)
+	if err != nil {
+		return MessageRecord{}, err
+	}
+	unreadSurfacedAt, err := int64PtrToTimestampPtr(p.UnreadSurfacedAtMs)
+	if err != nil {
+		return MessageRecord{}, err
+	}
+	unreadResolvedNotifiedAt, err := int64PtrToTimestampPtr(p.UnreadResolvedNotifiedMs)
+	if err != nil {
+		return MessageRecord{}, err
+	}
+	var originNode *NodeId
+	if p.OriginNode != nil {
+		parsed, err := ParseNodeId(*p.OriginNode)
+		if err != nil {
+			return MessageRecord{}, err
+		}
+		originNode = &parsed
+	}
+	var originMsgID *MessageId
+	if p.OriginMessageID != nil {
+		parsed, err := NewMessageId(*p.OriginMessageID)
+		if err != nil {
+			return MessageRecord{}, err
+		}
+		originMsgID = &parsed
+	}
+	var envelopeID *EnvelopeId
+	if p.EnvelopeID != nil {
+		parsed, err := ParseEnvelopeId(*p.EnvelopeID)
+		if err != nil {
+			return MessageRecord{}, err
+		}
+		envelopeID = &parsed
+	}
+	return MessageRecord{
+		ID:                       id,
+		FromSession:              fromSession,
+		ToSession:                toSession,
+		ThreadID:                 cloneStringPtr(p.ThreadID),
+		IdempotencyKey:           idemKey,
+		Body:                     p.Body,
+		Metadata:                 cloneStringMap(p.Metadata),
+		Status:                   status,
+		CreatedAt:                createdAt,
+		AckState:                 ackState,
+		AckUpdatedAtMs:           ackUpdatedAt,
+		AckNote:                  cloneStringPtr(p.AckNote),
+		RequireAck:               p.RequireAck,
+		AckTimeoutSeconds:        cloneUint64Ptr(p.AckTimeoutSeconds),
+		AckDeadlineAtMs:          ackDeadlineAt,
+		DeliveryAttempts:         p.DeliveryAttempts,
+		AckExpired:               p.AckExpired,
+		UnreadAlertAt:            unreadAlertAt,
+		UnreadAlertSentAt:        unreadAlertSentAt,
+		AckExpiryAlertSentAt:     ackExpiryAlertSentAt,
+		UnreadSurfacedAt:         unreadSurfacedAt,
+		UnreadResolvedNotifiedAt: unreadResolvedNotifiedAt,
+		OriginNode:               originNode,
+		OriginMessageID:          originMsgID,
+		EnvelopeID:               envelopeID,
+	}, nil
+}
+
+// MessageRecordV1 is the deterministic v1 JSON persistence DTO for MessageRecord
+// stored in active bbolt buckets.
+type MessageRecordV1 struct {
+	ID int64 `json:"id"`
+	MessageRecordPayloadV1
+}
+
+// NewMessageRecordV1 projects msg into its canonical v1 JSON persistence DTO.
+func NewMessageRecordV1(msg MessageRecord) MessageRecordV1 {
+	return MessageRecordV1{
+		ID:                     msg.ID.Int64(),
+		MessageRecordPayloadV1: NewMessageRecordPayloadV1(msg),
+	}
+}
+
+// ToMessageRecord validates and decodes d into a canonical MessageRecord.
+func (d MessageRecordV1) ToMessageRecord() (MessageRecord, error) {
+	return d.MessageRecordPayloadV1.ToMessageRecord(d.ID)
+}
+
+// MarshalMessageRecordV1 encodes msg into canonical v1 JSON persistence bytes.
+func MarshalMessageRecordV1(msg MessageRecord) ([]byte, error) {
+	return json.Marshal(NewMessageRecordV1(msg))
+}
+
+// UnmarshalMessageRecordV1 decodes and validates canonical v1 JSON persistence bytes.
+func UnmarshalMessageRecordV1(raw []byte) (MessageRecord, error) {
+	var dto MessageRecordV1
+	if err := json.Unmarshal(raw, &dto); err != nil {
+		return MessageRecord{}, err
+	}
+	return dto.ToMessageRecord()
+}
+
+func timestampPtrToInt64Ptr(p *TimestampMs) *int64 {
+	if p == nil {
+		return nil
+	}
+	v := p.Int64()
+	return &v
+}
+
+func int64PtrToTimestampPtr(p *int64) (*TimestampMs, error) {
+	if p == nil {
+		return nil, nil
+	}
+	ts, err := NewTimestampMs(*p)
+	if err != nil {
+		return nil, err
+	}
+	return &ts, nil
+}
+
+func cloneInt64Ptr(p *int64) *int64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneStringMapOrNil(m map[string]string) map[string]string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	maps.Copy(out, m)
+	return out
 }
 
 func stringPtrEqual(a, b *string) bool {

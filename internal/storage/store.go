@@ -166,6 +166,56 @@ type ApplyFederatedRevokeInput struct {
 	RevokedAt  core.TimestampMs
 }
 
+// SessionWrite pairs a SessionRecord with its protected status for atomic delta persistence.
+type SessionWrite struct {
+	Record    core.SessionRecord
+	Protected bool
+}
+
+// StateDelta captures the minimal, targeted mutations produced by a single BrokerStore
+// operation. Planning a StateDelta reads current state without mutating it or cloning
+// unaffected records; applying a StateDelta updates in-memory state in O(|delta|) time
+// only after durable persistence (if any) succeeds.
+type StateDelta struct {
+	PutSessions       []SessionWrite
+	DeleteSessions    []core.SessionId
+	PutSecrets        map[core.SessionId]core.SessionSecret
+	DeleteSecrets     []core.SessionId
+	PutMessages       []core.MessageRecord
+	DeleteMessages    []core.MessageRecord
+	PutMcpSessions    []StoredMcpSession
+	DeleteMcpSessions []string
+	NextMessageID     *int64
+}
+
+// IsEmpty reports whether d carries zero state mutations.
+func (d StateDelta) IsEmpty() bool {
+	return len(d.PutSessions) == 0 &&
+		len(d.DeleteSessions) == 0 &&
+		len(d.PutSecrets) == 0 &&
+		len(d.DeleteSecrets) == 0 &&
+		len(d.PutMessages) == 0 &&
+		len(d.DeleteMessages) == 0 &&
+		len(d.PutMcpSessions) == 0 &&
+		len(d.DeleteMcpSessions) == 0 &&
+		d.NextMessageID == nil
+}
+
+// FederationLookupFunc resolves a persisted message by its (origin_node, envelope_id) pair.
+type FederationLookupFunc func(originNode core.NodeId, envelopeID core.EnvelopeId) (core.MessageRecord, bool, error)
+
+// StateEngineHooks configures optional persistence and index-lookup callbacks invoked
+// by StateEngine while holding its exclusive write lock.
+type StateEngineHooks struct {
+	// CommitDelta persists delta atomically before StateEngine applies it in memory.
+	// Returning a non-nil error leaves in-memory state unchanged.
+	CommitDelta func(delta StateDelta) error
+
+	// LookupFederation resolves (originNode, envelopeID) via a durable secondary index
+	// (such as bbolt's bucketFederationIndex) while the engine write lock is held.
+	LookupFederation FederationLookupFunc
+}
+
 // BrokerStore is the persistence effect boundary separating storage from pure domain logic
 // and transport handlers.
 type BrokerStore interface {

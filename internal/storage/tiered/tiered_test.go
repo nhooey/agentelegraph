@@ -20,6 +20,7 @@ import (
 	"github.com/nhooey/agentelegraph/internal/storage"
 	"github.com/nhooey/agentelegraph/internal/storage/archive"
 	"github.com/nhooey/agentelegraph/internal/storage/bbolt"
+	"github.com/nhooey/agentelegraph/internal/storage/storagetest"
 	"github.com/nhooey/agentelegraph/internal/storage/tiered"
 )
 
@@ -1052,5 +1053,56 @@ func TestBrokerTieredHotPathAndUnlockedArchiveDecompression(t *testing.T) {
 	}
 	if healthChecksInArchive.Load() <= beforeReg {
 		t.Fatalf("expected svc.Register(IncludeRecentMessages) to open archive partitions outside storeMu")
+	}
+}
+
+func TestTieredStoreBrokerStoreContractAndEmbeddingParity(t *testing.T) {
+	// Exercise the entire BrokerStore contract through embedded storage.BrokerStore
+	// plus archive-aware overrides on TieredStore.
+	storagetest.RunBrokerStoreContract(t, func(t *testing.T) storage.BrokerStore {
+		t.Helper()
+		dir := t.TempDir()
+		active, err := bbolt.Open(filepath.Join(dir, "active.bbolt"), nil)
+		if err != nil {
+			t.Fatalf("bbolt.Open: %v", err)
+		}
+		t.Cleanup(func() { _ = active.Close() })
+		ts, err := tiered.New(tiered.Options{
+			Active:           active,
+			ArchiveDir:       filepath.Join(dir, "archive"),
+			IncludeInQueries: true,
+		})
+		if err != nil {
+			t.Fatalf("tiered.New: %v", err)
+		}
+		return ts
+	})
+
+	// Verify overrides stay active through a storage.BrokerStore interface variable
+	// and through WithUnlockedArchiveIO shallow copies.
+	fx := buildFixture(t)
+	var unlockedCalls atomic.Int32
+	wrapped := fx.tiered.WithUnlockedArchiveIO(func(fn func() error) error {
+		unlockedCalls.Add(1)
+		return fn()
+	})
+
+	gotArchived, err := wrapped.GetMessage(fx.alice, fx.janDeliveredID)
+	if err != nil || gotArchived.Body != "jan delivered message" {
+		t.Fatalf("wrapped.GetMessage(archived): msg=%+v err=%v", gotArchived, err)
+	}
+	if unlockedCalls.Load() == 0 {
+		t.Fatal("expected WithUnlockedArchiveIO hook to execute on archived GetMessage")
+	}
+	if _, err := wrapped.AckMessage(core.AckMessageInput{
+		CallerSession: fx.bob,
+		MessageID:     fx.febAckedID,
+		Status:        core.AckStatusFinished,
+		Now:           fx.now,
+	}); !core.HasErrorCode(err, core.ErrCodeArchivedReadOnly) {
+		t.Fatalf("wrapped.AckMessage(archived) = %v, want ErrCodeArchivedReadOnly", err)
+	}
+	if _, err := wrapped.RevokeMessage(fx.alice, fx.janDeliveredID, fx.now); !core.HasErrorCode(err, core.ErrCodeMessageNotRevocable) {
+		t.Fatalf("wrapped.RevokeMessage(archived) = %v, want ErrCodeMessageNotRevocable", err)
 	}
 }

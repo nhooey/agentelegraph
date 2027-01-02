@@ -7,7 +7,6 @@ import (
 	"slices"
 
 	"github.com/nhooey/agentelegraph/internal/core"
-	"github.com/nhooey/agentelegraph/internal/core/alerts"
 	"github.com/nhooey/agentelegraph/internal/core/query"
 	"github.com/nhooey/agentelegraph/internal/storage"
 )
@@ -38,12 +37,14 @@ type Options struct {
 	IncludeInQueries bool
 }
 
-// TieredStore implements storage.BrokerStore by composing an active store with a
-// manifest-pruned ArchiveReader. Read-only operations transparently merge active and
-// archived messages deduplicated by MessageId (active wins), while mutating operations
-// enforce terminal archive immutability.
+// TieredStore implements storage.BrokerStore by embedding an active store and composing it
+// with a manifest-pruned ArchiveReader. Promoted storage.BrokerStore methods (including
+// DrainUnread and DrainMatchingReply) operate exclusively on the active store because
+// archived messages are terminal and immutable, while overridden read and mutation methods
+// transparently merge active and archived messages (active wins) and enforce terminal
+// archive immutability.
 type TieredStore struct {
-	active           storage.BrokerStore
+	storage.BrokerStore
 	archive          *ArchiveReader
 	includeInQueries bool
 	runArchiveIO     func(fn func() error) error
@@ -61,7 +62,7 @@ func New(opts Options) (*TieredStore, error) {
 		reader = NewArchiveReader(opts.ArchiveDir)
 	}
 	return &TieredStore{
-		active:           opts.Active,
+		BrokerStore:      opts.Active,
 		archive:          reader,
 		includeInQueries: opts.IncludeInQueries,
 	}, nil
@@ -83,30 +84,6 @@ func (s *TieredStore) execArchiveIO(fn func() error) error {
 		return s.runArchiveIO(fn)
 	}
 	return fn()
-}
-
-func (s *TieredStore) HealthCheck() error {
-	return s.active.HealthCheck()
-}
-
-func (s *TieredStore) ListSessions(now core.TimestampMs, ttlSeconds uint64) ([]core.PeerSummary, error) {
-	return s.active.ListSessions(now, ttlSeconds)
-}
-
-func (s *TieredStore) GetSession(sessionID core.SessionId) (*core.SessionRecord, error) {
-	return s.active.GetSession(sessionID)
-}
-
-func (s *TieredStore) VerifySessionSecret(sessionID core.SessionId, secret core.SessionSecret) (bool, error) {
-	return s.active.VerifySessionSecret(sessionID, secret)
-}
-
-func (s *TieredStore) Register(input core.RegisterInput) (storage.StoredRegistration, error) {
-	return s.active.Register(input)
-}
-
-func (s *TieredStore) MarkSessionExited(sessionID core.SessionId, exitedAt core.TimestampMs) (bool, error) {
-	return s.active.MarkSessionExited(sessionID, exitedAt)
 }
 
 // ListMessages merges active and archived conversation history scoped to q.CallerSession
@@ -137,7 +114,7 @@ func (s *TieredStore) ListMessagesByState(
 		return s.listActiveMessagesByState(q, states)
 	}
 
-	snap, ok := s.active.(StateSnapshotter)
+	snap, ok := s.BrokerStore.(StateSnapshotter)
 	if !ok {
 		return nil, storage.NewUnsupportedError("tiered ListMessages requires active store implementing StateSnapshotter")
 	}
@@ -201,11 +178,11 @@ func (s *TieredStore) ListMessagesByState(
 
 func (s *TieredStore) listActiveMessagesByState(q core.MessageHistoryQuery, states []core.DeliveryState) ([]core.MessageRecord, error) {
 	if len(states) == 0 {
-		return s.active.ListMessages(q)
+		return s.BrokerStore.ListMessages(q)
 	}
-	snap, ok := s.active.(StateSnapshotter)
+	snap, ok := s.BrokerStore.(StateSnapshotter)
 	if !ok {
-		all, err := s.active.ListMessages(q)
+		all, err := s.BrokerStore.ListMessages(q)
 		if err != nil {
 			return nil, err
 		}
@@ -262,7 +239,7 @@ func (s *TieredStore) GetMessage(callerSession core.SessionId, messageID core.Me
 
 // GetMessageWithArchive looks up messageID with an optional per-request includeArchive override.
 func (s *TieredStore) GetMessageWithArchive(callerSession core.SessionId, messageID core.MessageId, includeArchive *bool) (core.MessageRecord, error) {
-	msg, err := s.active.GetMessage(callerSession, messageID)
+	msg, err := s.BrokerStore.GetMessage(callerSession, messageID)
 	if err == nil {
 		return msg, nil
 	}
@@ -295,33 +272,10 @@ func (s *TieredStore) GetMessageWithArchive(callerSession core.SessionId, messag
 	return archived.Clone(), nil
 }
 
-func (s *TieredStore) SendMessage(input core.SendMessageInput) (storage.StoredMessage, error) {
-	return s.active.SendMessage(input)
-}
-
-func (s *TieredStore) SendMessagesBatch(inputs []core.SendMessageInput) ([]storage.StoredMessage, error) {
-	return s.active.SendMessagesBatch(inputs)
-}
-
-// DrainUnread consults ONLY the active store; archived messages are terminal and immutable.
-func (s *TieredStore) DrainUnread(sessionID core.SessionId, now core.TimestampMs, redelivery core.RedeliveryPolicy) ([]core.MessageRecord, error) {
-	return s.active.DrainUnread(sessionID, now, redelivery)
-}
-
-// DrainMatchingReply consults ONLY the active store; archived messages are terminal and immutable.
-func (s *TieredStore) DrainMatchingReply(
-	toSession, fromSession core.SessionId,
-	threadID *string,
-	since, now core.TimestampMs,
-	redelivery core.RedeliveryPolicy,
-) (*core.MessageRecord, error) {
-	return s.active.DrainMatchingReply(toSession, fromSession, threadID, since, now, redelivery)
-}
-
 // AckMessage delegates to the active store and rejects archived targets with ErrCodeArchivedReadOnly
 // (or ErrCodeUnauthorizedAck if caller is not the recipient) rather than ErrCodeUnknownMessage.
 func (s *TieredStore) AckMessage(input core.AckMessageInput) (core.MessageRecord, error) {
-	msg, err := s.active.AckMessage(input)
+	msg, err := s.BrokerStore.AckMessage(input)
 	if err == nil || !core.HasErrorCode(err, core.ErrCodeUnknownMessage) {
 		return msg, err
 	}
@@ -357,7 +311,7 @@ func (s *TieredStore) AckMessage(input core.AckMessageInput) (core.MessageRecord
 // RevokeMessage delegates to the active store and rejects archived targets with ErrCodeMessageNotRevocable
 // (or ErrCodeUnauthorizedSession if caller is not the sender) rather than ErrCodeUnknownMessage.
 func (s *TieredStore) RevokeMessage(fromSession core.SessionId, messageID core.MessageId, now core.TimestampMs) (core.MessageRecord, error) {
-	msg, err := s.active.RevokeMessage(fromSession, messageID, now)
+	msg, err := s.BrokerStore.RevokeMessage(fromSession, messageID, now)
 	if err == nil || !core.HasErrorCode(err, core.ErrCodeUnknownMessage) {
 		return msg, err
 	}
@@ -397,15 +351,15 @@ func (s *TieredStore) Query(q query.Query, ctx query.StorageQueryContext) (query
 		return query.QueryResponse{}, storage.NewDomainError(err)
 	}
 	if !q.NeedsArchive(s.includeInQueries) {
-		return s.active.Query(q, ctx)
+		return s.BrokerStore.Query(q, ctx)
 	}
 
 	bounds := query.ArchiveScanBoundsFromQuery(q, ctx.Now)
 	if bounds.IsEmpty() {
-		return s.active.Query(q, ctx)
+		return s.BrokerStore.Query(q, ctx)
 	}
 
-	snap, ok := s.active.(StateSnapshotter)
+	snap, ok := s.BrokerStore.(StateSnapshotter)
 	if !ok {
 		return query.QueryResponse{}, storage.NewUnsupportedError("tiered Query requires active store implementing StateSnapshotter")
 	}
@@ -431,72 +385,4 @@ func (s *TieredStore) Query(q query.Query, ctx query.StorageQueryContext) (query
 		return query.QueryResponse{}, err
 	}
 	return resp, nil
-}
-
-func (s *TieredStore) CallerAwareness(req query.CallerAwarenessRequest) (query.RawCallerAwareness, error) {
-	return s.active.CallerAwareness(req)
-}
-
-func (s *TieredStore) MarkOutboundUnreadSurfaced(fromSession core.SessionId, messageIDs []core.MessageId, now core.TimestampMs) (int, error) {
-	return s.active.MarkOutboundUnreadSurfaced(fromSession, messageIDs, now)
-}
-
-func (s *TieredStore) ClaimResolvedOutboundUnreads(fromSession core.SessionId, now core.TimestampMs) ([]query.ResolvedOutboundSummary, error) {
-	return s.active.ClaimResolvedOutboundUnreads(fromSession, now)
-}
-
-func (s *TieredStore) ClaimAndEnqueueDueAlerts(kind alerts.AlertSweepKind, ctx storage.AlertSweepContext) (alerts.AlertSweepOutcome, error) {
-	return s.active.ClaimAndEnqueueDueAlerts(kind, ctx)
-}
-
-func (s *TieredStore) PruneExpired(now core.TimestampMs, ttlSeconds uint64) (int, error) {
-	return s.active.PruneExpired(now, ttlSeconds)
-}
-
-func (s *TieredStore) LoadMcpSession(mcpSessionID string) (*storage.StoredMcpSession, error) {
-	return s.active.LoadMcpSession(mcpSessionID)
-}
-
-func (s *TieredStore) SaveMcpSession(session storage.StoredMcpSession) error {
-	return s.active.SaveMcpSession(session)
-}
-
-func (s *TieredStore) BindMcpSession(mcpSessionID string, boundSessionID core.SessionId, sessionEpoch uint64, updatedAtMs core.TimestampMs) error {
-	return s.active.BindMcpSession(mcpSessionID, boundSessionID, sessionEpoch, updatedAtMs)
-}
-
-func (s *TieredStore) DeleteMcpSession(mcpSessionID string) error {
-	return s.active.DeleteMcpSession(mcpSessionID)
-}
-
-func (s *TieredStore) CountMcpSessionsForBinding(sessionID core.SessionId, sessionEpoch uint64) (int, error) {
-	return s.active.CountMcpSessionsForBinding(sessionID, sessionEpoch)
-}
-
-func (s *TieredStore) PruneDetachedMcpSessions(now core.TimestampMs, ttlSeconds uint64, maxDetached int) (int, error) {
-	return s.active.PruneDetachedMcpSessions(now, ttlSeconds, maxDetached)
-}
-
-func (s *TieredStore) RecordFederatedOutbound(input storage.RecordFederatedOutboundInput) (storage.StoredMessage, error) {
-	return s.active.RecordFederatedOutbound(input)
-}
-
-func (s *TieredStore) PromoteFederatedOutboundToPending(originNode core.NodeId, envelopeID core.EnvelopeId) (storage.FederatedStateOutcome, error) {
-	return s.active.PromoteFederatedOutboundToPending(originNode, envelopeID)
-}
-
-func (s *TieredStore) IngestFederatedMessage(input storage.IngestFederatedMessageInput) (storage.StoredMessage, error) {
-	return s.active.IngestFederatedMessage(input)
-}
-
-func (s *TieredStore) ApplyFederatedDeliveryReceipt(input storage.ApplyFederatedDeliveryReceiptInput) (storage.FederatedStateOutcome, error) {
-	return s.active.ApplyFederatedDeliveryReceipt(input)
-}
-
-func (s *TieredStore) ApplyFederatedAck(input storage.ApplyFederatedAckInput) (storage.FederatedStateOutcome, error) {
-	return s.active.ApplyFederatedAck(input)
-}
-
-func (s *TieredStore) ApplyFederatedRevoke(input storage.ApplyFederatedRevokeInput) (storage.FederatedStateOutcome, error) {
-	return s.active.ApplyFederatedRevoke(input)
 }
