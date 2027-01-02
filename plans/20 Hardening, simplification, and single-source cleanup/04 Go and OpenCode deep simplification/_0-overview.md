@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - push-bridge-http-wait-simplification
   - opencode-stateless-http-wait-and-flake-tests

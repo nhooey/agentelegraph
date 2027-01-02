@@ -1,5 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
@@ -7,15 +14,23 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 import AgentelegraphDefaultPlugin, {
   AgentelegraphPlugin,
   AgentelegraphV2Plugin,
+  PLUGIN_VERSION,
   extractWaitEnvelope,
+  fnv1a64Hex,
   formatCallerAwarenessFooter,
+  formatOsc2Sequence,
   hasControlCharacter,
+  loadPluginConfig,
   normalizeSafeMetadataValue,
+  parseConfigYaml,
   planMuxTitleCommands,
+  planTitleSync,
   renderInboundForToast,
   resolveBrokerBaseUrl,
   resolveBrokerUrl,
   resolveStateFilePath,
+  sanitizeStateSessionFilename,
+  syncTerminalTitleBestEffort,
 } from "./agentelegraph.ts";
 import type {
   OpenCodeV2ToolAfterEvent,
@@ -33,11 +48,20 @@ interface RecordedFetch {
 const originalFetch = globalThis.fetch;
 const originalEnv = { ...process.env };
 const originalConsoleError = console.error;
+let tempRoot = "";
 let tempStateHome = "";
+let tempConfigHome = "";
 
 beforeEach(() => {
-  tempStateHome = mkdtempSync(join(tmpdir(), "agentelegraph-opencode-test-"));
+  tempRoot = mkdtempSync(join(tmpdir(), "agentelegraph-opencode-test-"));
+  tempStateHome = join(tempRoot, "state");
+  tempConfigHome = join(tempRoot, "config");
+  mkdirSync(tempStateHome, { recursive: true });
+  mkdirSync(tempConfigHome, { recursive: true });
   process.env.XDG_STATE_HOME = tempStateHome;
+  process.env.XDG_CONFIG_HOME = tempConfigHome;
+  process.env.AGENTELEGRAPH_SYSTEM_CONFIG = join(tempRoot, "nonexistent-system.yaml");
+  delete process.env.AGENTELEGRAPH_DISABLE;
   delete process.env.AGENTELEGRAPH_URL;
   delete process.env.AGENTELEGRAPH_HOST;
   delete process.env.AGENTELEGRAPH_PORT;
@@ -45,10 +69,12 @@ beforeEach(() => {
   delete process.env.AGENTELEGRAPH__SERVER__HOST;
   delete process.env.AGENTELEGRAPH__SERVER__PORT;
   delete process.env.AGENTELEGRAPH__SERVER__MCP_PATH;
+  delete process.env.AGENTELEGRAPH__DISPLAY__PROGRAMMATIC_RENDER;
   delete process.env.AGENTELEGRAPH_LAUNCH_NAME;
   delete process.env.AGENTELEGRAPH_LAUNCH_MODE;
   delete process.env.AGENTELEGRAPH__LAUNCH__MODE;
-  delete process.env.AGENTELEGRAPH__PLUGINS__MULTIPLEXER__SYNC_TITLE;
+  delete process.env.AGENTELEGRAPH__MULTIPLEXER__SYNC_TITLE;
+  delete process.env.AGENTELEGRAPH__MULTIPLEXER__FALLBACK;
   delete process.env.TMUX;
   delete process.env.TMUX_PANE;
 });
@@ -62,9 +88,11 @@ afterEach(() => {
     }
   }
   Object.assign(process.env, originalEnv);
-  if (tempStateHome) {
-    rmSync(tempStateHome, { recursive: true, force: true });
+  if (tempRoot) {
+    rmSync(tempRoot, { recursive: true, force: true });
+    tempRoot = "";
     tempStateHome = "";
+    tempConfigHome = "";
   }
 });
 
@@ -148,7 +176,13 @@ function makeMockClient(
   };
 }
 
-describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
+const FAST_TEST_OPTIONS = {
+  initialRetryDelayMs: 2,
+  maxRetryDelayMs: 8,
+  fastFetchTimeoutMs: 500,
+};
+
+describe("OpenCode agentelegraph plugin", () => {
   it("resolves broker URL and origin from AGENTELEGRAPH_URL, AGENTELEGRAPH__* overrides, IPv6, and custom paths", () => {
     process.env.AGENTELEGRAPH_URL = "http://127.0.0.1:9999/custom/mcp";
     assert.equal(resolveBrokerUrl(), "http://127.0.0.1:9999/custom/mcp");
@@ -171,7 +205,83 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
     assert.equal(resolveBrokerBaseUrl(), "http://[::1]:7555");
   });
 
-  it("plans tmux -t <TMUX_PANE> -- title commands safely and respects AGENTELEGRAPH__LAUNCH__* flags", () => {
+  it("layers system config.yaml, user config.yaml, and AGENTELEGRAPH__* env overrides cleanly", () => {
+    const systemCfgPath = join(tempRoot, "system.yaml");
+    const userCfgDir = join(tempConfigHome, "agentelegraph");
+    mkdirSync(userCfgDir, { recursive: true });
+    const userCfgPath = join(userCfgDir, "config.yaml");
+
+    writeFileSync(
+      systemCfgPath,
+      [
+        "# system config",
+        "storage:",
+        "  archive:",
+        "    rules:",
+        "      - name: keep",
+        "        server:",
+        "          host: wrong-nested-list-item",
+        "server:",
+        '  host: "::1" # ipv6 loopback',
+        "  port: 8444",
+        '  mcp_path: "/sys-mcp"',
+        "display:",
+        "  programmatic_render: never # disable toasts",
+        "multiplexer:",
+        "  sync_title: false",
+        "  fallback: none",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    process.env.AGENTELEGRAPH_SYSTEM_CONFIG = systemCfgPath;
+
+    const sysOnly = loadPluginConfig();
+    assert.deepEqual(sysOnly, {
+      server: { host: "::1", port: "8444", mcpPath: "/sys-mcp" },
+      display: { programmaticRender: "never" },
+      multiplexer: { syncTitle: false, fallback: "none" },
+    });
+    assert.equal(resolveBrokerUrl(), "http://[::1]:8444/sys-mcp");
+    assert.equal(resolveBrokerBaseUrl(), "http://[::1]:8444");
+
+    // Sparse user config overrides only specified keys while preserving system values.
+    writeFileSync(
+      userCfgPath,
+      [
+        "server: { port: 9555 }",
+        "multiplexer:",
+        "  sync_title: true",
+        "  fallback: 'osc2'",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const merged = loadPluginConfig();
+    assert.deepEqual(merged, {
+      server: { host: "::1", port: "9555", mcpPath: "/sys-mcp" },
+      display: { programmaticRender: "never" },
+      multiplexer: { syncTitle: true, fallback: "osc2" },
+    });
+
+    // Env overrides beat both system and user YAML.
+    process.env.AGENTELEGRAPH__SERVER__PORT = "9666";
+    process.env.AGENTELEGRAPH__DISPLAY__PROGRAMMATIC_RENDER = "auto";
+    process.env.AGENTELEGRAPH__MULTIPLEXER__FALLBACK = "none";
+    const envOverridden = loadPluginConfig();
+    assert.equal(envOverridden.server.port, "9666");
+    assert.equal(envOverridden.display.programmaticRender, "auto");
+    assert.equal(envOverridden.multiplexer.fallback, "none");
+
+    // Block scalars and comments inside quoted strings do not corrupt parsing.
+    const parsed = parseConfigYaml(
+      'server:\n  host: "127.0.0.1" # keep\nnotes: |\n  server:\n    host: ignored\nmultiplexer:\n  fallback: osc2\n',
+    );
+    assert.equal(parsed["server.host"], "127.0.0.1");
+    assert.equal(parsed["multiplexer.fallback"], "osc2");
+  });
+
+  it("plans tmux -t <TMUX_PANE> -- commands, OSC 2 fallback, and respects multiplexer.{sync_title,fallback}", async () => {
     process.env.TMUX = "/tmp/tmux-1000/default,123,0";
     process.env.TMUX_PANE = "%42";
     assert.deepEqual(planMuxTitleCommands("-review"), [
@@ -183,15 +293,65 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
       { program: "tmux", args: ["rename-window", "--", "worker-a"] },
     ]);
 
-    process.env.AGENTELEGRAPH__PLUGINS__MULTIPLEXER__SYNC_TITLE = "false";
+    // Outside tmux, default fallback emits OSC 2 stripping C0/DEL/C1 control chars.
+    delete process.env.TMUX;
+    assert.equal(
+      formatOsc2Sequence("peer\u001b[31m-ok\u0007\u007f\u009b"),
+      "\u001b]2;peer[31m-ok\u0007",
+    );
+    assert.deepEqual(planTitleSync("worker-osc2"), {
+      kind: "osc2",
+      sequence: "\u001b]2;worker-osc2\u0007",
+    });
+
+    const fakeTty = join(tempRoot, "fake-tty");
+    writeFileSync(fakeTty, "", "utf8");
+    await syncTerminalTitleBestEffort("worker-osc2", fakeTty);
+    assert.equal(readFileSync(fakeTty, "utf8"), "\u001b]2;worker-osc2\u0007");
+
+    // multiplexer.fallback: none disables OSC 2 outside tmux.
+    process.env.AGENTELEGRAPH__MULTIPLEXER__FALLBACK = "none";
+    assert.equal(planTitleSync("worker-none"), undefined);
+
+    // multiplexer.sync_title: false disables both tmux and OSC 2.
+    process.env.TMUX = "/tmp/tmux-1000/default,123,0";
+    process.env.AGENTELEGRAPH__MULTIPLEXER__SYNC_TITLE = "false";
     assert.deepEqual(planMuxTitleCommands("-lead"), []);
+    assert.equal(planTitleSync("-lead"), undefined);
   });
 
-  it("pre-registers on session.created in listen mode, syncs title, attaches mux metadata, persists 0o600 state, and cleans up on session.deleted", async () => {
+  it("produces Go-parity FNV-1a64 state-store filenames matching internal/client/state_store.go", () => {
+    // Vectors verified directly against Go internal/client/state_store.go:SanitizeFilenameComponent.
+    const vectors: ReadonlyArray<readonly [string, string]> = [
+      ["oc-1", "oc-1.json"],
+      ["session/with:slash", "session_with_slash-975d42877e29a303.json"],
+      ["session:with/slash", "session_with_slash-94383bc87ecb7c89.json"],
+      ["..", "entry-07da1a07b4a03f2d.json"],
+      ["...", "entry-f7d93e17ec4b1219.json"],
+      ["a".repeat(140), `${"a".repeat(128)}-a4c524e5f4db9641.json`],
+      ["peer-🤖", "peer-____-824c6ce5166da1db.json"],
+      ["  hello world  ", "hello_world-779a65e7023cd2e7.json"],
+    ];
+    for (const [input, expected] of vectors) {
+      assert.equal(
+        sanitizeStateSessionFilename(input),
+        expected,
+        `Go-parity mismatch for ${JSON.stringify(input)}`,
+      );
+    }
+    assert.equal(sanitizeStateSessionFilename("   "), undefined);
+    assert.equal(fnv1a64Hex("session/with:slash"), "975d42877e29a303");
+    assert.notEqual(
+      resolveStateFilePath("session/with:slash"),
+      resolveStateFilePath("session:with/slash"),
+    );
+  });
+
+  it("pre-registers on session.created in listen mode via POST /messages/wait, persists Go-parity 0o600 state, and cancels waiter on session.deleted", async () => {
     process.env.AGENTELEGRAPH_URL = "http://127.0.0.1:7337/mcp";
     process.env.AGENTELEGRAPH_LAUNCH_NAME = "oc-listen";
     process.env.AGENTELEGRAPH_LAUNCH_MODE = "listen";
-    process.env.AGENTELEGRAPH__PLUGINS__MULTIPLEXER__SYNC_TITLE = "false";
+    process.env.AGENTELEGRAPH__MULTIPLEXER__SYNC_TITLE = "false";
     process.env.TMUX_PANE = "%7";
 
     const calls: RecordedFetch[] = [];
@@ -199,10 +359,7 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
     const waitStarted = new Promise<void>((resolve) => {
       waitStartedResolve = resolve;
     });
-    let deleteResolve: (() => void) | undefined;
-    const deleteObserved = new Promise<void>((resolve) => {
-      deleteResolve = resolve;
-    });
+    let waitAborted = false;
 
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const url =
@@ -216,11 +373,6 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
       const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
       calls.push({ url, method, headers, body });
 
-      if (method === "DELETE") {
-        deleteResolve?.();
-        return new Response("", { status: 204 });
-      }
-
       if (url.endsWith("/sessions/register")) {
         return new Response(
           JSON.stringify({
@@ -233,50 +385,35 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
         );
       }
 
-      if (body.method === "initialize") {
-        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} }), {
-          status: 200,
-          headers: {
-            "content-type": "application/json",
-            "mcp-session-id": "mcp-oc-1",
-          },
+      if (url.endsWith("/messages/wait")) {
+        waitStartedResolve?.();
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => {
+              waitAborted = true;
+              reject(new DOMException("aborted", "AbortError"));
+            },
+            { once: true },
+          );
         });
       }
 
-      if (body.method === "notifications/initialized") {
-        return new Response("", { status: 202 });
-      }
-
-      if (body.method === "tools/call") {
-        waitStartedResolve?.();
-        return new Response(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            id: body.id,
-            result: {
-              content: [
-                {
-                  type: "text",
-                  text: JSON.stringify({
-                    messages: [],
-                    cancelled: true,
-                  }),
-                },
-              ],
-            },
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
+      if (url.endsWith("/waiters/cancel")) {
+        return new Response(JSON.stringify({ cancelled: 1 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
       }
 
       return new Response("not found", { status: 404 });
     }) as typeof fetch;
 
     const mock = makeMockClient("");
-    const plugin = await AgentelegraphPlugin({
-      client: mock.client,
-      directory: "/work/agentelegraph",
-    });
+    const plugin = await AgentelegraphPlugin(
+      { client: mock.client, directory: "/work/agentelegraph" },
+      FAST_TEST_OPTIONS,
+    );
 
     await plugin.event({
       event: {
@@ -284,35 +421,45 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
         properties: { info: { id: "oc-1" } },
       },
     });
-
     await waitStarted;
-    await deleteObserved;
 
-    // 1. Pre-registration POST /sessions/register occurred with resolved launch & mux metadata.
+    // 1. Pre-registration POST /sessions/register occurred with versioned User-Agent and mux metadata.
     const regCall = calls.find((c) => c.url === "http://127.0.0.1:7337/sessions/register");
     assert.ok(regCall, "expected POST /sessions/register");
+    assert.equal(regCall.headers["user-agent"], `agentelegraph-opencode-plugin/${PLUGIN_VERSION}`);
     assert.equal(regCall.body.session_id, "oc-listen");
     assert.equal(regCall.body.vendor, "opencode");
     assert.equal(regCall.body.workspace, "/work/agentelegraph");
     assert.equal(regCall.body.mode, "listen");
     assert.equal(regCall.body.conversation_id, "oc-1");
-    assert.deepEqual(regCall.body.metadata, {
-      tmux_pane: "%7",
-    });
+    assert.deepEqual(regCall.body.metadata, { tmux_pane: "%7" });
 
-    // 2. Persisted on disk with 0o600 permissions.
+    // 2. Background listener uses stateless POST /messages/wait (never MCP initialize).
+    const waitCall = calls.find((c) => c.url === "http://127.0.0.1:7337/messages/wait");
+    assert.ok(waitCall, "expected stateless POST /messages/wait");
+    assert.equal(waitCall.headers["user-agent"], `agentelegraph-opencode-plugin/${PLUGIN_VERSION}`);
+    assert.equal(waitCall.body.session_id, "oc-listen");
+    assert.equal(waitCall.body.session_secret, "sec-oc-123");
+    assert.equal(waitCall.body.vendor, "opencode");
+    assert.equal(waitCall.body.mode, "listen");
+    assert.equal(waitCall.body.workspace, "/work/agentelegraph");
+    assert.equal(
+      calls.some((c) => c.url.endsWith("/mcp")),
+      false,
+      "listener must not open stateful MCP sessions",
+    );
+
+    // 3. Persisted on disk with 0o600 permissions and Go-compatible SessionCredentialRecord fields.
     const stateFile = resolveStateFilePath("oc-1");
     assert.ok(stateFile, "expected state file path");
     assert.equal(statSync(stateFile).mode & 0o777, 0o600);
     const persisted = JSON.parse(readFileSync(stateFile, "utf8")) as Record<string, unknown>;
+    assert.equal(persisted.schema_version, 1);
     assert.equal(persisted.session_id, "oc-listen");
     assert.equal(persisted.session_secret, "sec-oc-123");
+    assert.equal(persisted.vendor, "opencode");
     assert.equal(persisted.mode, "listen");
-
-    // 3. DELETE /mcp sent on listener teardown with mcp-session-id header.
-    const deleteCall = calls.find((c) => c.method === "DELETE");
-    assert.ok(deleteCall, "expected DELETE /mcp on listener stop");
-    assert.equal(deleteCall.headers["mcp-session-id"], "mcp-oc-1");
+    assert.equal(typeof persisted.updated_at_ms, "number");
 
     // 4. OpenCode session title synced and registration toast displayed.
     assert.deepEqual(mock.updatedTitles, ["oc-listen"]);
@@ -321,7 +468,9 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
     assert.equal(mock.toasts[0].message, "oc-listen (listen)");
 
     // 5. Subsequent tool.execute.before calls inject cached identity & secret when omitted.
-    const sendOutput = { args: { to_session: "peer-b", body: "hello" } as Record<string, unknown> };
+    const sendOutput = {
+      args: { to_session: "peer-b", body: "hello" } as Record<string, unknown>,
+    };
     await plugin["tool.execute.before"](
       { tool: "agentelegraph_send", sessionID: "oc-1", callID: "call-1" },
       sendOutput,
@@ -337,13 +486,20 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
     );
     assert.equal(unrelatedOutput.args.session_secret, undefined);
 
-    // 6. session.deleted cleans up listener, in-memory cache, and disk file.
+    // 6. session.deleted aborts in-flight wait, calls POST /waiters/cancel (clean_exit: true), and wipes state.
     await plugin.event({
       event: {
         type: "session.deleted",
         properties: { info: { id: "oc-1" } },
       },
     });
+    assert.equal(waitAborted, true, "expected session.deleted to abort parked POST /messages/wait");
+    const cancelCall = calls.find((c) => c.url === "http://127.0.0.1:7337/waiters/cancel");
+    assert.ok(cancelCall, "expected POST /waiters/cancel on session.deleted");
+    assert.equal(cancelCall.body.session_id, "oc-listen");
+    assert.equal(cancelCall.body.session_secret, "sec-oc-123");
+    assert.equal(cancelCall.body.clean_exit, true);
+
     assert.throws(() => statSync(stateFile));
     const afterDeleteSend = {
       args: { to_session: "peer-b", body: "hi" } as Record<string, unknown>,
@@ -358,7 +514,7 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
   it("delivers echo_rendered: true metadata_only inbound messages via envelope.rendered without silent drop", async () => {
     process.env.AGENTELEGRAPH_URL = "http://127.0.0.1:7337/mcp";
     process.env.AGENTELEGRAPH_LAUNCH_NAME = "oc-zero-echo";
-    process.env.AGENTELEGRAPH__PLUGINS__MULTIPLEXER__SYNC_TITLE = "false";
+    process.env.AGENTELEGRAPH__MULTIPLEXER__SYNC_TITLE = "false";
 
     let waitCalls = 0;
     let promptReceivedResolve: (() => void) | undefined;
@@ -367,18 +523,13 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
     });
 
     const renderedCard = '📩 ❮❮❮ 🤖·peer-a  🧵·"deploy"  🔖·42\nShip it!';
-    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    globalThis.fetch = (async (input: string | URL | Request) => {
       const url =
         typeof input === "string"
           ? input
           : input instanceof URL
             ? input.toString()
             : input.url;
-      const method = init?.method ?? "GET";
-      if (method === "DELETE") {
-        return new Response("", { status: 204 });
-      }
-      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
       if (url.endsWith("/sessions/register")) {
         return new Response(
           JSON.stringify({
@@ -389,49 +540,22 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
           { status: 200, headers: { "content-type": "application/json" } },
         );
       }
-      if (body.method === "initialize") {
-        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} }), {
-          status: 200,
-          headers: { "content-type": "application/json", "mcp-session-id": "mcp-ze-1" },
-        });
-      }
-      if (body.method === "notifications/initialized") {
-        return new Response("", { status: 202 });
-      }
-      if (body.method === "tools/call") {
+      if (url.endsWith("/messages/wait")) {
         waitCalls += 1;
         if (waitCalls === 1) {
           return new Response(
             JSON.stringify({
-              jsonrpc: "2.0",
-              id: body.id,
-              result: {
-                content: [
-                  {
-                    type: "text",
-                    text: JSON.stringify({
-                      // metadata_only: body omitted while rendered is populated
-                      messages: [{ id: 42, from_session: "peer-a", thread_id: "deploy" }],
-                      echo_rendered: true,
-                      rendered: renderedCard,
-                    }),
-                  },
-                ],
-              },
+              messages: [{ id: 42, from_session: "peer-a", thread_id: "deploy" }],
+              echo_rendered: true,
+              rendered: renderedCard,
             }),
             { status: 200, headers: { "content-type": "application/json" } },
           );
         }
-        return new Response(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            id: body.id,
-            result: {
-              content: [{ type: "text", text: JSON.stringify({ messages: [], cancelled: true }) }],
-            },
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
+        return new Response(JSON.stringify({ messages: [], cancelled: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
       }
       return new Response("not found", { status: 404 });
     }) as typeof fetch;
@@ -442,10 +566,10 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
         promptReceivedResolve?.();
       },
     });
-    const plugin = await AgentelegraphPlugin({
-      client: mock.client,
-      directory: "/work/agentelegraph",
-    });
+    const plugin = await AgentelegraphPlugin(
+      { client: mock.client, directory: "/work/agentelegraph" },
+      FAST_TEST_OPTIONS,
+    );
 
     await plugin.event({
       event: { type: "session.created", properties: { info: { id: "oc-ze" } } },
@@ -469,7 +593,7 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
   it("logs and surfaces an error toast when promptAsync fails instead of discarding drained deliveries", async () => {
     process.env.AGENTELEGRAPH_URL = "http://127.0.0.1:7337/mcp";
     process.env.AGENTELEGRAPH_LAUNCH_NAME = "oc-err";
-    process.env.AGENTELEGRAPH__PLUGINS__MULTIPLEXER__SYNC_TITLE = "false";
+    process.env.AGENTELEGRAPH__MULTIPLEXER__SYNC_TITLE = "false";
 
     const loggedErrors: string[] = [];
     console.error = (...args: unknown[]) => {
@@ -482,17 +606,13 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
       errToastResolve = resolve;
     });
 
-    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    globalThis.fetch = (async (input: string | URL | Request) => {
       const url =
         typeof input === "string"
           ? input
           : input instanceof URL
             ? input.toString()
             : input.url;
-      if (init?.method === "DELETE") {
-        return new Response("", { status: 204 });
-      }
-      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
       if (url.endsWith("/sessions/register")) {
         return new Response(
           JSON.stringify({
@@ -503,46 +623,20 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
           { status: 200, headers: { "content-type": "application/json" } },
         );
       }
-      if (body.method === "initialize") {
-        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} }), {
-          status: 200,
-          headers: { "content-type": "application/json", "mcp-session-id": "mcp-err-1" },
-        });
-      }
-      if (body.method === "notifications/initialized") {
-        return new Response("", { status: 202 });
-      }
-      if (body.method === "tools/call") {
+      if (url.endsWith("/messages/wait")) {
         waitCalls += 1;
         if (waitCalls === 1) {
           return new Response(
             JSON.stringify({
-              jsonrpc: "2.0",
-              id: body.id,
-              result: {
-                content: [
-                  {
-                    type: "text",
-                    text: JSON.stringify({
-                      messages: [{ id: 5, from_session: "peer-z", body: "critical payload" }],
-                    }),
-                  },
-                ],
-              },
+              messages: [{ id: 5, from_session: "peer-z", body: "critical payload" }],
             }),
             { status: 200, headers: { "content-type": "application/json" } },
           );
         }
-        return new Response(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            id: body.id,
-            result: {
-              content: [{ type: "text", text: JSON.stringify({ messages: [], cancelled: true }) }],
-            },
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
+        return new Response(JSON.stringify({ messages: [], cancelled: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
       }
       return new Response("not found", { status: 404 });
     }) as typeof fetch;
@@ -560,10 +654,10 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
       }
     };
 
-    const plugin = await AgentelegraphPlugin({
-      client: mock.client,
-      directory: "/work/agentelegraph",
-    });
+    const plugin = await AgentelegraphPlugin(
+      { client: mock.client, directory: "/work/agentelegraph" },
+      FAST_TEST_OPTIONS,
+    );
 
     await plugin.event({
       event: { type: "session.created", properties: { info: { id: "oc-err-sess" } } },
@@ -571,7 +665,9 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
     await errToastSeen;
 
     assert.ok(
-      loggedErrors.some((line) => line.includes("promptAsync delivery failed") && line.includes("session busy")),
+      loggedErrors.some(
+        (line) => line.includes("promptAsync delivery failed") && line.includes("session busy"),
+      ),
       "expected console.error with failure detail",
     );
     const errorToast = mock.toasts.find((t) => t.variant === "error");
@@ -581,9 +677,723 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
     assert.ok(errorToast.message.includes("critical payload"));
   });
 
+  it("retries POST /messages/wait after broker_restarting (with cancelled: true) and stops cleanly on terminal HTTP 401/403/404", async () => {
+    process.env.AGENTELEGRAPH_URL = "http://127.0.0.1:7337/mcp";
+    process.env.AGENTELEGRAPH_LAUNCH_NAME = "oc-reconn";
+    process.env.AGENTELEGRAPH__MULTIPLEXER__SYNC_TITLE = "false";
+
+    for (const terminalStatus of [401, 403, 404]) {
+      let waitCalls = 0;
+      let terminalObservedResolve: (() => void) | undefined;
+      const terminalObserved = new Promise<void>((resolve) => {
+        terminalObservedResolve = resolve;
+      });
+
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.endsWith("/sessions/register")) {
+          return new Response(
+            JSON.stringify({
+              session: { session_id: "oc-reconn" },
+              session_secret: "sec-rc-1",
+              mode: "listen",
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/messages/wait")) {
+          waitCalls += 1;
+          if (waitCalls === 1) {
+            // Exact Go WaitOutcomeBrokerRestarting payload sets both broker_restarting and cancelled.
+            return new Response(
+              JSON.stringify({ messages: [], cancelled: true, broker_restarting: true }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (waitCalls === 2) {
+            return new Response(JSON.stringify({ messages: [], timed_out: true }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          terminalObservedResolve?.();
+          return new Response(JSON.stringify({ error: "terminal" }), {
+            status: terminalStatus,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch;
+
+      const mock = makeMockClient("");
+      const plugin = await AgentelegraphPlugin(
+        { client: mock.client, directory: "/work/agentelegraph" },
+        FAST_TEST_OPTIONS,
+      );
+
+      await plugin.event({
+        event: {
+          type: "session.created",
+          properties: { info: { id: `oc-rc-${terminalStatus}` } },
+        },
+      });
+      await terminalObserved;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      assert.equal(
+        waitCalls,
+        3,
+        `expected listener to retry broker_restarting/timed_out then stop on HTTP ${terminalStatus}`,
+      );
+    }
+  });
+
+  it("recovers after >20 consecutive transient failures without permanently dying", async () => {
+    process.env.AGENTELEGRAPH_URL = "http://127.0.0.1:7337/mcp";
+    process.env.AGENTELEGRAPH_LAUNCH_NAME = "oc-resilient";
+    process.env.AGENTELEGRAPH__MULTIPLEXER__SYNC_TITLE = "false";
+
+    let waitAttempts = 0;
+    let deliveredResolve: (() => void) | undefined;
+    const delivered = new Promise<void>((resolve) => {
+      deliveredResolve = resolve;
+    });
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (url.endsWith("/sessions/register")) {
+        return new Response(
+          JSON.stringify({
+            session: { session_id: "oc-resilient" },
+            session_secret: "sec-res-1",
+            mode: "listen",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/messages/wait")) {
+        waitAttempts += 1;
+        if (waitAttempts <= 25) {
+          if (waitAttempts % 4 === 1) {
+            throw new Error("ECONNREFUSED");
+          }
+          if (waitAttempts % 4 === 2) {
+            return new Response("bad gateway", { status: 503 });
+          }
+          if (waitAttempts % 4 === 3) {
+            return new Response(
+              JSON.stringify({ messages: [], cancelled: true, broker_restarting: true }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response("truncated-{", { status: 200 });
+        }
+        if (waitAttempts === 26) {
+          return new Response(
+            JSON.stringify({
+              messages: [{ id: 77, from_session: "peer-r", body: "survived 25 failures" }],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ messages: [], cancelled: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const mock = makeMockClient("", {
+      promptAsyncImpl: async ({ body }) => {
+        mock.prompts.push(body.parts.map((p) => p.text).join("\n"));
+        deliveredResolve?.();
+      },
+    });
+    const plugin = await AgentelegraphPlugin(
+      { client: mock.client, directory: "/work/agentelegraph" },
+      { initialRetryDelayMs: 1, maxRetryDelayMs: 2 },
+    );
+
+    await plugin.event({
+      event: { type: "session.created", properties: { info: { id: "oc-res-1" } } },
+    });
+    await delivered;
+
+    assert.ok(waitAttempts >= 26, `expected >= 26 attempts, got ${waitAttempts}`);
+    assert.equal(mock.prompts.length, 1);
+    assert.ok(mock.prompts[0].includes("survived 25 failures"));
+  });
+
+  it("aborts hanging POST /messages/wait fetch via AbortSignal.timeout and recovers on next poll", async () => {
+    process.env.AGENTELEGRAPH_URL = "http://127.0.0.1:7337/mcp";
+    process.env.AGENTELEGRAPH_LAUNCH_NAME = "oc-timeout";
+    process.env.AGENTELEGRAPH__MULTIPLEXER__SYNC_TITLE = "false";
+
+    let waitAttempts = 0;
+    let firstAbortedByTimeout = false;
+    let firstAbortReasonName = "";
+    let deliveredResolve: (() => void) | undefined;
+    let deliveredReject: ((err: Error) => void) | undefined;
+    const delivered = new Promise<void>((resolve, reject) => {
+      deliveredResolve = resolve;
+      deliveredReject = reject;
+    });
+    const safetyTimer = setTimeout(() => {
+      deliveredReject?.(new Error("timed out waiting for AbortSignal.timeout recovery"));
+    }, 5_000);
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (url.endsWith("/sessions/register")) {
+        return new Response(
+          JSON.stringify({
+            session: { session_id: "oc-timeout" },
+            session_secret: "sec-to-1",
+            mode: "listen",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/messages/wait")) {
+        waitAttempts += 1;
+        if (waitAttempts === 1) {
+          assert.ok(init?.signal, "expected combined AbortSignal on POST /messages/wait");
+          return await new Promise<Response>((_resolve, reject) => {
+            init.signal!.addEventListener(
+              "abort",
+              () => {
+                firstAbortedByTimeout = true;
+                const reason = init.signal!.reason;
+                firstAbortReasonName =
+                  reason instanceof Error ? reason.name : String(reason ?? "");
+                reject(reason ?? new DOMException("timed out", "TimeoutError"));
+              },
+              { once: true },
+            );
+          });
+        }
+        if (waitAttempts === 2) {
+          return new Response(
+            JSON.stringify({
+              messages: [{ id: 88, from_session: "peer-t", body: "recovered after timeout" }],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ messages: [], cancelled: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const mock = makeMockClient("", {
+      promptAsyncImpl: async ({ body }) => {
+        mock.prompts.push(body.parts.map((p) => p.text).join("\n"));
+        deliveredResolve?.();
+      },
+    });
+    const plugin = await AgentelegraphPlugin(
+      { client: mock.client, directory: "/work/agentelegraph" },
+      { waitFetchTimeoutMs: 30, initialRetryDelayMs: 2, maxRetryDelayMs: 4 },
+    );
+
+    try {
+      await plugin.event({
+        event: { type: "session.created", properties: { info: { id: "oc-to-1" } } },
+      });
+      await delivered;
+    } finally {
+      clearTimeout(safetyTimer);
+    }
+
+    assert.equal(firstAbortedByTimeout, true);
+    assert.equal(firstAbortReasonName, "TimeoutError");
+    assert.equal(mock.prompts.length, 1);
+    assert.ok(mock.prompts[0].includes("recovered after timeout"));
+  });
+
+  it("rotates session_secret returned by POST /messages/wait and sends POST /waiters/cancel (clean_exit: false) when switching out of listen mode", async () => {
+    process.env.AGENTELEGRAPH_URL = "http://127.0.0.1:7337/mcp";
+    process.env.AGENTELEGRAPH_LAUNCH_NAME = "oc-switch";
+    process.env.AGENTELEGRAPH__MULTIPLEXER__SYNC_TITLE = "false";
+
+    const calls: RecordedFetch[] = [];
+    let secondWaitStartedResolve: (() => void) | undefined;
+    const secondWaitStarted = new Promise<void>((resolve) => {
+      secondWaitStartedResolve = resolve;
+    });
+    let waitCalls = 0;
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      calls.push({ url, method: init?.method ?? "GET", headers: normalizeHeaders(init?.headers), body });
+      if (url.endsWith("/messages/wait")) {
+        waitCalls += 1;
+        if (waitCalls === 1) {
+          return new Response(
+            JSON.stringify({
+              messages: [],
+              timed_out: true,
+              session_secret: "sec-rotated-http",
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        secondWaitStartedResolve?.();
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => reject(new DOMException("aborted", "AbortError")),
+            { once: true },
+          );
+        });
+      }
+      if (url.endsWith("/waiters/cancel")) {
+        return new Response(JSON.stringify({ cancelled: 1 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const mock = makeMockClient("oc-switch");
+    const plugin = await AgentelegraphPlugin(
+      { client: mock.client, directory: "/work/agentelegraph" },
+      FAST_TEST_OPTIONS,
+    );
+
+    await plugin["tool.execute.after"](
+      { tool: "agentelegraph_register", sessionID: "oc-sw-1", callID: "c-sw-1" },
+      {
+        output: JSON.stringify({
+          session: { session_id: "oc-switch" },
+          session_secret: "sec-initial-http",
+          mode: "listen",
+        }),
+      },
+    );
+    await secondWaitStarted;
+
+    const waitReqs = calls.filter((c) => c.url.endsWith("/messages/wait"));
+    assert.equal(waitReqs.length, 2);
+    assert.equal(waitReqs[0].body.session_secret, "sec-initial-http");
+    assert.equal(waitReqs[1].body.session_secret, "sec-rotated-http");
+
+    // Re-registering in on-demand mode cancels active waiter with clean_exit: false.
+    await plugin["tool.execute.after"](
+      { tool: "agentelegraph_register", sessionID: "oc-sw-1", callID: "c-sw-2" },
+      {
+        output: JSON.stringify({
+          session: { session_id: "oc-switch" },
+          session_secret: "sec-rotated-http",
+          mode: "on-demand",
+        }),
+      },
+    );
+    const cancelReq = calls.find((c) => c.url.endsWith("/waiters/cancel"));
+    assert.ok(cancelReq, "expected POST /waiters/cancel when switching from listen to on-demand");
+    assert.equal(cancelReq.body.session_id, "oc-switch");
+    assert.equal(cancelReq.body.session_secret, "sec-rotated-http");
+    assert.equal(cancelReq.body.clean_exit, false);
+  });
+
+  it("honors AGENTELEGRAPH_DISABLE across session.created, V1/V2 tool.execute.before, and tool.execute.after", async () => {
+    process.env.AGENTELEGRAPH_URL = "http://127.0.0.1:7337/mcp";
+    process.env.AGENTELEGRAPH_LAUNCH_NAME = "oc-disabled";
+    process.env.AGENTELEGRAPH__MULTIPLEXER__SYNC_TITLE = "false";
+
+    // Pre-populate state on disk so we verify disabled hooks don't inject cached secrets either.
+    const seedMock = makeMockClient("oc-disabled");
+    const seedPlugin = await AgentelegraphPlugin({
+      client: seedMock.client,
+      directory: "/work/agentelegraph",
+    });
+    await seedPlugin["tool.execute.after"](
+      { tool: "agentelegraph_register", sessionID: "oc-dis-1", callID: "seed-reg" },
+      {
+        output: JSON.stringify({
+          session: { session_id: "oc-disabled" },
+          session_secret: "sec-dis-1",
+          mode: "on-demand",
+        }),
+      },
+    );
+
+    process.env.AGENTELEGRAPH_DISABLE = "1";
+    let fetchCalls = 0;
+    globalThis.fetch = (async () => {
+      fetchCalls += 1;
+      return new Response("unexpected fetch", { status: 500 });
+    }) as typeof fetch;
+
+    // V1 plugin
+    const mock = makeMockClient("oc-disabled");
+    const plugin = await AgentelegraphPlugin({
+      client: mock.client,
+      directory: "/work/agentelegraph",
+    });
+    await plugin.event({
+      event: { type: "session.created", properties: { info: { id: "oc-dis-2" } } },
+    });
+
+    const sendOut = { args: { to_session: "peer-b", body: "hi" } as Record<string, unknown> };
+    await plugin["tool.execute.before"](
+      { tool: "agentelegraph_send", sessionID: "oc-dis-1", callID: "dis-send" },
+      sendOut,
+    );
+    assert.equal(sendOut.args.from_session, undefined);
+    assert.equal(sendOut.args.session_secret, undefined);
+
+    await plugin["tool.execute.after"](
+      { tool: "agentelegraph_register", sessionID: "oc-dis-2", callID: "dis-reg" },
+      {
+        output: JSON.stringify({
+          session: { session_id: "oc-disabled-new" },
+          session_secret: "sec-dis-new",
+          mode: "listen",
+        }),
+      },
+    );
+    assert.equal(mock.toasts.length, 0);
+    assert.equal(fetchCalls, 0);
+    const dis2Path = resolveStateFilePath("oc-dis-2");
+    assert.ok(dis2Path);
+    assert.throws(() => statSync(dis2Path));
+
+    // session.deleted when disabled must not read, delete, or cancel pre-seeded disk state.
+    const dis1Path = resolveStateFilePath("oc-dis-1");
+    assert.ok(dis1Path);
+    assert.ok(statSync(dis1Path).isFile());
+    await plugin.event({
+      event: { type: "session.deleted", properties: { info: { id: "oc-dis-1" } } },
+    });
+    assert.ok(statSync(dis1Path).isFile(), "disabled session.deleted must leave disk state untouched");
+    assert.equal(fetchCalls, 0);
+
+    // V2 plugin
+    let beforeCb: ((ev: OpenCodeV2ToolBeforeEvent) => Promise<void> | void) | undefined;
+    let afterCb: ((ev: OpenCodeV2ToolAfterEvent) => Promise<void> | void) | undefined;
+    const cleanup = await AgentelegraphV2Plugin.setup({
+      location: { directory: "/work/agentelegraph" },
+      session: {
+        async get({ sessionID }) {
+          return { id: sessionID, title: "oc-disabled" };
+        },
+        async update() {
+          throw new Error("update must not be called when disabled");
+        },
+      },
+      tool: {
+        hook(name: string, cb: unknown) {
+          if (name === "execute.before") {
+            beforeCb = cb as (ev: OpenCodeV2ToolBeforeEvent) => Promise<void> | void;
+          } else if (name === "execute.after") {
+            afterCb = cb as (ev: OpenCodeV2ToolAfterEvent) => Promise<void> | void;
+          }
+        },
+      },
+      tui: mock.client.tui,
+    });
+    const origInput = { to_session: "peer-b", body: "hi" };
+    const beforeEv: OpenCodeV2ToolBeforeEvent = {
+      tool: "agentelegraph_send",
+      input: origInput,
+      sessionID: "oc-dis-1",
+      id: "v2-dis-1",
+    };
+    await beforeCb!(beforeEv);
+    assert.strictEqual(beforeEv.input, origInput);
+    await afterCb!({
+      tool: "agentelegraph_send",
+      input: origInput,
+      status: "completed",
+      result: JSON.stringify({ message: { id: 1, to_session: "peer-b" }, echo_rendered: false }),
+      sessionID: "oc-dis-1",
+      id: "v2-dis-1",
+    });
+    assert.equal(mock.toasts.length, 0);
+    cleanup?.();
+  });
+
+  it("honors display.programmatic_render: never from config.yaml across tool toasts while still delivering background promptAsync", async () => {
+    const userCfgDir = join(tempConfigHome, "agentelegraph");
+    mkdirSync(userCfgDir, { recursive: true });
+    writeFileSync(
+      join(userCfgDir, "config.yaml"),
+      "display:\n  programmatic_render: never\nmultiplexer:\n  sync_title: false\n",
+      "utf8",
+    );
+    process.env.AGENTELEGRAPH_URL = "http://127.0.0.1:7337/mcp";
+    process.env.AGENTELEGRAPH_LAUNCH_NAME = "oc-never";
+
+    let waitCalls = 0;
+    let promptReceivedResolve: (() => void) | undefined;
+    const promptReceived = new Promise<void>((resolve) => {
+      promptReceivedResolve = resolve;
+    });
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (url.endsWith("/sessions/register")) {
+        return new Response(
+          JSON.stringify({
+            session: { session_id: "oc-never" },
+            session_secret: "sec-never-1",
+            mode: "listen",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/messages/wait")) {
+        waitCalls += 1;
+        if (waitCalls === 1) {
+          return new Response(
+            JSON.stringify({
+              messages: [{ id: 10, from_session: "peer-n", body: "deliver without toast" }],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ messages: [], cancelled: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const mock = makeMockClient("", {
+      promptAsyncImpl: async ({ body }) => {
+        mock.prompts.push(body.parts.map((p) => p.text).join("\n"));
+        promptReceivedResolve?.();
+      },
+    });
+    const plugin = await AgentelegraphPlugin(
+      { client: mock.client, directory: "/work/agentelegraph" },
+      FAST_TEST_OPTIONS,
+    );
+
+    await plugin.event({
+      event: { type: "session.created", properties: { info: { id: "oc-never-1" } } },
+    });
+    await promptReceived;
+
+    // ack and query (which lack echo_rendered) and send/wait/register must all suppress TUI toasts.
+    await plugin["tool.execute.after"](
+      { tool: "agentelegraph_ack", sessionID: "oc-never-1", callID: "c-ack" },
+      { output: JSON.stringify({ message: { id: 10, ack_state: "accepted" } }) },
+    );
+    await plugin["tool.execute.after"](
+      { tool: "agentelegraph_query", sessionID: "oc-never-1", callID: "c-query" },
+      { output: JSON.stringify({ view: "sessions", items: [{ session_id: "peer-n" }] }) },
+    );
+    await plugin["tool.execute.after"](
+      { tool: "agentelegraph_send", sessionID: "oc-never-1", callID: "c-send" },
+      { output: JSON.stringify({ message: { id: 11, to_session: "peer-n" }, echo_rendered: false }) },
+    );
+
+    assert.equal(mock.toasts.length, 0, "expected zero programmatic TUI toasts under programmatic_render: never");
+    assert.equal(mock.prompts.length, 1);
+    assert.ok(mock.prompts[0].includes("deliver without toast"));
+  });
+
+  it("auto-registering wait persists credentials, syncs OpenCode and terminal titles, and starts HTTP wait listener in listen mode", async () => {
+    process.env.AGENTELEGRAPH_URL = "http://127.0.0.1:7337/mcp";
+    const fakeTty = join(tempRoot, "wait-autoreg-tty");
+    writeFileSync(fakeTty, "", "utf8");
+
+    let waitListenerStartedResolve: (() => void) | undefined;
+    const waitListenerStarted = new Promise<void>((resolve) => {
+      waitListenerStartedResolve = resolve;
+    });
+    const waitCalls: RecordedFetch[] = [];
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      waitCalls.push({ url, method: init?.method ?? "GET", headers: normalizeHeaders(init?.headers), body });
+      if (url.endsWith("/messages/wait")) {
+        waitListenerStartedResolve?.();
+        return new Response(JSON.stringify({ messages: [], cancelled: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const mock = makeMockClient("");
+    const plugin = await AgentelegraphPlugin(
+      { client: mock.client, directory: "/work/agentelegraph" },
+      { ...FAST_TEST_OPTIONS, ttyPath: fakeTty },
+    );
+
+    const beforeOut = {
+      args: { session_id: "auto-waiter", mode: "listen" } as Record<string, unknown>,
+    };
+    await plugin["tool.execute.before"](
+      { tool: "agentelegraph_wait", sessionID: "oc-autowait-1", callID: "call-aw-1" },
+      beforeOut,
+    );
+    await plugin["tool.execute.after"](
+      { tool: "agentelegraph_wait", sessionID: "oc-autowait-1", callID: "call-aw-1" },
+      {
+        output: JSON.stringify({
+          messages: [],
+          timed_out: true,
+          session_secret: "sec-autowait-1",
+        }),
+      },
+    );
+
+    await waitListenerStarted;
+
+    assert.deepEqual(mock.updatedTitles, ["auto-waiter"]);
+    assert.equal(readFileSync(fakeTty, "utf8"), "\u001b]2;auto-waiter\u0007");
+    assert.equal(waitCalls.length, 1);
+    assert.equal(waitCalls[0].url, "http://127.0.0.1:7337/messages/wait");
+    assert.equal(waitCalls[0].body.session_id, "auto-waiter");
+    assert.equal(waitCalls[0].body.session_secret, "sec-autowait-1");
+
+    const stateFile = resolveStateFilePath("oc-autowait-1");
+    assert.ok(stateFile);
+    const persisted = JSON.parse(readFileSync(stateFile, "utf8")) as Record<string, unknown>;
+    assert.equal(persisted.session_id, "auto-waiter");
+    assert.equal(persisted.session_secret, "sec-autowait-1");
+    assert.equal(persisted.mode, "listen");
+  });
+
+  it("cleans up pendingWaitContext on error, abort, and session.deleted so stale callIDs never resurrect credentials", async () => {
+    process.env.AGENTELEGRAPH__MULTIPLEXER__SYNC_TITLE = "false";
+
+    // 1. V1 error output cleans up pendingWaitContext.
+    const mock = makeMockClient("");
+    const plugin = await AgentelegraphPlugin({
+      client: mock.client,
+      directory: "/work/agentelegraph",
+    });
+
+    await plugin["tool.execute.before"](
+      { tool: "agentelegraph_wait", sessionID: "oc-pwc-err", callID: "c-err-1" },
+      { args: { session_id: "ghost-peer", mode: "on-demand" } },
+    );
+    await plugin["tool.execute.after"](
+      { tool: "agentelegraph_wait", sessionID: "oc-pwc-err", callID: "c-err-1" },
+      { error: new Error("tool failed") },
+    );
+    // Replaying after with the same callID must not find stale pendingWaitContext.
+    await plugin["tool.execute.after"](
+      { tool: "agentelegraph_wait", sessionID: "oc-pwc-err", callID: "c-err-1" },
+      { output: JSON.stringify({ messages: [], session_secret: "sec-late" }) },
+    );
+    const errStatePath = resolveStateFilePath("oc-pwc-err");
+    assert.ok(errStatePath);
+    assert.throws(() => statSync(errStatePath));
+
+    // 2. session.deleted clears pendingWaitContext for the deleted session.
+    await plugin["tool.execute.before"](
+      { tool: "agentelegraph_wait", sessionID: "oc-pwc-del", callID: "c-del-1" },
+      { args: { session_id: "deleted-peer", mode: "on-demand" } },
+    );
+    await plugin.event({
+      event: { type: "session.deleted", properties: { info: { id: "oc-pwc-del" } } },
+    });
+    await plugin["tool.execute.after"](
+      { tool: "agentelegraph_wait", sessionID: "oc-pwc-del", callID: "c-del-1" },
+      { output: JSON.stringify({ messages: [], session_secret: "sec-resurrect" }) },
+    );
+    const delStatePath = resolveStateFilePath("oc-pwc-del");
+    assert.ok(delStatePath);
+    assert.throws(() => statSync(delStatePath));
+
+    // 3. V2 aborted status also clears pendingWaitContext.
+    let beforeCb: ((ev: OpenCodeV2ToolBeforeEvent) => Promise<void> | void) | undefined;
+    let afterCb: ((ev: OpenCodeV2ToolAfterEvent) => Promise<void> | void) | undefined;
+    const cleanup = await AgentelegraphV2Plugin.setup({
+      location: { directory: "/work/agentelegraph" },
+      session: {
+        async get({ sessionID }) {
+          return { id: sessionID, title: "" };
+        },
+        async update() {
+          return undefined;
+        },
+      },
+      tool: {
+        hook(name: string, cb: unknown) {
+          if (name === "execute.before") {
+            beforeCb = cb as (ev: OpenCodeV2ToolBeforeEvent) => Promise<void> | void;
+          } else if (name === "execute.after") {
+            afterCb = cb as (ev: OpenCodeV2ToolAfterEvent) => Promise<void> | void;
+          }
+        },
+      },
+    });
+    await beforeCb!({
+      tool: "agentelegraph_wait",
+      input: { session_id: "v2-aborted-peer", mode: "on-demand" },
+      sessionID: "oc-v2-abort",
+      id: "call-v2-abort",
+    });
+    await afterCb!({
+      tool: "agentelegraph_wait",
+      input: {},
+      status: "aborted",
+      sessionID: "oc-v2-abort",
+      id: "call-v2-abort",
+    });
+    await afterCb!({
+      tool: "agentelegraph_wait",
+      input: {},
+      status: "completed",
+      result: JSON.stringify({ messages: [], session_secret: "sec-v2-late" }),
+      sessionID: "oc-v2-abort",
+      id: "call-v2-abort",
+    });
+    const v2AbortPath = resolveStateFilePath("oc-v2-abort");
+    assert.ok(v2AbortPath);
+    assert.throws(() => statSync(v2AbortPath));
+    cleanup?.();
+  });
+
   it("restores persisted 0o600 credentials across opencode --continue, preserves cached mode on register, caches wait session_secret, and prevents cross-session secret leakage", async () => {
     process.env.AGENTELEGRAPH_LAUNCH_MODE = "listen";
-    process.env.AGENTELEGRAPH__PLUGINS__MULTIPLEXER__SYNC_TITLE = "false";
+    process.env.AGENTELEGRAPH__MULTIPLEXER__SYNC_TITLE = "false";
 
     // Instance 1 registers in on-demand mode and persists state to disk.
     const mock1 = makeMockClient("oc-persisted");
@@ -666,7 +1476,9 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
       },
     );
 
-    const sendAfterRotate = { args: { to_session: "peer-b", body: "hi" } as Record<string, unknown> };
+    const sendAfterRotate = {
+      args: { to_session: "peer-b", body: "hi" } as Record<string, unknown>,
+    };
     await plugin2["tool.execute.before"](
       { tool: "agentelegraph_send", sessionID: "oc-cont-1", callID: "c-send-rot" },
       sendAfterRotate,
@@ -683,7 +1495,7 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
     process.env.AGENTELEGRAPH_URL = "http://127.0.0.1:7337/mcp";
     process.env.AGENTELEGRAPH_LAUNCH_NAME = "oc-race";
     process.env.AGENTELEGRAPH_LAUNCH_MODE = "on-demand";
-    process.env.AGENTELEGRAPH__PLUGINS__MULTIPLEXER__SYNC_TITLE = "false";
+    process.env.AGENTELEGRAPH__MULTIPLEXER__SYNC_TITLE = "false";
 
     let releaseRegister: (() => void) | undefined;
     const registerGate = new Promise<void>((resolve) => {
@@ -736,7 +1548,7 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
     process.env.AGENTELEGRAPH_URL = "http://127.0.0.1:7337/mcp";
     process.env.AGENTELEGRAPH_LAUNCH_NAME = "oc-named";
     process.env.AGENTELEGRAPH_LAUNCH_MODE = "on-demand";
-    process.env.AGENTELEGRAPH__PLUGINS__MULTIPLEXER__SYNC_TITLE = "false";
+    process.env.AGENTELEGRAPH__MULTIPLEXER__SYNC_TITLE = "false";
 
     const registeredIds: string[] = [];
     globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
@@ -752,7 +1564,6 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
       );
     }) as typeof fetch;
 
-    // 1. Auto-generated default title is overridden by AGENTELEGRAPH_LAUNCH_NAME.
     const mockAuto = makeMockClient("New session - 2026-04-01T12:00:00.000Z");
     const pluginAuto = await AgentelegraphPlugin({
       client: mockAuto.client,
@@ -761,13 +1572,14 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
     await pluginAuto.event({
       event: {
         type: "session.created",
-        properties: { info: { id: "oc-auto", title: "New session - 2026-04-01T12:00:00.000Z" } },
+        properties: {
+          info: { id: "oc-auto", title: "New session - 2026-04-01T12:00:00.000Z" },
+        },
       },
     });
     assert.deepEqual(registeredIds, ["oc-named"]);
     assert.deepEqual(mockAuto.updatedTitles, ["oc-named"]);
 
-    // 2. Explicit non-default title is preserved over AGENTELEGRAPH_LAUNCH_NAME.
     const mockExplicit = makeMockClient("custom-worker");
     const pluginExplicit = await AgentelegraphPlugin({
       client: mockExplicit.client,
@@ -782,7 +1594,6 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
     assert.deepEqual(registeredIds, ["oc-named", "custom-worker"]);
     assert.deepEqual(mockExplicit.updatedTitles, []);
 
-    // 3. tool.execute.before register also replaces auto-generated default title without mismatch error.
     const mockReg = makeMockClient("New session - 2026-04-01T13:00:00.000Z");
     const pluginReg = await AgentelegraphPlugin({
       client: mockReg.client,
@@ -795,109 +1606,6 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
     );
     assert.equal(regOut.args.session_id, "oc-named");
     assert.deepEqual(mockReg.updatedTitles, ["oc-named"]);
-  });
-
-  it("sends DELETE /mcp on listener reconnect after broker_restarting", async () => {
-    process.env.AGENTELEGRAPH_URL = "http://127.0.0.1:7337/mcp";
-    process.env.AGENTELEGRAPH_LAUNCH_NAME = "oc-reconn";
-    process.env.AGENTELEGRAPH__PLUGINS__MULTIPLEXER__SYNC_TITLE = "false";
-
-    let initCount = 0;
-    const deletedSessions: string[] = [];
-    let secondDeleteResolve: (() => void) | undefined;
-    const secondDeleteSeen = new Promise<void>((resolve) => {
-      secondDeleteResolve = resolve;
-    });
-
-    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
-      const url =
-        typeof input === "string"
-          ? input
-          : input instanceof URL
-            ? input.toString()
-            : input.url;
-      const method = init?.method ?? "GET";
-      const headers = normalizeHeaders(init?.headers);
-      if (method === "DELETE") {
-        if (headers["mcp-session-id"]) {
-          deletedSessions.push(headers["mcp-session-id"]);
-        }
-        if (deletedSessions.length >= 2) {
-          secondDeleteResolve?.();
-        }
-        return new Response("", { status: 204 });
-      }
-      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
-      if (url.endsWith("/sessions/register")) {
-        return new Response(
-          JSON.stringify({
-            session: { session_id: "oc-reconn" },
-            session_secret: "sec-rc-1",
-            mode: "listen",
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
-      if (body.method === "initialize") {
-        initCount += 1;
-        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} }), {
-          status: 200,
-          headers: {
-            "content-type": "application/json",
-            "mcp-session-id": `mcp-rc-${initCount}`,
-          },
-        });
-      }
-      if (body.method === "notifications/initialized") {
-        return new Response("", { status: 202 });
-      }
-      if (body.method === "tools/call") {
-        if (initCount === 1) {
-          return new Response(
-            JSON.stringify({
-              jsonrpc: "2.0",
-              id: body.id,
-              result: {
-                content: [
-                  {
-                    type: "text",
-                    text: JSON.stringify({
-                      messages: [],
-                      broker_restarting: true,
-                    }),
-                  },
-                ],
-              },
-            }),
-            { status: 200, headers: { "content-type": "application/json" } },
-          );
-        }
-        return new Response(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            id: body.id,
-            result: {
-              content: [{ type: "text", text: JSON.stringify({ messages: [], cancelled: true }) }],
-            },
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
-      return new Response("not found", { status: 404 });
-    }) as typeof fetch;
-
-    const mock = makeMockClient("");
-    const plugin = await AgentelegraphPlugin({
-      client: mock.client,
-      directory: "/work/agentelegraph",
-    });
-
-    await plugin.event({
-      event: { type: "session.created", properties: { info: { id: "oc-rc" } } },
-    });
-    await secondDeleteSeen;
-
-    assert.deepEqual(deletedSessions, ["mcp-rc-1", "mcp-rc-2"]);
   });
 
   it("renders unread-timeout alerts, ack-timeout alerts, and caller_awareness summaries consistently with the broker contract", async () => {
@@ -1046,7 +1754,7 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
     process.env.AGENTELEGRAPH_URL = "http://127.0.0.1:7337/mcp";
     process.env.AGENTELEGRAPH_LAUNCH_NAME = "oc-od";
     process.env.AGENTELEGRAPH_LAUNCH_MODE = "on-demand";
-    process.env.AGENTELEGRAPH__PLUGINS__MULTIPLEXER__SYNC_TITLE = "false";
+    process.env.AGENTELEGRAPH__MULTIPLEXER__SYNC_TITLE = "false";
 
     const calls: RecordedFetch[] = [];
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -1109,7 +1817,6 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
       directory: "/work/agentelegraph",
     });
 
-    // 1. Missing conversation_id and metadata are populated.
     const missingOutput = { args: {} as Record<string, unknown> };
     await plugin["tool.execute.before"](
       { tool: "agentelegraph_register", sessionID: "  oc-conv-42  ", callID: "call-reg-1" },
@@ -1118,11 +1825,8 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
     assert.equal(missingOutput.args.conversation_id, "oc-conv-42");
     assert.equal(missingOutput.args.session_id, "oc-peer");
     assert.equal(missingOutput.args.vendor, "opencode");
-    assert.deepEqual(missingOutput.args.metadata, {
-      tmux_pane: "%5",
-    });
+    assert.deepEqual(missingOutput.args.metadata, { tmux_pane: "%5" });
 
-    // 2. Explicit metadata keys are preserved while blank/missing keys are filled.
     const partialMetaOutput = {
       args: {
         conversation_id: "   ",
@@ -1139,7 +1843,6 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
       role: "worker",
     });
 
-    // 3. Explicit non-empty conversation_id is preserved without overwriting.
     const explicitOutput = {
       args: { conversation_id: "explicit-conv-99" } as Record<string, unknown>,
     };
@@ -1149,7 +1852,6 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
     );
     assert.equal(explicitOutput.args.conversation_id, "explicit-conv-99");
 
-    // 4. Blank input.sessionID degrades gracefully without setting conversation_id.
     const emptySessionOutput = { args: {} as Record<string, unknown> };
     await plugin["tool.execute.before"](
       { tool: "agentelegraph_register", sessionID: "   ", callID: "call-reg-4" },
@@ -1159,7 +1861,7 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
   });
 
   it("does not overwrite cached session_secret when a cross-session wait response includes session_secret", async () => {
-    process.env.AGENTELEGRAPH__PLUGINS__MULTIPLEXER__SYNC_TITLE = "false";
+    process.env.AGENTELEGRAPH__MULTIPLEXER__SYNC_TITLE = "false";
 
     const mock = makeMockClient("oc-owner");
     const plugin = await AgentelegraphPlugin({
@@ -1196,7 +1898,6 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
       },
     );
 
-    // Local session secret must remain intact both in memory and on disk.
     const sendOut = { args: { to_session: "peer-b", body: "check" } as Record<string, unknown> };
     await plugin["tool.execute.before"](
       { tool: "agentelegraph_send", sessionID: "oc-xwait-1", callID: "c-send-check" },
@@ -1268,10 +1969,11 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
     process.env.AGENTELEGRAPH_URL = "http://127.0.0.1:7337/mcp";
     process.env.AGENTELEGRAPH_LAUNCH_NAME = "oc-v2-worker";
     process.env.AGENTELEGRAPH_LAUNCH_MODE = "on-demand";
-    process.env.AGENTELEGRAPH__PLUGINS__MULTIPLEXER__SYNC_TITLE = "false";
+    process.env.AGENTELEGRAPH__MULTIPLEXER__SYNC_TITLE = "false";
 
     assert.equal(AgentelegraphDefaultPlugin, AgentelegraphV2Plugin);
     assert.equal(AgentelegraphDefaultPlugin.id, "agentelegraph");
+    assert.match(PLUGIN_VERSION, /^\d+\.\d+\.\d+(?:[-+].+)?$/);
 
     let currentTitle = "";
     const updatedTitles: string[] = [];
@@ -1297,9 +1999,7 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
       );
     }) as typeof fetch;
 
-    const queuedEvents: PluginEvent[] = [
-      { type: "session.created", sessionID: "oc-v2-1" },
-    ];
+    const queuedEvents: PluginEvent[] = [{ type: "session.created", sessionID: "oc-v2-1" }];
     let notifyEvent: (() => void) | undefined;
     const pushEvent = (ev: PluginEvent) => {
       queuedEvents.push(ev);
@@ -1374,7 +2074,6 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
     await titleUpdated;
     assert.deepEqual(updatedTitles, ["oc-v2-worker"]);
 
-    // Unrelated tools are short-circuited without cloning or mutating event.input.
     const originalBashInput = { command: "ls -la" };
     const bashEvent: OpenCodeV2ToolBeforeEvent = {
       tool: "bash",
@@ -1385,7 +2084,6 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
     await beforeCallback(bashEvent);
     assert.strictEqual(bashEvent.input, originalBashInput);
 
-    // execute.before mutates event.input with cached identity + secret.
     const sendEvent: OpenCodeV2ToolBeforeEvent = {
       tool: "agentelegraph_send",
       input: { to_session: "peer-a", body: "hello" },
@@ -1396,7 +2094,6 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
     assert.equal(sendEvent.input.from_session, "oc-v2-worker");
     assert.equal(sendEvent.input.session_secret, "sec-v2-123");
 
-    // execute.before throws on session-name parity mismatch (OpenCode V2 fail_closed block).
     await assert.rejects(
       () =>
         beforeCallback!({
@@ -1408,7 +2105,6 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
       /must match OpenCode session title/,
     );
 
-    // execute.after unwraps V2 { output: { output: "..." } } envelopes and ignores error status.
     await afterCallback({
       tool: "agentelegraph_register",
       input: {},
@@ -1426,7 +2122,6 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
       id: "call-v2-after",
     });
 
-    // Error on a tracked wait call cleans up pendingWaitContext without leaking or clobbering credentials.
     await beforeCallback({
       tool: "agentelegraph_wait",
       input: {},
@@ -1451,7 +2146,6 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
     await beforeCallback(sendAfterEvent);
     assert.equal(sendAfterEvent.input.session_secret, "sec-v2-rotated");
 
-    // session.deleted removes cached disk credentials and in-memory state.
     const stateFile = resolveStateFilePath("oc-v2-1");
     assert.ok(stateFile);
     assert.equal(statSync(stateFile).mode & 0o777, 0o600);
@@ -1477,7 +2171,6 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
     await beforeCallback(afterDeleteSend);
     assert.equal(afterDeleteSend.input.session_secret, undefined);
 
-    // Teardown closes the event subscription stream cleanly.
     assert.equal(typeof cleanup, "function");
     cleanup?.();
     assert.equal(streamClosed, true);
@@ -1488,7 +2181,7 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
     process.env.AGENTELEGRAPH_URL = "http://127.0.0.1:7337/mcp";
     process.env.AGENTELEGRAPH_LAUNCH_NAME = "oc-v2-listen-teardown";
     process.env.AGENTELEGRAPH_LAUNCH_MODE = "listen";
-    process.env.AGENTELEGRAPH__PLUGINS__MULTIPLEXER__SYNC_TITLE = "false";
+    process.env.AGENTELEGRAPH__MULTIPLEXER__SYNC_TITLE = "false";
 
     let fetchStartedResolve: (() => void) | undefined;
     const fetchStarted = new Promise<void>((resolve) => {
@@ -1499,9 +2192,14 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
       releaseRegister = resolve;
     });
 
-    let mcpInitializeCalls = 0;
+    let waitCalls = 0;
     globalThis.fetch = (async (input: string | URL | Request) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
       if (url.endsWith("/sessions/register")) {
         fetchStartedResolve?.();
         await registerGate;
@@ -1514,7 +2212,7 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
           { status: 200, headers: { "content-type": "application/json" } },
         );
       }
-      mcpInitializeCalls += 1;
+      waitCalls += 1;
       return new Response("unexpected listener start", { status: 500 });
     }) as typeof fetch;
 
@@ -1551,6 +2249,93 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
     await new Promise((resolve) => setTimeout(resolve, 25));
 
     assert.equal(streamClosed, true);
-    assert.equal(mcpInitializeCalls, 0, "listener must not start after plugin teardown");
+    assert.equal(waitCalls, 0, "listener must not start after plugin teardown");
+  });
+
+  it("aborts in-flight pre-registration on session.deleted without saving credentials or spawning an orphaned listener", async () => {
+    process.env.AGENTELEGRAPH_URL = "http://127.0.0.1:7337/mcp";
+    process.env.AGENTELEGRAPH_LAUNCH_NAME = "oc-del-race";
+    process.env.AGENTELEGRAPH_LAUNCH_MODE = "listen";
+    process.env.AGENTELEGRAPH__MULTIPLEXER__SYNC_TITLE = "false";
+
+    // Case 1: slow fetch ignores signal and resolves 200 OK after session.deleted fired.
+    let fetchStartedResolve: (() => void) | undefined;
+    const fetchStarted = new Promise<void>((resolve) => {
+      fetchStartedResolve = resolve;
+    });
+    let releaseRegister: (() => void) | undefined;
+    const registerGate = new Promise<void>((resolve) => {
+      releaseRegister = resolve;
+    });
+
+    let signalWasAborted = false;
+    let waitCalls = 0;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (url.endsWith("/sessions/register")) {
+        init?.signal?.addEventListener(
+          "abort",
+          () => {
+            signalWasAborted = true;
+          },
+          { once: true },
+        );
+        fetchStartedResolve?.();
+        await registerGate;
+        return new Response(
+          JSON.stringify({
+            session: { session_id: "oc-del-race" },
+            session_secret: "sec-race-orphan",
+            mode: "listen",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/messages/wait")) {
+        waitCalls += 1;
+      }
+      return new Response("unexpected", { status: 500 });
+    }) as typeof fetch;
+
+    const mock = makeMockClient("");
+    const plugin = await AgentelegraphPlugin(
+      { client: mock.client, directory: "/work/agentelegraph" },
+      FAST_TEST_OPTIONS,
+    );
+
+    const preRegPromise = plugin.event({
+      event: { type: "session.created", properties: { info: { id: "oc-del-race-1" } } },
+    });
+    await fetchStarted;
+
+    // Delete session while POST /sessions/register is still in flight.
+    await plugin.event({
+      event: { type: "session.deleted", properties: { info: { id: "oc-del-race-1" } } },
+    });
+    assert.equal(signalWasAborted, true, "expected session.deleted to abort in-flight register signal");
+
+    // Release the slow response and verify nothing is persisted or started.
+    releaseRegister?.();
+    await preRegPromise;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    assert.equal(waitCalls, 0, "orphaned background listener must not start after session.deleted");
+    const stateFile = resolveStateFilePath("oc-del-race-1");
+    assert.ok(stateFile);
+    assert.throws(() => statSync(stateFile), "deleted session must not persist credentials");
+    assert.deepEqual(mock.updatedTitles, []);
+    assert.equal(mock.toasts.length, 0);
+
+    const sendOut = { args: { to_session: "peer-x", body: "check" } as Record<string, unknown> };
+    await plugin["tool.execute.before"](
+      { tool: "agentelegraph_send", sessionID: "oc-del-race-1", callID: "call-after-del-race" },
+      sendOut,
+    );
+    assert.equal(sendOut.args.session_secret, undefined);
   });
 });

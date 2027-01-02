@@ -32,6 +32,9 @@ let
   harnessPermissionsCheck = import ./harness-permissions.nix {
     inherit pkgs harnessPermissions;
   };
+  opencodeChecks = import ./opencode.nix {
+    inherit pkgs;
+  };
   agentelegraphBin = pkgs.lib.getExe agentelegraph;
   agentelegraphSlimBin = pkgs.lib.getExe goBuild.slimPackage;
   pluginProxyWiringCheck =
@@ -101,6 +104,8 @@ let
         for helper in types env state envelopes format listener hooks; do
           test -f "${pluginPackages.opencode-plugin}/agentelegraph/$helper.ts"
         done
+        grep --fixed-strings --quiet 'export const PLUGIN_VERSION = "${goBuild.version}";' \
+          "${pluginPackages.opencode-plugin}/agentelegraph/types.ts"
         test -f "${pluginPackages.opencode-plugin}/skills/agentelegraph/SKILL.md"
 
         jq --exit-status '
@@ -143,3 +148,4 @@ in
 // goChecks
 // shellChecks
 // moduleChecks
+// opencodeChecks

@@ -6,52 +6,69 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 
 import type { CachedRegistration } from "./types.ts";
-import { normalizeRegisterMode, parseJsonSafe, readEnv } from "./env.ts";
+import { MAX_SANITIZED_STEM_PREFIX_LEN } from "./types.ts";
+import { normalizeRegisterMode, parseJsonSafe, readEnv, resolveHomeDir } from "./env.ts";
+
+const FNV1A64_OFFSET = 0xcbf29ce484222325n;
+const FNV1A64_PRIME = 0x100000001b3n;
+const UINT64_MASK = 0xffffffffffffffffn;
+const UTF8_ENCODER = new TextEncoder();
+
+export function fnv1a64Hex(input: string): string {
+  let hash = FNV1A64_OFFSET;
+  for (const b of UTF8_ENCODER.encode(input)) {
+    hash ^= BigInt(b);
+    hash = (hash * FNV1A64_PRIME) & UINT64_MASK;
+  }
+  return hash.toString(16).padStart(16, "0");
+}
+
+export function sanitizeStateSessionFilename(openCodeSessionId: string): string | undefined {
+  const trimmed = openCodeSessionId.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  let lossy = false;
+  let sanitized = "";
+  for (const b of UTF8_ENCODER.encode(trimmed)) {
+    const safe =
+      (b >= 0x61 && b <= 0x7a) ||
+      (b >= 0x41 && b <= 0x5a) ||
+      (b >= 0x30 && b <= 0x39) ||
+      b === 0x2d ||
+      b === 0x5f ||
+      b === 0x2e;
+    sanitized += safe ? String.fromCharCode(b) : "_";
+    if (!safe) {
+      lossy = true;
+    }
+  }
+  if (sanitized === "." || sanitized === ".." || /^\.+$/.test(sanitized)) {
+    lossy = true;
+    sanitized = "entry";
+  }
+  if (!lossy && sanitized.length <= MAX_SANITIZED_STEM_PREFIX_LEN) {
+    return `${sanitized}.json`;
+  }
+  return `${sanitized.slice(0, MAX_SANITIZED_STEM_PREFIX_LEN)}-${fnv1a64Hex(trimmed)}.json`;
+}
 
 export function resolveStateDir(): string | undefined {
   const xdgStateHome = readEnv("XDG_STATE_HOME");
   if (xdgStateHome && isAbsolute(xdgStateHome)) {
     return join(xdgStateHome, "agentelegraph", "opencode");
   }
-  const home = readEnv("HOME") || (() => {
-    try {
-      return homedir();
-    } catch {
-      return undefined;
-    }
-  })();
-  if (!home) {
-    return undefined;
-  }
-  return join(home, ".local", "state", "agentelegraph", "opencode");
-}
-
-export function sanitizeStateSessionFilename(openCodeSessionId: string): string | undefined {
-  const trimmed = openCodeSessionId.trim();
-  if (!trimmed || trimmed === "." || trimmed === "..") {
-    return undefined;
-  }
-  if (/^[A-Za-z0-9._-]+$/.test(trimmed)) {
-    return `${trimmed}.json`;
-  }
-  const safe = trimmed.replace(/[^A-Za-z0-9._-]/g, "_");
-  if (!safe || safe === "." || safe === "..") {
-    return undefined;
-  }
-  return `${safe}.json`;
+  const home = resolveHomeDir();
+  return home ? join(home, ".local", "state", "agentelegraph", "opencode") : undefined;
 }
 
 export function resolveStateFilePath(openCodeSessionId: string): string | undefined {
   const dir = resolveStateDir();
   const filename = sanitizeStateSessionFilename(openCodeSessionId);
-  if (!dir || !filename) {
-    return undefined;
-  }
-  return join(dir, filename);
+  return dir && filename ? join(dir, filename) : undefined;
 }
 
 export function persistRegistrationToDisk(
@@ -75,9 +92,12 @@ export function persistRegistrationToDisk(
     }
     const payload = JSON.stringify(
       {
+        schema_version: 1,
         session_id: reg.session_id,
         session_secret: reg.session_secret,
+        vendor: "opencode",
         mode: reg.mode,
+        updated_at_ms: Date.now(),
       },
       null,
       2,
@@ -102,24 +122,20 @@ export function loadRegistrationFromDisk(
     return undefined;
   }
   try {
-    const raw = readFileSync(filePath, "utf8");
-    const parsed = parseJsonSafe(raw);
+    const parsed = parseJsonSafe(readFileSync(filePath, "utf8"));
     if (typeof parsed !== "object" || parsed === null) {
       return undefined;
     }
     const obj = parsed as Record<string, unknown>;
-    const sessionId =
-      typeof obj.session_id === "string" ? obj.session_id.trim() : "";
-    const sessionSecret =
-      typeof obj.session_secret === "string" ? obj.session_secret.trim() : "";
-    const mode = normalizeRegisterMode(obj.mode) ?? "listen";
+    const sessionId = typeof obj.session_id === "string" ? obj.session_id.trim() : "";
+    const sessionSecret = typeof obj.session_secret === "string" ? obj.session_secret.trim() : "";
     if (!sessionId || !sessionSecret) {
       return undefined;
     }
     return {
       session_id: sessionId,
       session_secret: sessionSecret,
-      mode,
+      mode: normalizeRegisterMode(obj.mode) ?? "listen",
     };
   } catch {
     return undefined;
