@@ -13,6 +13,7 @@ import (
 	"github.com/nhooey/agentelegraph/internal/config"
 	"github.com/nhooey/agentelegraph/internal/core"
 	"github.com/nhooey/agentelegraph/internal/hooks"
+	"github.com/nhooey/agentelegraph/internal/version"
 )
 
 const (
@@ -21,10 +22,10 @@ const (
 
 	// DefaultProtocolVersion is the fallback MCP protocol version when initialize omits it.
 	DefaultProtocolVersion = "2025-03-26"
-
-	// ProxyClientVersion is reported in default clientInfo if downstream initialize omits it.
-	ProxyClientVersion = "0.7.0"
 )
+
+// ProxyClientVersion is reported in default clientInfo if downstream initialize omits it.
+var ProxyClientVersion = version.Version
 
 // ProxyRetryPolicy holds reconnect timeout and bounded exponential backoff parameters.
 type ProxyRetryPolicy struct {

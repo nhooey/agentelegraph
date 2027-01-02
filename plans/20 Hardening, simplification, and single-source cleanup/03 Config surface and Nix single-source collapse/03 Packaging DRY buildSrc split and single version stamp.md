@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 touches:
   - nix/go.nix
   - nix/harness-permissions.nix

@@ -100,7 +100,7 @@
 
           agentelegraphBin = pkgs.lib.getExe agentelegraph;
 
-          grokPlugin = pkgs.runCommand "grok-plugin-agentelegraph-0.7.0" { } ''
+          grokPlugin = pkgs.runCommand "grok-plugin-agentelegraph-${goBuild.version}" { } ''
             mkdir -p "$out/skills/agentelegraph"
             cp ${./plugins/grok/plugin.json} "$out/plugin.json"
             cp ${./plugins/grok/mcp.json} "$out/mcp.json"
@@ -121,18 +121,6 @@
             ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.procps ];
             text = ''
               exec agentelegraph-mux-e2e "$@"
-            '';
-          };
-
-          checkAgyWorkaroundsApp = pkgs.writeShellApplication {
-            name = "check-agy-workarounds";
-            runtimeInputs = [
-              goBuild.checkAgyWorkarounds
-              pkgs.git
-              pkgs.tmux
-            ];
-            text = ''
-              exec check-agy-workarounds "$@"
             '';
           };
 
@@ -205,7 +193,7 @@
               enable = true;
               src = ./plugins/opencode/agentelegraph.ts;
               name = "agentelegraph";
-              version = "0.7.0";
+              version = goBuild.version;
               postPatch = ''
                 cp -r ${./plugins/opencode/agentelegraph} agentelegraph
                 chmod -R u+w agentelegraph
@@ -224,7 +212,7 @@
           apps = {
             check-agy-workarounds = {
               type = "app";
-              program = pkgs.lib.getExe checkAgyWorkaroundsApp;
+              program = pkgs.lib.getExe goBuild.checkAgyWorkaroundsApp;
               meta.description = "Run upstream Antigravity CLI (agy) workaround retirement canaries against a local mock MCP server";
             };
             integration-test = {

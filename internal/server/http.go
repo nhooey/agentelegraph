@@ -19,12 +19,13 @@ import (
 	"github.com/nhooey/agentelegraph/internal/core/query"
 	"github.com/nhooey/agentelegraph/internal/protocol"
 	"github.com/nhooey/agentelegraph/internal/storage"
+	"github.com/nhooey/agentelegraph/internal/version"
 )
 
-const (
-	// DefaultVersion is the version reported by /healthz and MCP ServerInfo when unset.
-	DefaultVersion = "0.7.0"
+// DefaultVersion is the version reported by /healthz and MCP ServerInfo when unset.
+var DefaultVersion = version.Version
 
+const (
 	// DefaultSSEKeepAlive is the interval between SSE comment keep-alive frames (`:\n\n`)
 	// on both GET /mcp and long-running POST /mcp streams.
 	DefaultSSEKeepAlive = 15 * time.Second
@@ -75,9 +76,9 @@ func (r *Router) Close() {
 // NewRouter mounts all nine local REST endpoints and Streamable HTTP MCP at cfg.Server.MCPPath
 // on Go stdlib net/http.ServeMux with 512 KiB body limits and fail-closed Host/Origin security.
 func NewRouter(svc *broker.BrokerService, cfg config.AppConfig, opts RouterOptions) *Router {
-	version := opts.Version
-	if version == "" {
-		version = DefaultVersion
+	ver := opts.Version
+	if ver == "" {
+		ver = DefaultVersion
 	}
 	sseKeepAlive := DefaultSSEKeepAlive
 	if opts.SSEKeepAlive != nil {
@@ -107,7 +108,7 @@ func NewRouter(svc *broker.BrokerService, cfg config.AppConfig, opts RouterOptio
 	}
 
 	mcpManager := NewMcpSessionManager(svc, McpSessionManagerOptions{
-		Version:            version,
+		Version:            ver,
 		SSEKeepAlive:       sseKeepAlive,
 		SSEDropGraceWindow: sseGrace,
 		Logger:             logger,
@@ -116,7 +117,7 @@ func NewRouter(svc *broker.BrokerService, cfg config.AppConfig, opts RouterOptio
 	h := &httpHandlers{
 		broker:     svc,
 		adminToken: adminToken,
-		version:    version,
+		version:    ver,
 	}
 
 	mux := http.NewServeMux()

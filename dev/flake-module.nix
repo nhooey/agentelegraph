@@ -23,17 +23,6 @@
       };
       agentelegraph = self.packages.${system}.agentelegraph;
       muxE2eApp = self.packages.${system}.agentelegraph-mux-e2e;
-      checkAgyWorkaroundsApp = pkgs.writeShellApplication {
-        name = "check-agy-workarounds";
-        runtimeInputs = [
-          goBuild.checkAgyWorkarounds
-          pkgs.git
-          pkgs.tmux
-        ];
-        text = ''
-          exec check-agy-workarounds "$@"
-        '';
-      };
     in
     {
       nixDevModules = {
@@ -61,8 +50,8 @@
           goBuild
           agentelegraph
           muxE2eApp
-          checkAgyWorkaroundsApp
           ;
+        inherit (goBuild) checkAgyWorkaroundsApp;
         homeManagerModule = self.homeManagerModules.agentelegraph;
         darwinModule = self.darwinModules.agentelegraph;
         harnessPermissions = self.lib.harnessPermissions;

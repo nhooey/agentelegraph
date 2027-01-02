@@ -3,23 +3,33 @@
   lib,
 }:
 let
-  src = lib.fileset.toSource {
+  buildFileset = lib.fileset.unions [
+    ../go.mod
+    ../go.sum
+    ../assets.go
+    ../cmd
+    ../internal
+    ../config/defaults.yaml
+    ../config/schema.yaml
+    ../schemas
+    ../skills/agentelegraph/SKILL.md
+    (lib.fileset.difference ../plugins ../plugins/opencode/agentelegraph.test.ts)
+    ../nix/modules/launchd-agent.plist.in
+  ];
+
+  buildSrc = lib.fileset.toSource {
+    root = ./..;
+    fileset = buildFileset;
+  };
+
+  checkSrc = lib.fileset.toSource {
     root = ./..;
     fileset = lib.fileset.unions [
-      ../go.mod
-      ../go.sum
-      ../assets.go
+      buildFileset
       ../.golangci.yml
-      ../cmd
-      ../internal
-      ../config/defaults.yaml
-      ../config/schema.yaml
-      ../schemas
-      ../skills/agentelegraph/SKILL.md
       ../plugins
       ../tests/conformance
       ../tests/fixtures/launch
-      ../nix/modules/launchd-agent.plist.in
     ];
   };
 
@@ -54,16 +64,17 @@ let
       inherit
         pname
         version
-        src
         vendorHash
         tags
         ;
+      src = buildSrc;
       subPackages = [ subPackage ];
       env.CGO_ENABLED = 0;
       flags = [ "-trimpath" ];
       ldflags = [
         "-s"
         "-w"
+        "-X=github.com/nhooey/agentelegraph/internal/version.Version=${version}"
       ];
       doCheck = false;
       meta = {
@@ -103,14 +114,30 @@ let
     mainProgram = "check-agy-workarounds";
     description = "Upstream Antigravity CLI (agy) workaround retirement canary runner";
   };
+
+  checkAgyWorkaroundsApp = pkgs.writeShellApplication {
+    name = "check-agy-workarounds";
+    runtimeInputs = [
+      checkAgyWorkarounds
+      pkgs.git
+      pkgs.tmux
+    ];
+    text = ''
+      exec check-agy-workarounds "$@"
+    '';
+  };
 in
 {
   inherit
-    src
+    buildSrc
+    checkSrc
+    tsOmitTags
+    version
     package
     slimPackage
     muxE2e
     liveTest
     checkAgyWorkarounds
+    checkAgyWorkaroundsApp
     ;
 }
